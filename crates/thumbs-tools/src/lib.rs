@@ -125,6 +125,17 @@ pub(crate) fn finish(result: Result<String, String>) -> ToolResult {
     }
 }
 
+/// `finish` for a tool whose success means a file changed, so the loop's
+/// guards and `[verify]` hear about it.
+pub(crate) fn finish_change(result: Result<String, String>) -> ToolResult {
+    let r = finish(result);
+    if r.ok {
+        r.with(thumbs_core::Effect::Changed)
+    } else {
+        r
+    }
+}
+
 /// Resolves a path the way Pi does: `~` is home, a leading `@` (how people
 /// mention files in chat) is dropped, and relative paths start at `cwd`.
 pub(crate) fn resolve(path: &str, cwd: &Path) -> PathBuf {

@@ -9,7 +9,7 @@ use thumbs_core::{Tool, ToolCx, ToolResult};
 use thumbs_proto::ToolSpec;
 
 use crate::numbered::{self, LineStyle};
-use crate::{Args, builtin, finish};
+use crate::{Args, builtin, finish_change};
 
 pub struct EditLines;
 
@@ -38,7 +38,7 @@ impl Tool for EditLines {
     }
 
     async fn call(&self, cx: ToolCx, input: Value) -> ToolResult {
-        finish(edit_lines(&cx, input).await)
+        finish_change(edit_lines(&cx, input).await)
     }
 }
 

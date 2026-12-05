@@ -8,7 +8,10 @@ import argparse
 import http.server
 import json
 import os
+import shlex
+import signal
 import stat
+import subprocess
 import sys
 import tempfile
 import threading
@@ -495,6 +498,21 @@ class RunnerPartsTest(unittest.TestCase):
             agent.finished("python/a", '{"tokens_in":1,"tokens_out":1,"session":"abc"}')
             self.assertIn("abc", agent.command(d, "python/a", "retry", 2))
 
+    def test_ot_verify_calls_back_to_score_as_the_bench_does(self):
+        with tempfile.TemporaryDirectory() as d:
+            bin_ = self.fake_thumbs(d, "--json --cwd --session --continue --verify")
+            agent = run_polyglot.OtAgent(self.args(thumbs_bin=bin_, ot_verify=True, repo="/r"), d, "http://p/v1")
+            for task, attempt in (("rust/a", 1), ("rust/a", 2), ("python/b.r2", 1)):
+                argv = agent.command(d, task, "go", attempt)
+                verify = shlex.split(argv[argv.index("--verify") + 1])
+                self.assertEqual(verify[1:], [os.path.abspath(run_polyglot.__file__), "verify", "--repo", "/r",
+                                              task.split(".")[0]])
+            off = run_polyglot.OtAgent(self.args(thumbs_bin=bin_), d, "http://p/v1")
+            self.assertNotIn("--verify", off.command(d, "python/b", "go", 1))
+            old = self.fake_thumbs(d, "--json --cwd")
+            with self.assertRaises(SystemExit):
+                run_polyglot.OtAgent(self.args(thumbs_bin=old, ot_verify=True), d, "http://p/v1")
+
     def test_ot_falls_back_to_fresh_run(self):
         with tempfile.TemporaryDirectory() as d:
             bin_ = self.fake_thumbs(d, "--json --cwd --base-url --model")
@@ -543,6 +561,43 @@ class RunnerPartsTest(unittest.TestCase):
                              (2, 200, 10, 180))
             self.assertEqual(r["attempts"][0]["tokens_from"], "agent")
             self.assertTrue(os.path.exists(os.path.join(run, "work", "python", "adder", "adder.py")))
+
+    def test_verify_scores_with_the_original_tests_and_puts_the_models_back(self):
+        if not os.path.exists(os.path.join(VENV, "bin", "pytest")):
+            self.skipTest("no pytest venv")
+        with tempfile.TemporaryDirectory() as d:
+            repo, work = os.path.join(d, "repo"), os.path.join(d, "work")
+            fake_exercise(repo, ADDER_TESTS)
+            ex = run_polyglot.Exercise(repo, "python/adder")
+            ex.prepare(work)
+            write(os.path.join(work, "adder.py"), "def add(a, b):\n    return 2\n")
+            weakened = "def test_nothing():\n    pass\n"
+            write(os.path.join(work, "adder_test.py"), weakened)
+            env = {**os.environ, "PATH": os.path.join(VENV, "bin") + os.pathsep + os.environ["PATH"]}
+            argv = shlex.split(run_polyglot.verify_command(repo, "python/adder.r2"))
+            r = subprocess.run(argv, cwd=work, env=env, capture_output=True, text=True, timeout=60)
+            self.assertEqual(r.returncode, 1, r.stdout + r.stderr)
+            self.assertRegex(r.stdout.splitlines()[-1], r"^== 1 failed, 2 passed in [\d.]+s ==$")
+            with open(os.path.join(work, "adder_test.py")) as f:
+                self.assertEqual(f.read(), weakened)
+
+    def test_a_timed_out_turn_takes_the_agents_process_groups_with_it(self):
+        with tempfile.TemporaryDirectory() as d:
+            pidfile = os.path.join(d, "pid")
+            argv = ["bash", "-c", f"set -m; sleep 300 & echo $! > {pidfile}; wait"]
+            stats = run_polyglot.run_measured(argv, d, dict(os.environ), 1, os.path.join(d, "log"))
+            self.assertTrue(stats["timed_out"])
+            with open(pidfile) as f:
+                pid = int(f.read())
+            for _ in range(50):
+                try:
+                    os.kill(pid, 0)
+                except ProcessLookupError:
+                    break
+                time.sleep(0.05)
+            else:
+                os.kill(pid, signal.SIGKILL)
+                self.fail("a process group the agent made outlived it")
 
     def test_rescore_scores_kept_solution(self):
         if not os.path.exists(os.path.join(VENV, "bin", "pytest")):

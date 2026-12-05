@@ -246,6 +246,36 @@ pub enum EventKind {
     AgentSpawned { name: String, session: SessionId },
     #[serde(rename = "error")]
     Error { message: String },
+    /// The harness's own test run (`[verify]`).  Not a tool call: the model
+    /// never asked for it or sees it, so it stays out of every count of the
+    /// model's calls.
+    #[serde(rename = "verify.ran")]
+    VerifyRan {
+        /// `start` (the turn's baseline), `change` (after a file changed) or
+        /// `end` (a command may have changed files since the last run).
+        why: String,
+        command: String,
+        /// None when it timed out, was cancelled or couldn't start.
+        #[serde(default)]
+        exit: Option<i32>,
+        passed: u32,
+        failed: u32,
+        score: f64,
+        /// The best score this turn, this run's included.
+        best: f64,
+        ms: u64,
+        output: BlobRef,
+    },
+    /// `[verify] restore_best` put files back as they were at the turn's
+    /// best score.
+    #[serde(rename = "files.restored")]
+    FilesRestored {
+        files: Vec<String>,
+        /// The best score, which the files are back at.
+        score: f64,
+        /// The score they had before.
+        from: f64,
+    },
 }
 
 impl EventKind {
@@ -268,6 +298,8 @@ impl EventKind {
             EventKind::JobFinished { .. } => "job.finished",
             EventKind::AgentSpawned { .. } => "agent.spawned",
             EventKind::Error { .. } => "error",
+            EventKind::VerifyRan { .. } => "verify.ran",
+            EventKind::FilesRestored { .. } => "files.restored",
         }
     }
 

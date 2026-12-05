@@ -14,14 +14,15 @@ mod session;
 pub mod sources;
 pub mod tool;
 pub mod trace;
+mod verify;
 
 pub use config::{
     BashOutput, Builtins, EditMode, Guards, Loading, ModelConfig, OnLength, Reasoning, Scope,
-    SessionConfig, StartMode, ToolStart, ToolText, ToolWords, ToolsConfig,
+    SessionConfig, StartMode, ToolStart, ToolText, ToolWords, ToolsConfig, Verify, VerifyScore,
 };
 pub use model::{ChatMessage, ChatRequest, ChatResponse, Model, Role, ToolCall, Usage};
 pub use node::{ModelFactory, Node, NodeOptions, PutHook, TurnSummary};
 pub use search::{SearchRequest, SearchResult, Searcher};
 pub use session::{preview, truncate};
 pub use sources::text_tool;
-pub use tool::{Effect, Host, Tool, ToolCx, ToolResult};
+pub use tool::{Effect, FILE_TOOLS, Host, Tool, ToolCx, ToolResult};

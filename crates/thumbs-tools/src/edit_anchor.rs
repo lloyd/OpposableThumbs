@@ -10,7 +10,7 @@ use thumbs_core::{Tool, ToolCx, ToolResult};
 use thumbs_proto::ToolSpec;
 
 use crate::numbered::{self, LineStyle, Text, hash};
-use crate::{Args, builtin, finish};
+use crate::{Args, builtin, finish_change};
 
 pub struct EditAnchor;
 
@@ -51,7 +51,7 @@ impl Tool for EditAnchor {
     }
 
     async fn call(&self, cx: ToolCx, input: Value) -> ToolResult {
-        finish(edit_anchor(&cx, input).await)
+        finish_change(edit_anchor(&cx, input).await)
     }
 }
 

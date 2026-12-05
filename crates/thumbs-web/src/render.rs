@@ -655,6 +655,17 @@ impl Transcript {
                 esc(name)
             ),
             EventKind::Error { message } => error_fragment(message),
+            EventKind::VerifyRan {
+                why, exit, score, ..
+            } => format!(
+                "<div class=meta>verify ({}) exit {} · score {score:.3}</div>\n",
+                esc(why),
+                exit.map_or("none".to_string(), |c| c.to_string())
+            ),
+            EventKind::FilesRestored { files, score, .. } => format!(
+                "<div class=meta>restored {} at score {score:.3}</div>\n",
+                esc(&files.join(", "))
+            ),
             EventKind::ModelCalled { .. } | EventKind::TextDelta { .. } => String::new(),
         }
     }

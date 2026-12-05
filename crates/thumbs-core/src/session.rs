@@ -18,8 +18,9 @@ use crate::config::{Loading, OnLength, Reasoning, Scope, SessionConfig};
 use crate::model::{ChatMessage, ChatRequest, Model, Role, ToolCall, Usage};
 use crate::node::{Check, Node};
 use crate::search::TOOL_CALL;
-use crate::tool::{Effect, ToolResult};
+use crate::tool::{Effect, FILE_TOOLS, ToolResult};
 use crate::trace::{Blobs, TraceFile, now_rfc3339};
+use crate::verify::{self, Track};
 
 /// Something for the session to read before its next model call.
 pub(crate) struct InboxMsg {
@@ -103,6 +104,9 @@ pub(crate) struct Session {
 /// A call as tool name, normalized arguments and a hash of its result.
 type CallKey = (String, String, u64);
 
+/// A finished call's `ok` and effect, or None for one that became a job.
+type Outcome = Option<(bool, Effect)>;
+
 pub(crate) struct SessionParts {
     pub id: SessionId,
     pub cwd: PathBuf,
@@ -126,6 +130,9 @@ struct Tally {
     cached: u64,
     /// Whether this turn already got the output-limit nudge.
     nudged: bool,
+    /// Failed calls to file-changing tools in a row (`guards.retry_fail_stop`).
+    fails: u32,
+    track: Track,
 }
 
 impl Tally {
@@ -147,6 +154,12 @@ impl Session {
     pub fn start(p: SessionParts, node: Weak<Node>) -> Arc<Session> {
         let (tx, rx) = mpsc::unbounded_channel();
         let (log, mut convo) = p.history.unwrap_or_default();
+        // A resumed session counts on from its old turns, so a guard that
+        // only acts after the first turn knows a retry when it sees one.
+        let past = log
+            .iter()
+            .filter(|e| matches!(e.kind, EventKind::TurnStarted {}))
+            .count() as u64;
         if convo.is_empty() {
             convo.push(ChatMessage::new(Role::System, p.system));
         }
@@ -169,7 +182,7 @@ impl Session {
             trace: p.trace,
             inbox: tx,
             working: AtomicBool::new(false),
-            turn: AtomicU64::new(0),
+            turn: AtomicU64::new(past),
             jobs: AtomicU64::new(0),
             cancel: Mutex::new(CancellationToken::new()),
             found: Mutex::new(HashMap::new()),
@@ -448,6 +461,8 @@ impl Session {
         let first = pending.iter().find(|m| !m.quiet).map(|m| m.seq);
         let mut cause = self.emit(first, EventKind::TurnStarted {});
         let mut tally = Tally::default();
+        self.verify_start(cause, &token, &mut tally.track, pending, inbox)
+            .await;
         let mut text = String::new();
         let reason = loop {
             while let Ok(m) = inbox.try_recv() {
@@ -482,6 +497,9 @@ impl Session {
                 }
             }
         };
+        cause = self
+            .verify_end(cause, &token, &mut tally.track, pending, inbox)
+            .await;
         self.emit(
             Some(cause),
             EventKind::TurnEnded {
@@ -647,7 +665,7 @@ impl Session {
         if calls.is_empty() {
             return Step::Done(last, resp.text);
         }
-        let (results, last, stop) = self
+        let (results, last, stop, done) = self
             .run_tools(node, mc, &calls, pending, inbox, token)
             .await;
         for (c, content) in calls.iter().zip(results) {
@@ -656,6 +674,13 @@ impl Session {
                 ..ChatMessage::new(Role::Tool, content)
             });
         }
+        let (last, stop) = match stop {
+            Some("cancelled") => (last, stop),
+            _ => {
+                self.after_tools(&calls, &done, last, stop, token, tally, pending, inbox)
+                    .await
+            }
+        };
         match stop {
             Some(why) => Step::Stop(last, why),
             None => Step::Again(last),
@@ -675,7 +700,7 @@ impl Session {
         pending: &mut Vec<InboxMsg>,
         inbox: &mut UnboundedReceiver<InboxMsg>,
         token: &CancellationToken,
-    ) -> (Vec<String>, Seq, Option<&'static str>) {
+    ) -> (Vec<String>, Seq, Option<&'static str>, Vec<Outcome>) {
         let (tx, mut rx) = mpsc::unbounded_channel();
         for (i, c) in calls.iter().enumerate() {
             let (node, me, c, tx, cancel) = (
@@ -735,6 +760,10 @@ impl Session {
             ""
         };
         let mut stuck = None;
+        let done: Vec<Outcome> = results
+            .iter()
+            .map(|r| r.as_ref().map(|r| (r.ok, r.effect)))
+            .collect();
         let mut jobs = HashMap::new();
         let mut out = Vec::with_capacity(calls.len());
         for (i, r) in results.into_iter().enumerate() {
@@ -806,9 +835,241 @@ impl Session {
             });
         }
         let stop = if cancelled { Some("cancelled") } else { stuck };
-        (out, last, stop)
+        (out, last, stop, done)
+    }
+
+    /// The stop rules that look at a whole step's results: `retry_fail_stop`,
+    /// `[verify]` and `end_after_write`.  A full pass outranks whatever else
+    /// ended the turn, since it's the best news; then the per-call guards
+    /// already in `stuck`.  A cancel during the verify run still ends the
+    /// turn "cancelled".
+    #[allow(clippy::too_many_arguments)]
+    async fn after_tools(
+        &self,
+        calls: &[ToolCall],
+        done: &[Outcome],
+        mut last: Seq,
+        stuck: Option<&'static str>,
+        token: &CancellationToken,
+        tally: &mut Tally,
+        pending: &mut Vec<InboxMsg>,
+        inbox: &mut UnboundedReceiver<InboxMsg>,
+    ) -> (Seq, Option<&'static str>) {
+        let mut wrote = false;
+        let mut changed = false;
+        for (c, d) in calls.iter().zip(done) {
+            let Some((ok, effect)) = *d else { continue };
+            let file_tool = FILE_TOOLS.contains(&c.name.as_str());
+            tally.fails = if file_tool && !ok { tally.fails + 1 } else { 0 };
+            changed |= effect == Effect::Changed;
+            wrote |= ok && effect == Effect::Changed && c.name == "write";
+            tally.track.stale |= effect == Effect::Ran;
+        }
+        let n = self.config.guards.retry_fail_stop;
+        let retry = (n > 0 && tally.fails >= n && self.turn.load(Ordering::SeqCst) > 1)
+            .then_some("stuck: retry_fail_stop");
+        let mut checked = None;
+        if changed
+            && let Some((seq, why)) = self
+                .verify_change(last, token, &mut tally.track, pending, inbox)
+                .await
+        {
+            last = seq;
+            checked = why;
+        }
+        if token.is_cancelled() {
+            return (last, Some("cancelled"));
+        }
+        let jobs = done.iter().any(Option::is_none);
+        let wrote =
+            (self.config.end_after_write && wrote && !jobs).then_some("done: end_after_write");
+        let passed = checked.filter(|w| *w == VERIFY_PASSED);
+        (last, passed.or(stuck).or(retry).or(checked).or(wrote))
+    }
+
+    /// Runs `[verify] command` and traces it.  None when it's unset.  The
+    /// loop waits for it, as for a model call, since what it says decides
+    /// whether there is a next step.  A cancel stops it, and so does an
+    /// urgent message, as it would a model call: a steer shouldn't wait out
+    /// a test run.  Either way the run says nothing about the files.
+    async fn verify_run(
+        &self,
+        parent: Seq,
+        why: &str,
+        token: &CancellationToken,
+        track: &Track,
+        pending: &mut Vec<InboxMsg>,
+        inbox: &mut UnboundedReceiver<InboxMsg>,
+    ) -> Option<(Seq, verify::Run, verify::Score)> {
+        let v = &self.config.verify;
+        let command = v.command.as_deref()?;
+        let timeout = Duration::from_secs(v.timeout_secs);
+        let stop = token.child_token();
+        let fut = verify::run(command, &self.cwd, timeout, &stop);
+        tokio::pin!(fut);
+        let run = loop {
+            tokio::select! {
+                r = &mut fut => break r,
+                Some(m) = inbox.recv() => {
+                    if m.urgent {
+                        stop.cancel();
+                    }
+                    pending.push(m);
+                }
+            }
+        };
+        let score = verify::score(v.score, &run);
+        let seq = self.emit(
+            Some(parent),
+            EventKind::VerifyRan {
+                why: why.into(),
+                command: command.into(),
+                exit: run.exit,
+                passed: score.passed,
+                failed: score.failed,
+                score: score.score,
+                best: track.best.max(score.score),
+                ms: run.ms,
+                output: self.blobs.put(run.output.as_bytes()),
+            },
+        );
+        Some((seq, run, score))
+    }
+
+    /// The turn's baseline: what the files score before the model touches
+    /// them, and with `restore_best` the files themselves, since a turn that
+    /// only makes things worse should end where it began.  Skipped when
+    /// nothing would read it.  A baseline that says nothing scores 0, and
+    /// the files are kept all the same.
+    async fn verify_start(
+        &self,
+        parent: Seq,
+        token: &CancellationToken,
+        track: &mut Track,
+        pending: &mut Vec<InboxMsg>,
+        inbox: &mut UnboundedReceiver<InboxMsg>,
+    ) {
+        let v = &self.config.verify;
+        if v.command.is_none() || !(v.restore_best || v.stop_after_no_gain > 0) {
+            return;
+        }
+        let files = if v.restore_best {
+            self.snapshot().await
+        } else {
+            None
+        };
+        let score = match self
+            .verify_run(parent, "start", token, track, pending, inbox)
+            .await
+        {
+            Some((_, run, s)) if run.known => s.score,
+            _ => 0.0,
+        };
+        *track = Track {
+            best: score,
+            files,
+            last: score,
+            ..Track::default()
+        };
+    }
+
+    /// After a step that changed a file: a full pass ends the turn, a new
+    /// best is kept, and once anything passes, `stop_after_no_gain` changes
+    /// in a row that don't beat it end the turn too.  A timeout scores 0
+    /// and counts as a change that didn't help.  A run that says nothing
+    /// leaves the files unscored, so the turn's end scores them again.
+    async fn verify_change(
+        &self,
+        parent: Seq,
+        token: &CancellationToken,
+        track: &mut Track,
+        pending: &mut Vec<InboxMsg>,
+        inbox: &mut UnboundedReceiver<InboxMsg>,
+    ) -> Option<(Seq, Option<&'static str>)> {
+        let (seq, run, s) = self
+            .verify_run(parent, "change", token, track, pending, inbox)
+            .await?;
+        if !run.known {
+            track.stale = true;
+            return Some((seq, None));
+        }
+        track.last = s.score;
+        track.stale = false;
+        let k = self.config.verify.stop_after_no_gain;
+        if s.score > track.best {
+            track.best = s.score;
+            track.no_gain = 0;
+            if self.config.verify.restore_best {
+                track.files = self.snapshot().await;
+            }
+        } else if track.best > 0.0 {
+            track.no_gain += 1;
+        }
+        let why = if run.exit == Some(0) {
+            Some(VERIFY_PASSED)
+        } else if k > 0 && track.no_gain >= k {
+            Some("done: stop_after_no_gain")
+        } else {
+            None
+        };
+        Some((seq, why))
+    }
+
+    /// With `restore_best`, puts the best files back when the turn ends below
+    /// them.  A command since the last run may have changed files, even fixed
+    /// them, so the files are scored again first.  Files no run could score
+    /// stay as they are, and so do a cancelled turn's: a cancel means stop
+    /// touching things, and the user may want to see where it got to.
+    async fn verify_end(
+        &self,
+        mut parent: Seq,
+        token: &CancellationToken,
+        track: &mut Track,
+        pending: &mut Vec<InboxMsg>,
+        inbox: &mut UnboundedReceiver<InboxMsg>,
+    ) -> Seq {
+        if !self.config.verify.restore_best || track.files.is_none() || token.is_cancelled() {
+            return parent;
+        }
+        if track.stale
+            && let Some((seq, run, s)) = self
+                .verify_run(parent, "end", token, track, pending, inbox)
+                .await
+        {
+            parent = seq;
+            if run.known {
+                track.last = s.score;
+                track.stale = false;
+            }
+        }
+        if track.stale || track.last >= track.best || token.is_cancelled() {
+            return parent;
+        }
+        let files = track.files.as_ref().expect("checked above");
+        let put = verify::restore(&self.cwd, files);
+        if put.is_empty() {
+            return parent;
+        }
+        self.emit(
+            Some(parent),
+            EventKind::FilesRestored {
+                files: put,
+                score: track.best,
+                from: track.last,
+            },
+        )
+    }
+
+    async fn snapshot(&self) -> Option<verify::Files> {
+        let cwd = self.cwd.clone();
+        tokio::task::spawn_blocking(move || verify::snapshot(&cwd))
+            .await
+            .ok()
+            .flatten()
     }
 }
+
+const VERIFY_PASSED: &str = "done: verify passed";
 
 /// Small models repeat a call word for word, a failing edit or a read of a
 /// file that hasn't changed, and each repeat costs a whole model call on a
@@ -822,7 +1083,7 @@ impl Session {
 /// misremembers (`guards.streak_note` and `guards.streak_stuck`), and sooner
 /// when no file changed meanwhile (`guards.streak_idle_stuck`).  A command
 /// that ran and failed isn't part of a streak unless
-/// `guards.exit_code_streak` says so.  Only write and edit say they changed
+/// `guards.exit_code_streak` says so.  Only the file tools say they changed
 /// a file, so any command that ran counts as one that might have.
 const REPEATED: &str = "\n[This exact call already failed the same way earlier in this turn. \
 Don't repeat it: look again at what you're changing (read the file, run the command), or take \

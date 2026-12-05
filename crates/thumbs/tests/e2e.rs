@@ -327,6 +327,66 @@ async fn continue_resumes_the_conversation_from_the_trace() {
     assert_eq!(r["session"], "task1", "--continue alone takes the newest");
 }
 
+#[tokio::test]
+async fn run_verify_scores_each_write_and_puts_back_the_best() {
+    let fake = Fake::start(vec![
+        Reply::Call(
+            "write".into(),
+            json!({"path": "a.txt", "content": "2 failed, 2 passed in 0.1s"}),
+        ),
+        Reply::Call(
+            "write".into(),
+            json!({"path": "a.txt", "content": "3 failed, 1 passed in 0.1s"}),
+        ),
+        Reply::Text("unreached"),
+    ])
+    .await;
+    let config = "[verify]\nstop_after_no_gain = 2\nrestore_best = true\n";
+    let s = Scratch::new("verify", config);
+    std::fs::write(s.work().join("a.txt"), "1 failed, 1 passed in 0.1s").unwrap();
+    let o = s
+        .out(
+            Some(&fake),
+            &[
+                "run",
+                "--tools",
+                "pi",
+                "--json",
+                "--verify",
+                "cat a.txt; exit 1",
+                "fix a.txt",
+            ],
+        )
+        .await;
+    let r: Value = serde_json::from_slice(&o.stdout).unwrap();
+    assert_eq!(r["reason"], "done: stop_after_no_gain");
+    assert_eq!(r["steps"], 2);
+    assert_eq!(fake.requests().len(), 2);
+    assert_eq!(
+        std::fs::read_to_string(s.work().join("a.txt")).unwrap(),
+        "1 failed, 1 passed in 0.1s",
+        "neither write beat the baseline's 0.5"
+    );
+    let trace = std::fs::read_to_string(r["trace"].as_str().unwrap()).unwrap();
+    let events: Vec<Value> = trace
+        .lines()
+        .map(|l| serde_json::from_str(l).unwrap())
+        .collect();
+    let whys: Vec<&str> = events
+        .iter()
+        .filter(|e| e["kind"] == "verify.ran")
+        .map(|e| e["why"].as_str().unwrap())
+        .collect();
+    assert_eq!(whys, ["start", "change", "change"]);
+    let back = events
+        .iter()
+        .find(|e| e["kind"] == "files.restored")
+        .unwrap();
+    assert_eq!(back["files"], json!(["a.txt"]));
+    let stderr = String::from_utf8_lossy(&o.stderr);
+    assert!(stderr.contains("= restored a.txt"), "{stderr}");
+}
+
 /// Reads lines from a child's stdout as server messages.
 struct Lines {
     inner: tokio::io::Lines<BufReader<tokio::process::ChildStdout>>,

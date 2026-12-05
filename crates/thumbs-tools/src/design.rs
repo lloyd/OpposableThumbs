@@ -11,9 +11,9 @@ use crate::edit_lines::EditLines;
 use crate::numbered::{LineStyle, NumberedRead};
 use crate::patch::ApplyPatch;
 
-/// Every tool that changes a file's text, by name, so trace readers can
-/// tell an edit from a look.
-pub const FILE_TOOLS: [&str; 5] = ["write", "edit", "edit_lines", "edit_anchor", "apply_patch"];
+/// Every tool that changes a file's text, by name.  The loop's guards need
+/// it too, so it lives in the engine.
+pub use thumbs_core::tool::FILE_TOOLS;
 
 /// The `read` an edit design needs, when it isn't the plain one.
 pub fn read_for(mode: EditMode) -> Option<Arc<dyn Tool>> {

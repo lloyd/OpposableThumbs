@@ -34,6 +34,11 @@ pub enum Effect {
     Ran,
 }
 
+/// Every built-in tool that changes a file's text, by name: the loop's
+/// guards need to know a failed edit from a failed look, and a failed call
+/// says nothing about what it would have changed.  Trace readers use it too.
+pub const FILE_TOOLS: [&str; 5] = ["write", "edit", "edit_lines", "edit_anchor", "apply_patch"];
+
 impl ToolResult {
     pub fn ok(content: impl Into<String>) -> Self {
         ToolResult {
