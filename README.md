@@ -92,15 +92,15 @@ The first version is on master: a node with sessions, inboxes and a live registr
 | `thumbs-proto` | The wire types.  serde and nothing else |
 | `thumbs-core` | The node: sessions, the loop, inboxes, the registry, `tool_search` and `tool_call`, the trace writer, config.  It defines the `Tool`, `Host`, `Model` and `Searcher` traits |
 | `thumbs-model` | Streaming clients for OpenAI-compatible servers and the Anthropic Messages API |
-| `thumbs-tools` | read, write, edit, bash, grep, find, ls (Pi's set, in pure Rust), the edit designs (`edit_lines`, `edit_anchor`, `apply_patch`), the agent tools and `tool_put` |
+| `thumbs-tools` | read, write, edit, bash, grep, find, ls (Pi's set, in pure Rust), the agent tools and `tool_put` |
 | `thumbs-mcp` | MCP servers as tools, over stdio or streamable HTTP |
 | `thumbs-trace` | Reading, searching and analysing traces, the HTML pages and the `trace_*` tools the agent uses on itself |
 | `thumbs-web` | The node's HTTP endpoint: the WebSocket transport and a live web UI with no JavaScript |
 | `thumbs-tui` | The terminal client |
 | `thumbs-mac` | The Mac app (egui), and the bundler that builds `OpposableThumbs.app` |
-| `thumbs` | The binary: `node`, `run`, `attach`, `tools`, `trace`, `mcp`, `replay` |
+| `thumbs` | The binary: `node`, `run`, `attach`, `tools`, `trace`, `mcp` |
 | `xtask` | The gate (rule 26) |
-| `bench/` | Python: the Polyglot runner, the replay scorer, the token-counting proxy, the Harbor adapter and the `opposablethumbs` driver package |
+| `bench/` | Python: the Polyglot runner, the token-counting proxy, the Harbor adapter and the `opposablethumbs` driver package |
 
 ### Running it
 
@@ -156,36 +156,33 @@ system_prompt_file = "~/dev/ot-bench/pi-profile/system.txt"  # or system_prompt;
 tool_text_file = "~/dev/ot-bench/pi-profile/tools.json"      # {"bash": {"description": "...", "input_schema": {...}}}
 tool_order = ["read", "bash", "edit", "write"]
 error_prefix = false        # "error: " in front of a failed tool's output
+reasoning = "keep"          # thinking goes back with each assistant turn; "turn" only since the turn began, "drop" never
+on_length = "end"           # a reply that is all thinking, cut off, ends the turn; "nudge" tells it to act, once a turn
 
 [guards]                    # 0 turns a count off
 repeats = false             # flag a call that comes back exactly as before
 streak_note = 0             # one tool's failures in a row before "stop and look again"
 stuck_after = 0             # repeats before the turn ends "stuck"
+stuck_after_fail = 0        # the same for a call that failed the same way, nothing changed between
 streak_stuck = 0            # one tool's failures in a row before the turn ends "stuck"
+streak_idle_stuck = 0       # the same, sooner, when no file changed since the first (any command counts as a change)
+exit_code_streak = true     # a command that ran and exited nonzero counts as a failure in a streak
 
 [builtins]
 edit = "strict"             # "lenient" guesses at malformed calls, ignores stray spaces and shows near misses
 bash_output = "tail"        # Pi's last 2000 lines or 50KB, or "head_tail" for the first 60 and last 40
+edit_applied = false        # an edit already in the file (newText of two or more whole lines) succeeds, saying where
+edit_aliases = false        # lenient edit mixes key names freely and adds input_file, file_path, search, output_text and the like
+edit_context = false        # edit errors show the file with line numbers, or the lines around each match
 ```
+
+Left out, OT sends thinking back within a turn (`reasoning = "turn"`, about what Gemma 4's chat template renders unless llama.cpp asks it to preserve thinking, which it does by default).  That keeps old turns' thinking out of the context, and costs a prompt cache miss at each new turn, back to the start of the last one.  It also nudges once when a reply is all thinking, ends a turn on the second identical failure with nothing changed between (`stuck_after_fail = 2`) or on four failures in a row with nothing changed (`streak_idle_stuck = 4`), and has the three edit switches on.  A turn a guard ends says which in its reason (`stuck: streak_idle_stuck`), and each `tool.returned` says whether the call changed files or ran a command.
 
 Pi's prompt and tool text aren't ours to commit, so `python3 bench/pi_profile.py` pulls them out of a Pi session into `~/dev/ot-bench/pi-profile/`, and `bench/run_polyglot.py run --agent ot --thumbs-config FILE` runs one ablation into `runs/ot-<file name>-<timestamp>`.
 
 ### Traces
 
 Every session writes `~/.thumbs/traces/<session>.jsonl`, with payloads in `blobs/`.  `thumbs trace ls | show | why | calls | stats | search | html` reads them, and a running node serves the pages at `/traces`.  The page for a session has a timeline of every model and tool call, each turn's cost, prompt cache use per call, the tool sequence, the conversation and the causal tree.  The agent reads its own traces with `trace_list`, `trace_search`, `trace_show`, `trace_why` and `trace_stats`.
-
-### Replay
-
-`thumbs replay` is the tool design bench: it goes back to the model calls in recorded traces that changed a file, rebuilds the files as they were (the starting files plus every earlier successful write and edit), asks the model again with another prompt and tool set, and scores the call it makes.  That's one model call per sample instead of a whole task.  A design is a config file, so the one that wins goes straight into a full run with `--thumbs-config`.  `[builtins] edit` picks the edit tool: `lines` (`edit_lines` replaces a numbered line range, and `read` numbers lines), `anchor` (`edit_anchor` names lines by number and a two-letter hash of their text, which `read` shows, and refuses a stale one) or `patch` (`apply_patch` takes a unified diff and matches its context loosely).
-
-```sh
-thumbs --trace-dir RUN/ot-traces replay points --first-change-only
-thumbs --trace-dir RUN/ot-traces replay run --stub-root ~/dev/ot-bench/polyglot-benchmark \
-  --design a.toml --design b.toml --samples 4 --first-change-only --out OUT
-python3 bench/replay_score.py OUT          # runs each exercise's tests on what every call left
-```
-
-The history before a point stays as recorded, earlier tool calls included, so a design meets calls to tools it doesn't have.  `--first-change-only` keeps the points with no earlier file-changing call, and earlier `read` results are shown the way the design's own `read` shows them.  A point after a shell command that might have changed files is flagged `impure`, since the rebuild only knows about writes and edits.
 
 ### Driving it from Python
 
