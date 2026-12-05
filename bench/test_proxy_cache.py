@@ -185,6 +185,12 @@ class CacheTest(unittest.TestCase):
         self.assertNotIn(b"aaaa1111", second)
         self.assertEqual(len(self.upstream.calls), 1)
 
+    def test_test_runner_durations_share_a_key(self):
+        _, how1 = self.post(ask("1 failed in 0.09s"))
+        _, how2 = self.post(ask("1 failed in 0.06s"))
+        _, how3 = self.post(ask("2 failed in 0.06s"))
+        self.assertEqual((how1, how2, how3), ("miss", "hit", "miss"))
+
     def test_replay_keeps_status_and_headers(self):
         self.post(ask())
         req = urllib.request.Request(
