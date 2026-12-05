@@ -8,6 +8,9 @@
 //! one becomes the string "null", and a fuzzy edit match rewrites the lines
 //! it touches in normalized form.  The short result strings are Pi's
 //! behaviour, the way an exit code is, not its prompt text.
+//!
+//! Those strings come from Pi (https://github.com/badlogic/pi-mono), copyright
+//! Mario Zechner, under the MIT license.
 
 use std::ffi::CString;
 use std::io;
