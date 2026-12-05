@@ -276,6 +276,7 @@ impl Chat {
             EventKind::FilesRestored { files, score, .. } => {
                 self.note(format!("restored {} at score {score:.3}", files.join(", ")))
             }
+            EventKind::ScriptStep { what, text, .. } => self.note(format!("{what} · {text}")),
             EventKind::Error { message } => {
                 self.items.push(Item::Error {
                     text: message.clone(),

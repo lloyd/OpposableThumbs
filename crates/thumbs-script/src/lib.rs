@@ -4,11 +4,13 @@
 //! coroutine, the request crosses to tokio, and the reply resumes it.  The
 //! harness enforces the budget around the VM's own fuel and memory limits.
 
+pub mod adapter;
 pub mod connect;
 pub mod fake;
 mod json;
 pub mod net;
 mod sched;
+pub mod tool;
 
 use std::sync::Arc;
 use std::time::Duration;

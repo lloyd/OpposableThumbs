@@ -655,6 +655,9 @@ impl Transcript {
                 esc(name)
             ),
             EventKind::Error { message } => error_fragment(message),
+            EventKind::ScriptStep { what, text, .. } => {
+                format!("<div class=meta>{} · {}</div>\n", esc(what), esc(text))
+            }
             EventKind::VerifyRan {
                 why, exit, score, ..
             } => format!(

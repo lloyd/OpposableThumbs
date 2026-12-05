@@ -1057,4 +1057,8 @@ impl Host for Node {
     fn trace_dir(&self) -> PathBuf {
         Node::trace_dir(self)
     }
+
+    fn put_blob(&self, bytes: &[u8]) -> thumbs_proto::BlobRef {
+        self.blobs.put(bytes)
+    }
 }
