@@ -10,7 +10,7 @@ use thumbs_proto::{Event, EventKind};
 
 use crate::config::SessionConfig;
 use crate::model::{ChatMessage, ChatRequest, ChatResponse, Role};
-use crate::session::{push_user, truncate};
+use crate::session::truncate;
 use crate::trace::Blobs;
 
 /// What a resumed session starts from.
@@ -79,11 +79,7 @@ pub(crate) fn rebuild(
             .then(|| blobs.get(resp))
             .flatten()
             .and_then(|b| serde_json::from_slice(&b).ok());
-        // A nudge after the call means the loop dropped its reply, which was
-        // all thinking (`on_length = "nudge"`).
-        if let Some(r) = resp
-            && !rest.iter().any(|e| nudge(e).is_some())
-        {
+        if let Some(r) = resp {
             answer(&mut convo, e.seq, r, rest, blobs, cfg);
         }
     }
@@ -94,24 +90,16 @@ pub(crate) fn rebuild(
             } else {
                 format!("[from {from}] {text}")
             };
-            push_user(&mut convo, text);
-        } else if let Some(text) = nudge(e) {
-            push_user(&mut convo, text.to_string());
+            match convo.last_mut() {
+                Some(last) if last.role == Role::User => {
+                    last.content.push_str("\n\n");
+                    last.content.push_str(&text);
+                }
+                _ => convo.push(ChatMessage::new(Role::User, text)),
+            }
         }
     }
     Ok(convo)
-}
-
-/// The text of a message the loop itself sent the model as the user.
-fn nudge(e: &Event) -> Option<&str> {
-    match &e.kind {
-        EventKind::Message {
-            role,
-            text,
-            from: Some(from),
-        } if role == "user" && from == "thumbs" => Some(text),
-        _ => None,
-    }
 }
 
 /// Appends the model's reply and, for each tool call, what the loop told the
@@ -131,9 +119,10 @@ fn answer(
         }
     }
     convo.push(ChatMessage {
+        role: Role::Assistant,
+        content: r.text,
         tool_calls: calls.clone(),
-        reasoning: r.reasoning,
-        ..ChatMessage::new(Role::Assistant, r.text)
+        tool_call_id: None,
     });
     for c in calls {
         let returned = after.iter().find_map(|e| match &e.kind {
@@ -162,8 +151,10 @@ fn answer(
             None => "cancelled".to_string(),
         };
         convo.push(ChatMessage {
+            role: Role::Tool,
+            content,
+            tool_calls: vec![],
             tool_call_id: Some(c.id),
-            ..ChatMessage::new(Role::Tool, content)
         });
     }
 }

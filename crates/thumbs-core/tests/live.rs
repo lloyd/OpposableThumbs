@@ -110,7 +110,6 @@ impl Model for Local {
                 .unwrap_or("")
                 .into(),
             ttft_ms: 0,
-            reasoning: msg["reasoning_content"].as_str().unwrap_or("").into(),
         })
     }
 }

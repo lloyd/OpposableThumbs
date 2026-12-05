@@ -802,7 +802,6 @@ mod tests {
             preview: "fn main".into(),
             output: "blob:y".into(),
             bytes: 5120,
-            effect: String::new(),
         }));
         assert!(call.contains("id=\"t-call_1\""));
         assert!(

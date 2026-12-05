@@ -87,7 +87,6 @@ async fn turn(s: Shared, live: broadcast::Sender<Event>, text: String) {
             preview: preview.into(),
             output: "blob:1".into(),
             bytes: 18_230,
-            effect: String::new(),
         },
     );
     let answer = "It's a tiny Rust tool harness for testing how far tool search can go.\nEvery UI is a client of one node.";

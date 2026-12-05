@@ -209,11 +209,6 @@ pub enum EventKind {
         preview: String,
         output: BlobRef,
         bytes: u64,
-        /// What the call did that the loop's guards count: `changed` (files
-        /// written), `ran` (a command ran) or empty.  An ablation reads it to
-        /// tell which guard ended a turn and why.
-        #[serde(default, skip_serializing_if = "String::is_empty")]
-        effect: String,
     },
     #[serde(rename = "tool.searched")]
     ToolSearched {

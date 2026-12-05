@@ -85,7 +85,6 @@ fn script() -> Vec<ServerMsg> {
                 preview: "# Opposable thumbs".into(),
                 output: "blob:bb".into(),
                 bytes: 5120,
-                effect: String::new(),
             },
         ),
         ev(

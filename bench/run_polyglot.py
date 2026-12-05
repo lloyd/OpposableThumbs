@@ -39,10 +39,8 @@ through the OT_BENCH_API_KEY environment variable: never argv, logs or
 meta.json.
 
 Results go to ~/dev/ot-bench/runs/<agent>-<timestamp>/: results.jsonl (one
-line per exercise and rep, in the order they finished), summary.txt,
-meta.json, proxy.jsonl (proxy-<n>.jsonl with --jobs), per-attempt agent and
-test logs, and the final solution files under work/ (work/r<k>/ with
---repeat).
+line per exercise), summary.txt, meta.json, proxy.jsonl, per-attempt agent
+and test logs, and the final solution files under work/.
 
 Agents:
     pi  Pi with its four tools and --continue for the retry turn.  By
@@ -68,22 +66,6 @@ thumbs build runs Pi-equivalent and then one lever at a time:
 file's name, so that run lands in ot-pi-equiv-<timestamp> (and +guards.toml in
 ot-plus-guards-<timestamp>).  The config is
 copied into the run dir, and each trace's session.opened has all of it.
-
-The screen (wip/20261205-hill-climb.md) trades one long serial run for many
-short parallel ones:
-    python3 bench/run_polyglot.py run --agent ot --tasks-file bench/polyglot_screen.txt \
-        --jobs 4 --repeat 3 --base-url http://127.0.0.1:8081
---tasks-file is --subset under the name a screen file goes by.  --jobs N runs
-N tasks at once, each with its own proxy (proxy-<n>.jsonl), so a task's tokens
-are the calls on its own proxy and never a neighbour's; the server needs at
-least N slots (llama-server --parallel N) or tasks queue inside it.  Tokens
-and requests mean the same at any --jobs; wall time doesn't, since tasks
-share the server.  --repeat K runs the whole set K times into one
-run dir, and each result says which rep it was, so `summary` can show each
-task's mean over the reps and every rep's totals, which is the run-to-run
-spread a lever has to beat.  --base-url is --upstream: a server root or its
-/v1 URL, which reaches both agents through the proxy, or directly with
---no-proxy.
 """
 
 import argparse
@@ -91,7 +73,6 @@ import concurrent.futures
 import glob
 import json
 import os
-import queue
 import re
 import shutil
 import signal
@@ -99,7 +80,6 @@ import socket
 import subprocess
 import sys
 import tempfile
-import threading
 import time
 
 HERE = os.path.dirname(os.path.abspath(__file__))
@@ -110,18 +90,11 @@ KEY_ENV = "OT_BENCH_API_KEY"
 # Pi's models.json caps each reply at this, so ot gets the same cap; without
 # it a small model's runaway reply can run until the turn times out.
 MAX_TOKENS = 8192
-# Set when a run is interrupted or a task fails, so every task still running
-# with --jobs kills its agent instead of finishing a turn nobody will read.
-STOP = threading.Event()
 
 sys.path.insert(0, HERE)
 
 import report  # noqa: E402
 import scoring  # noqa: E402
-
-
-class Interrupted(Exception):
-    pass
 
 ADDENDUM = """
 ####
@@ -259,12 +232,6 @@ def clip(text, head=120, tail=30):
     return "\n".join(lines[:head] + [f"... {len(lines) - head - tail} lines cut ..."] + lines[-tail:])
 
 
-def server_root(url):
-    """A server root from a root or a /v1 URL: the proxy adds the client's own /v1 path."""
-    root = url.rstrip("/")
-    return root[: -len("/v1")] if root.endswith("/v1") else root
-
-
 def api_base(upstream):
     """The /v1 base URL agents use for a server root."""
     up = upstream.rstrip("/")
@@ -364,9 +331,8 @@ def run_measured(argv, cwd, env, timeout, log_prefix):
             pid, status, usage = os.wait4(proc.pid, os.WNOHANG)
             if pid:
                 break
-            stopped = STOP.is_set()
-            if stopped or time.monotonic() - started > timeout:
-                timed_out = not stopped
+            if time.monotonic() - started > timeout:
+                timed_out = True
                 os.killpg(proc.pid, signal.SIGKILL)
                 pid, status, usage = os.wait4(proc.pid, 0)
                 break
@@ -389,13 +355,12 @@ def run_measured(argv, cwd, env, timeout, log_prefix):
 class PiAgent:
     name = "pi"
 
-    def __init__(self, args, run_dir, base_url, slot=None):
+    def __init__(self, args, run_dir, base_url):
         self.bin = resolve_bin(args.pi_bin)
         self.provider = args.pi_provider or "otbench"
         self.model = args.pi_model or args.model
         self.sessions = os.path.join(run_dir, "pi-sessions")
-        # With --jobs each slot has its own proxy, so its own models.json to point at it.
-        self.agent_dir = os.path.join(run_dir, "pi-agent" if slot is None else f"pi-agent-{slot}")
+        self.agent_dir = os.path.join(run_dir, "pi-agent")
         if args.pi_provider:
             providers = {args.pi_provider: {"apiKey": "$" + KEY_ENV}} if args.api_key_cmd else None
         else:
@@ -465,8 +430,7 @@ def help_flags(text):
 class OtAgent:
     name = "ot"
 
-    # slot is unused: thumbs takes its base URL on every command line, so nothing per slot lives on disk.
-    def __init__(self, args, run_dir, base_url, slot=None):
+    def __init__(self, args, run_dir, base_url):
         self.bin = resolve_bin(args.thumbs_bin or newest_thumbs())
         self.model = args.model
         self.kind = args.kind
@@ -555,45 +519,22 @@ def test_env(args):
     return env
 
 
-def task_key(name, rep, repeat):
-    """What names a task's sessions, logs and kept files: its name, plus its rep when there are several."""
-    return name if repeat <= 1 else f"{name}.r{rep}"
-
-
-def work_path(task, rep, repeat):
-    """Where a task's solution is kept, relative to the run dir."""
-    return os.path.join("work", task) if repeat <= 1 else os.path.join("work", f"r{rep}", task)
-
-
-def run_task(ex, agent, proxy, args, run_dir, rep=1):
-    repeat = getattr(args, "repeat", 1)
-    key = task_key(ex.name, rep, repeat)
+def run_task(ex, agent, proxy, args, run_dir):
     logs = os.path.join(run_dir, "logs")
     os.makedirs(logs, exist_ok=True)
     workdir = tempfile.mkdtemp(prefix="ot-polyglot-")
-    try:
-        return run_attempts(ex, agent, proxy, args, run_dir, rep, key, logs, workdir)
-    finally:
-        shutil.rmtree(workdir, ignore_errors=True)
-
-
-def run_attempts(ex, agent, proxy, args, run_dir, rep, key, logs, workdir):
     ex.prepare(workdir)
     env = agent_env(agent, args, fetch_key(args.api_key_cmd))
     tenv = test_env(args)
-    work = work_path(ex.name, rep, getattr(args, "repeat", 1))
-    row = {"task": ex.name, "lang": ex.lang, "rep": rep, "work": work, "attempts": [],
-           "pass@1": False, "pass@2": False}
+    row = {"task": ex.name, "lang": ex.lang, "attempts": [], "pass@1": False, "pass@2": False}
     prompt = ex.prompt()
     for attempt in range(1, args.tries + 1):
         t0 = time.time()
-        log_prefix = os.path.join(logs, f"{key.replace('/', '-')}.{attempt}")
-        stats = run_measured(agent.command(workdir, key, prompt, attempt), workdir, env, args.timeout, log_prefix)
-        if STOP.is_set():
-            raise Interrupted(key)
+        log_prefix = os.path.join(logs, f"{ex.name.replace('/', '-')}.{attempt}")
+        stats = run_measured(agent.command(workdir, ex.name, prompt, attempt), workdir, env, args.timeout, log_prefix)
         with open(log_prefix + ".out", errors="replace") as f:
             stdout = f.read()
-        agent.finished(key, stdout)
+        agent.finished(ex.name, stdout)
         reported = agent.usage(stdout)
         if proxy:
             time.sleep(0.3)
@@ -614,7 +555,8 @@ def run_attempts(ex, agent, proxy, args, run_dir, rep, key, logs, workdir):
                 row[f"pass@{k}"] = True
             break
         prompt = ex.retry_prompt(out)
-    ex.keep(workdir, os.path.join(run_dir, work))
+    ex.keep(workdir, os.path.join(run_dir, "work", ex.name))
+    shutil.rmtree(workdir, ignore_errors=True)
     return finish_row(row)
 
 
@@ -639,7 +581,7 @@ def rescore_task(row, args, run_dir):
     workdir = tempfile.mkdtemp(prefix="ot-rescore-")
     try:
         ex.prepare(workdir)
-        found = ex.restore(os.path.join(run_dir, row.get("work") or os.path.join("work", ex.name)), workdir)
+        found = ex.restore(os.path.join(run_dir, "work", ex.name), workdir)
         ok, out, test_s, scored = ex.test(workdir, test_env(args))
     finally:
         shutil.rmtree(workdir, ignore_errors=True)
@@ -654,8 +596,8 @@ def cmd_rescore(args):
     with open(os.path.join(run_dir, "rescored.jsonl"), "w") as f:
         for r in scored:
             f.write(json.dumps(r) + "\n")
-    for r in sorted(scored, key=report.order):
-        print(f"{task_label(r):32} {r['tests_passed']:3}/{r['tests_total']:<3} partial={r['partial']:.3f} "
+    for r in scored:
+        print(f"{r['task']:32} {r['tests_passed']:3}/{r['tests_total']:<3} partial={r['partial']:.3f} "
               f"pass={r['rescore_pass']!s:5} files={r['rescore_files']}")
     text = summary_text(run_dir, scored)
     with open(os.path.join(run_dir, "summary.rescored.txt"), "w") as f:
@@ -672,10 +614,6 @@ def summary_text(run_dir, rows):
     return f"{head}{report.summary(rows)}\n"
 
 
-def task_label(row):
-    return row["task"] if row.get("rep") is None else f"{row['task']} r{row['rep']}"
-
-
 def run_label(args):
     """The ablation a run is named for: --label, or the ot config file's name.
 
@@ -689,127 +627,50 @@ def run_label(args):
     return re.sub(r"[^A-Za-z0-9._-]+", "-", label).strip("-")
 
 
-def make_agent(args, run_dir, base_url, slot):
-    cls = AGENTS[args.agent]
-    # Without --jobs the call stays the three-argument one wrappers like claude_polyglot.py patch.
-    return cls(args, run_dir, base_url) if slot is None else cls(args, run_dir, base_url, slot=slot)
-
-
-def make_slots(args, run_dir, started):
-    """One (proxy, agent) per task that can run at once.
-
-    Each slot has its own proxy because a task's tokens are the proxy's
-    calls during its turns, and with tasks overlapping only a proxy of its
-    own keeps a neighbour's calls out.  Without a proxy nothing is shared
-    by time, so one agent serves every slot.  `started` collects proxies
-    as they come up, so the caller can stop them if a later one fails.
-    """
-    if args.no_proxy:
-        agent = make_agent(args, run_dir, api_base(args.upstream), None)
-        return [(None, agent)] * args.jobs
-    slots = []
-    for n in range(1, args.jobs + 1):
-        one = args.jobs == 1
-        proxy = Proxy(args.upstream, os.path.join(run_dir, "proxy.jsonl" if one else f"proxy-{n}.jsonl"))
-        started.append(proxy)
-        slots.append((proxy, make_agent(args, run_dir, proxy.base_url, None if one else n)))
-    return slots
-
-
-def run_all(exercises, slots, args, run_dir):
-    """Run every (rep, task), args.jobs at once, and append each row as it finishes.
-
-    Only this thread writes results.jsonl and prints, so lines never
-    interleave; rows land in finishing order, and summaries sort them.
-    """
-    free = queue.Queue()
-    for slot in slots:
-        free.put(slot)
-
-    def work(ex, rep):
-        proxy, agent = free.get()
-        try:
-            return run_task(ex, agent, proxy, args, run_dir, rep)
-        finally:
-            free.put((proxy, agent))
-
-    rows = []
-    pool = concurrent.futures.ThreadPoolExecutor(max_workers=args.jobs)
-    try:
-        futures = [pool.submit(work, ex, rep) for rep in range(1, args.repeat + 1) for ex in exercises]
-        for fut in concurrent.futures.as_completed(futures):
-            row = fut.result()
-            rows.append(row)
-            with open(os.path.join(run_dir, "results.jsonl"), "a") as f:
-                f.write(json.dumps(row) + "\n")
-            name = task_label(row) if args.repeat > 1 else row["task"]
-            print(f"{name:32} pass@1={row['pass@1']!s:5} pass@2={row['pass@2']!s:5} "
-                  f"{row['tests_passed']:3}/{row['tests_total']:<3} {row['wall_s']:7.1f}s "
-                  f"{report.fmt(row['requests']):>3} req {report.fmt(row['prompt_tokens']):>7} in "
-                  f"{report.fmt(row['completion_tokens']):>6} out", flush=True)
-    except BaseException:
-        STOP.set()
-        pool.shutdown(wait=True, cancel_futures=True)
-        raise
-    pool.shutdown()
-    return rows
-
-
 def cmd_run(args):
-    STOP.clear()
-    if args.jobs < 1 or args.repeat < 1:
-        raise SystemExit("--jobs and --repeat take a number from 1 up")
     if args.pi_provider:
         args.no_proxy = True
     if args.thumbs_config:
         # The agent runs in the exercise dir, so a relative path would miss.
         args.thumbs_config = os.path.abspath(os.path.expanduser(args.thumbs_config))
-    if not args.no_proxy:
-        args.upstream = server_root(args.upstream)
-    args.subset = os.path.abspath(os.path.expanduser(args.subset))
     names = load_subset(args.subset)
     if args.only:
         names = [n for n in names if n in args.only]
-    # A task listed twice would share session ids, logs and kept files with itself.
-    names = list(dict.fromkeys(names))
-    if not names:
-        raise SystemExit(f"no tasks to run from {args.subset}")
-    # Read up front, so a misspelled task fails before the run dir and the proxies exist.
-    exercises = []
-    for name in names:
-        try:
-            exercises.append(Exercise(args.repo, name))
-        except (OSError, ValueError, KeyError) as e:
-            raise SystemExit(f"{name} from {args.subset} isn't an exercise in {args.repo}: {e}")
     stamp = time.strftime("%Y%m%d-%H%M%S")
     label = run_label(args)
     run_dir = os.path.join(args.runs, "-".join(p for p in (args.agent, label, stamp) if p))
     os.makedirs(run_dir)
     if args.agent == "ot" and args.thumbs_config:
         shutil.copy(args.thumbs_config, os.path.join(run_dir, "thumbs-config.toml"))
-    proxies = []
+    proxy = None if args.no_proxy else Proxy(args.upstream, os.path.join(run_dir, "proxy.jsonl"))
+    base_url = proxy.base_url if proxy else api_base(args.upstream)
+    agent = AGENTS[args.agent](args, run_dir, base_url)
+    commit = subprocess.run(["git", "-C", args.repo, "rev-parse", "HEAD"],
+                            capture_output=True, text=True).stdout.strip()
+    meta = {"agent": args.agent, "version": agent.version(), "model": args.pi_model or args.model,
+            "upstream": args.upstream, "kind": args.kind, "proxy": not args.no_proxy,
+            "pi_provider": args.pi_provider, "api_key_cmd": bool(args.api_key_cmd),
+            "subset": os.path.basename(args.subset), "polyglot_commit": commit,
+            "timeout_s": args.timeout, "tries": args.tries, "label": label,
+            "command": " ".join(redact_argv(sys.argv)), "started": stamp}
+    if args.agent == "ot":
+        meta.update({"thumbs_bin": agent.bin, "thumbs_config": args.thumbs_config, "continues": agent.can_continue()})
+    with open(os.path.join(run_dir, "meta.json"), "w") as f:
+        json.dump(meta, f, indent=2)
+    print(f"run dir {run_dir}", flush=True)
     rows = []
     try:
-        slots = make_slots(args, run_dir, proxies)
-        agent = slots[0][1]
-        commit = subprocess.run(["git", "-C", args.repo, "rev-parse", "HEAD"],
-                                capture_output=True, text=True).stdout.strip()
-        meta = {"agent": args.agent, "version": agent.version(), "model": args.pi_model or args.model,
-                "upstream": args.upstream, "kind": args.kind, "proxy": not args.no_proxy,
-                "pi_provider": args.pi_provider, "api_key_cmd": bool(args.api_key_cmd),
-                "subset": os.path.basename(args.subset), "subset_path": args.subset, "tasks": len(names),
-                "polyglot_commit": commit, "timeout_s": args.timeout, "tries": args.tries, "label": label,
-                "jobs": args.jobs, "repeat": args.repeat,
-                "command": " ".join(redact_argv(sys.argv)), "started": stamp}
-        if args.agent == "ot":
-            meta.update({"thumbs_bin": agent.bin, "thumbs_config": args.thumbs_config,
-                         "continues": agent.can_continue()})
-        with open(os.path.join(run_dir, "meta.json"), "w") as f:
-            json.dump(meta, f, indent=2)
-        print(f"run dir {run_dir}", flush=True)
-        rows = run_all(exercises, slots, args, run_dir)
+        for name in names:
+            row = run_task(Exercise(args.repo, name), agent, proxy, args, run_dir)
+            rows.append(row)
+            with open(os.path.join(run_dir, "results.jsonl"), "a") as f:
+                f.write(json.dumps(row) + "\n")
+            print(f"{name:32} pass@1={row['pass@1']!s:5} pass@2={row['pass@2']!s:5} "
+                  f"{row['tests_passed']:3}/{row['tests_total']:<3} {row['wall_s']:7.1f}s "
+                  f"{report.fmt(row['requests']):>3} req {report.fmt(row['prompt_tokens']):>7} in "
+                  f"{report.fmt(row['completion_tokens']):>6} out", flush=True)
     finally:
-        for proxy in proxies:
+        if proxy:
             proxy.stop()
     if rows:
         text = summary_text(run_dir, rows)
@@ -826,14 +687,13 @@ def main():
 
     run = sub.add_parser("run", help="run an agent on the subset")
     run.add_argument("--agent", choices=sorted(AGENTS), required=True)
-    run.add_argument("--subset", "--tasks-file", dest="subset", default=os.path.join(HERE, "polyglot_subset.txt"),
-                     help="file of task names, one per line, # comments allowed (e.g. bench/polyglot_screen.txt)")
+    run.add_argument("--subset", default=os.path.join(HERE, "polyglot_subset.txt"))
     run.add_argument("--only", nargs="*", help="exercise names from the subset, e.g. python/bowling")
     run.add_argument("--repo", default=repo)
     run.add_argument("--runs", default=os.path.join(BENCH, "runs"))
     run.add_argument("--venv", default=venv)
-    run.add_argument("--upstream", "--base-url", dest="upstream", default="http://127.0.0.1:8080",
-                     help="model server root or its /v1 URL: the proxy's target, or the agent's with --no-proxy")
+    run.add_argument("--upstream", default="http://127.0.0.1:8080",
+                     help="model server root: the proxy's target, or the agent's with --no-proxy")
     run.add_argument("--kind", choices=["openai", "anthropic", "anthropic-bearer"], default="openai",
                      help="the upstream API")
     run.add_argument("--api-key-cmd", help="shell command that prints the API key; the key is never logged")
@@ -843,8 +703,6 @@ def main():
     run.add_argument("--context", type=int, default=32768, help="context window to tell the agent about")
     run.add_argument("--timeout", type=float, default=300, help="wall-clock seconds per agent turn")
     run.add_argument("--tries", type=int, default=2)
-    run.add_argument("--jobs", type=int, default=1, help="tasks at once, each with its own proxy")
-    run.add_argument("--repeat", type=int, default=1, help="run the whole task set this many times into one run dir")
     run.add_argument("--pi-bin", default=os.environ.get("PI_BIN", "pi"))
     run.add_argument("--pi-provider", help="a provider built into Pi (implies --no-proxy)")
     run.add_argument("--pi-model", help="Pi's model id for --pi-provider (default --model)")

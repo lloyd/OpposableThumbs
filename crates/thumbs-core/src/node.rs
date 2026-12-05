@@ -29,7 +29,7 @@ use crate::search::{
 };
 use crate::session::{Filter, Session, SessionParts, Subscriber, preview};
 use crate::sources;
-use crate::tool::{Effect, Host, Tool, ToolCx, ToolResult};
+use crate::tool::{Host, Tool, ToolCx, ToolResult};
 use crate::trace::{Blobs, TraceFile, now_rfc3339, sha256_hex};
 
 /// Builds a model from config.  A hook, because core never depends on the
@@ -621,11 +621,6 @@ impl Node {
                 preview: preview(&r.content),
                 output: self.blobs.put(r.content.as_bytes()),
                 bytes: r.content.len() as u64,
-                effect: match r.effect {
-                    Effect::None => String::new(),
-                    Effect::Changed => "changed".into(),
-                    Effect::Ran => "ran".into(),
-                },
             },
         );
         (r, returned)

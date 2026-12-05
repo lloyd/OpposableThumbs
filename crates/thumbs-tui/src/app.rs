@@ -775,7 +775,6 @@ pub(crate) mod tests {
                     preview: "test result: ok. 3 passed".into(),
                     output: "blob:d".into(),
                     bytes: 30,
-                    effect: String::new(),
                 },
             ),
             ev(

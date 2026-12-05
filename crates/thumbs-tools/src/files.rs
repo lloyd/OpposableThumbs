@@ -5,7 +5,7 @@ use std::path::Path;
 
 use async_trait::async_trait;
 use serde_json::{Value, json};
-use thumbs_core::{Effect, Tool, ToolCx, ToolResult};
+use thumbs_core::{Tool, ToolCx, ToolResult};
 use thumbs_proto::ToolSpec;
 
 use crate::truncate::{self, MAX_BYTES, MAX_LINES};
@@ -193,8 +193,7 @@ impl Tool for Write {
     }
 
     async fn call(&self, cx: ToolCx, input: Value) -> ToolResult {
-        let r = finish(write(&cx, input).await);
-        if r.ok { r.with(Effect::Changed) } else { r }
+        finish(write(&cx, input).await)
     }
 }
 
@@ -364,7 +363,6 @@ mod tests {
             .await;
         assert!(r.ok, "{}", r.content);
         assert_eq!(r.content, "Successfully wrote 2 bytes to a/b/c.txt");
-        assert_eq!(r.effect, Effect::Changed);
         assert_eq!(
             fs::read_to_string(d.path().join("a/b/c.txt")).unwrap(),
             "hi"
@@ -385,6 +383,5 @@ mod tests {
         assert!(!r.ok && r.content.contains("directory"), "{}", r.content);
         let r = Write.call(cx(d.path()), json!({"path": "x"})).await;
         assert!(!r.ok && r.content.contains("`content`"));
-        assert_eq!(r.effect, Effect::None);
     }
 }

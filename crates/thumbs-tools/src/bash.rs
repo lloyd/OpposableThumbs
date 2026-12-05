@@ -6,7 +6,7 @@ use std::time::Duration;
 
 use async_trait::async_trait;
 use serde_json::{Value, json};
-use thumbs_core::{BashOutput, Effect, Tool, ToolCx, ToolResult};
+use thumbs_core::{BashOutput, Tool, ToolCx, ToolResult};
 use thumbs_proto::ToolSpec;
 
 use crate::shell::{self, Ending, Spec};
@@ -88,9 +88,6 @@ impl Bash {
                 format!("{text}\n\n{status}")
             }
         };
-        // `Effect::Ran` tells the loop's guards a command ran: it may have
-        // changed files, and a nonzero exit or a hang (a test stuck in a
-        // loop) says something about the code, not that the call was wrong.
         Ok(match run.ending {
             Ending::Exited(0) if run.out.is_empty() => ToolResult::ok("(no output)"),
             Ending::Exited(0) => ToolResult::ok(text.to_string()),
@@ -101,9 +98,8 @@ impl Bash {
                 "Command timed out after {} seconds",
                 timeout.map_or(0.0, |t| t.as_secs_f64())
             ))),
-            Ending::Cancelled => return Ok(ToolResult::err(with("Command aborted".into()))),
-        }
-        .with(Effect::Ran))
+            Ending::Cancelled => ToolResult::err(with("Command aborted".into())),
+        })
     }
 }
 
@@ -131,13 +127,11 @@ mod tests {
             .call(cx(d.path()), json!({"command": "true"}))
             .await;
         assert_eq!((r.ok, r.content.as_str()), (true, "(no output)"));
-        assert_eq!(r.effect, Effect::Ran, "it may have changed files");
         let r = Bash::default()
             .call(cx(d.path()), json!({"command": "echo nope >&2; exit 2"}))
             .await;
         assert!(!r.ok);
         assert_eq!(r.content, "nope\n\nCommand exited with code 2");
-        assert_eq!(r.effect, Effect::Ran);
         let r = Bash::default()
             .call(cx(d.path()), json!({"command": "exit 1"}))
             .await;
@@ -159,7 +153,6 @@ mod tests {
         assert!(started.elapsed() < Duration::from_secs(5));
         assert!(!r.ok);
         assert_eq!(r.content, "start\n\nCommand timed out after 0.5 seconds");
-        assert_eq!(r.effect, Effect::Ran, "a hang is news about the code");
         tokio::time::sleep(Duration::from_millis(2500)).await;
         assert!(!marker.exists(), "a child outlived the timeout");
     }
@@ -283,7 +276,6 @@ mod tests {
         let d = tempfile::tempdir().unwrap();
         let r = Bash::default().call(cx(d.path()), json!({})).await;
         assert!(!r.ok && r.content.contains("`command`"));
-        assert_eq!(r.effect, Effect::None);
         let r = Bash::default()
             .call(cx(d.path()), json!({"command": "true", "timeout": -1}))
             .await;

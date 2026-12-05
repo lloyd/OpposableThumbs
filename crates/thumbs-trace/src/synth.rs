@@ -156,7 +156,6 @@ impl Writer {
                 preview: out.chars().take(200).collect(),
                 output,
                 bytes: out.len() as u64,
-                effect: String::new(),
             },
         )
     }
