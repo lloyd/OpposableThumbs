@@ -1,2 +1,5 @@
 /target
 /.thumbs
+__pycache__/
+*.pyc
+/bench/runs/

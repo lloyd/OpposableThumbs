@@ -1,0 +1,346 @@
+//! The wire protocol between a node and its clients (README rules 3 and 4).
+//!
+//! Every transport (WebSocket text frames, stdio lines, in-process channels)
+//! carries one JSON-encoded [`ClientMsg`] or [`ServerMsg`] per frame or line.
+//! Changes here are additive: a field gets `#[serde(default)]`, a variant is
+//! appended, nothing is renamed, so an older client keeps working.
+
+use serde::{Deserialize, Serialize};
+use serde_json::Value;
+
+pub type SessionId = String;
+pub type Seq = u64;
+
+/// The session every client lands in when it doesn't ask for another one, so
+/// three UIs started with no arguments end up watching the same conversation.
+pub const DEFAULT_SESSION: &str = "main";
+
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
+#[serde(tag = "type", rename_all = "snake_case")]
+pub enum ClientMsg {
+    /// `filter` lists the event kinds the client wants, all when absent.
+    Hello {
+        client: String,
+        #[serde(default)]
+        filter: Option<Vec<String>>,
+    },
+    /// Opens a session, or returns the existing one when `session` names it.
+    Open {
+        #[serde(default)]
+        session: Option<SessionId>,
+        #[serde(default)]
+        cwd: Option<String>,
+        /// A `SessionConfig` as JSON.  Fields left out take the node's defaults.
+        #[serde(default)]
+        config: Option<Value>,
+    },
+    /// Subscribes to a session, replaying its events from sequence `from`.
+    Attach {
+        session: SessionId,
+        #[serde(default)]
+        from: Seq,
+    },
+    Detach {
+        session: SessionId,
+    },
+    /// User input.  Starts a turn when idle, lands in the inbox otherwise.
+    Say {
+        session: SessionId,
+        text: String,
+    },
+    /// An inbox message.  `urgent` cuts off the model call in progress.
+    Steer {
+        session: SessionId,
+        text: String,
+        #[serde(default)]
+        urgent: bool,
+    },
+    Cancel {
+        session: SessionId,
+    },
+    Sessions,
+    Tools,
+    ToolsPut {
+        spec: ToolSpec,
+        source: ToolSource,
+    },
+    ToolsDrop {
+        name: String,
+    },
+}
+
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
+#[serde(tag = "type", rename_all = "snake_case")]
+pub enum ServerMsg {
+    Welcome {
+        node: String,
+        version: String,
+        sessions: Vec<SessionInfo>,
+    },
+    Opened {
+        session: SessionInfo,
+    },
+    Event(Event),
+    /// Sent once a replay requested by `attach` has caught up to live.
+    Live {
+        session: SessionId,
+        seq: Seq,
+    },
+    Sessions {
+        sessions: Vec<SessionInfo>,
+    },
+    Tools {
+        tools: Vec<ToolSpec>,
+    },
+    Error {
+        message: String,
+    },
+}
+
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
+pub struct SessionInfo {
+    pub id: SessionId,
+    pub cwd: String,
+    pub model: String,
+    pub state: SessionState,
+    #[serde(default)]
+    pub parent: Option<SessionId>,
+    #[serde(default)]
+    pub name: Option<String>,
+    pub created_at: String,
+    #[serde(default)]
+    pub last_seq: Seq,
+}
+
+#[derive(Serialize, Deserialize, Clone, Copy, Debug, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum SessionState {
+    Idle,
+    Working,
+}
+
+/// One line of a session's trace, and one event on the wire (rule 14).
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
+pub struct Event {
+    pub seq: Seq,
+    pub parent: Option<Seq>,
+    #[serde(rename = "s")]
+    pub session: SessionId,
+    /// RFC 3339 with milliseconds, UTC.
+    pub at: String,
+    #[serde(flatten)]
+    pub kind: EventKind,
+}
+
+/// `blob:<sha256 hex>`, a payload in the content-addressed store beside the trace.
+pub type BlobRef = String;
+
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
+#[serde(tag = "kind")]
+pub enum EventKind {
+    #[serde(rename = "session.opened")]
+    SessionOpened {
+        cwd: String,
+        model: String,
+        prompt_hash: String,
+        tools_hash: String,
+        config: Value,
+        #[serde(default)]
+        parent: Option<SessionId>,
+    },
+    #[serde(rename = "turn.started")]
+    TurnStarted {},
+    #[serde(rename = "turn.ended")]
+    TurnEnded {
+        reason: String,
+        ms: u64,
+        steps: u32,
+        tokens_in: u64,
+        tokens_out: u64,
+        #[serde(default)]
+        cached: u64,
+    },
+    #[serde(rename = "model.called")]
+    ModelCalled {
+        model: String,
+        req: BlobRef,
+        resp: BlobRef,
+        tokens_in: u64,
+        tokens_out: u64,
+        /// Prompt tokens served from the model's cache (rule 11).
+        #[serde(default)]
+        cached: u64,
+        ms: u64,
+        #[serde(default)]
+        ttft_ms: u64,
+        finish: String,
+    },
+    /// Streamed text.  Sent to clients, never written to the trace (rule 14).
+    #[serde(rename = "text.delta")]
+    TextDelta { text: String },
+    /// A finished message.  `role` is `assistant` or `user`.
+    #[serde(rename = "message")]
+    Message {
+        role: String,
+        text: String,
+        #[serde(default)]
+        from: Option<String>,
+    },
+    #[serde(rename = "ask")]
+    Ask { text: String },
+    #[serde(rename = "tool.called")]
+    ToolCalled {
+        call_id: String,
+        tool: String,
+        version: u32,
+        /// The arguments, cut to a few hundred bytes for display.
+        args: String,
+        input: BlobRef,
+    },
+    #[serde(rename = "tool.returned")]
+    ToolReturned {
+        call_id: String,
+        tool: String,
+        ok: bool,
+        ms: u64,
+        /// The result, cut to a few hundred bytes for display.
+        preview: String,
+        output: BlobRef,
+        bytes: u64,
+    },
+    #[serde(rename = "tool.searched")]
+    ToolSearched {
+        looking_for: String,
+        #[serde(default)]
+        goal: String,
+        #[serde(default)]
+        domains: Vec<String>,
+        searcher: String,
+        found: Vec<String>,
+    },
+    #[serde(rename = "tools.changed")]
+    ToolsChanged {
+        name: String,
+        version: u32,
+        change: String,
+    },
+    #[serde(rename = "inbox.received")]
+    InboxReceived {
+        from: String,
+        text: String,
+        #[serde(default)]
+        urgent: bool,
+    },
+    #[serde(rename = "job.started")]
+    JobStarted { job: String, tool: String },
+    #[serde(rename = "job.finished")]
+    JobFinished { job: String, ok: bool },
+    #[serde(rename = "agent.spawned")]
+    AgentSpawned { name: String, session: SessionId },
+    #[serde(rename = "error")]
+    Error { message: String },
+}
+
+impl EventKind {
+    /// The dotted name used in traces and client filters, such as `tool.called`.
+    pub fn name(&self) -> &'static str {
+        match self {
+            EventKind::SessionOpened { .. } => "session.opened",
+            EventKind::TurnStarted {} => "turn.started",
+            EventKind::TurnEnded { .. } => "turn.ended",
+            EventKind::ModelCalled { .. } => "model.called",
+            EventKind::TextDelta { .. } => "text.delta",
+            EventKind::Message { .. } => "message",
+            EventKind::Ask { .. } => "ask",
+            EventKind::ToolCalled { .. } => "tool.called",
+            EventKind::ToolReturned { .. } => "tool.returned",
+            EventKind::ToolSearched { .. } => "tool.searched",
+            EventKind::ToolsChanged { .. } => "tools.changed",
+            EventKind::InboxReceived { .. } => "inbox.received",
+            EventKind::JobStarted { .. } => "job.started",
+            EventKind::JobFinished { .. } => "job.finished",
+            EventKind::AgentSpawned { .. } => "agent.spawned",
+            EventKind::Error { .. } => "error",
+        }
+    }
+
+    /// Whether this event is written to the trace.  Only deltas aren't.
+    pub fn traced(&self) -> bool {
+        !matches!(self, EventKind::TextDelta { .. })
+    }
+}
+
+/// What the model and every client see of a tool (rule 6).
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
+pub struct ToolSpec {
+    pub name: String,
+    pub description: String,
+    pub input_schema: Value,
+    #[serde(default = "one")]
+    pub version: u32,
+    /// `builtin`, `mcp:<server>`, `wasm` or `script`.
+    #[serde(default)]
+    pub source: String,
+    #[serde(default)]
+    pub domains: Vec<String>,
+    #[serde(default)]
+    pub chest: Option<String>,
+}
+
+fn one() -> u32 {
+    1
+}
+
+/// How a client-supplied tool runs, for `tools.put`.
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
+#[serde(tag = "type", rename_all = "snake_case")]
+pub enum ToolSource {
+    /// A shell command.  The input arrives as JSON on stdin, stdout is the result.
+    Command { command: String },
+    /// A text tool answered by the session's model with this prompt.
+    Prompt { prompt: String },
+}
+
+/// Encodes one message as a single line with no trailing newline.
+pub fn to_line<T: Serialize>(msg: &T) -> String {
+    serde_json::to_string(msg).expect("protocol types always serialize")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn event_flattens_to_one_trace_line() {
+        let e = Event {
+            seq: 41,
+            parent: Some(40),
+            session: "a1".into(),
+            at: "2026-12-04T19:30:01.120Z".into(),
+            kind: EventKind::ToolCalled {
+                call_id: "c1".into(),
+                tool: "read".into(),
+                version: 1,
+                args: "{\"path\":\"src/lib.rs\"}".into(),
+                input: "blob:9f2c".into(),
+            },
+        };
+        let line = to_line(&e);
+        assert!(line.contains("\"kind\":\"tool.called\""));
+        assert!(line.contains("\"s\":\"a1\""));
+        let back: Event = serde_json::from_str(&line).unwrap();
+        assert_eq!(back, e);
+    }
+
+    #[test]
+    fn client_messages_round_trip() {
+        let m: ClientMsg =
+            serde_json::from_str(r#"{"type":"steer","session":"main","text":"stop","urgent":true}"#).unwrap();
+        assert_eq!(
+            m,
+            ClientMsg::Steer { session: "main".into(), text: "stop".into(), urgent: true }
+        );
+        let a: ClientMsg = serde_json::from_str(r#"{"type":"attach","session":"main"}"#).unwrap();
+        assert_eq!(a, ClientMsg::Attach { session: "main".into(), from: 0 });
+    }
+}
