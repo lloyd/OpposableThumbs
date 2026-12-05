@@ -18,10 +18,16 @@ pub struct ToolResult {
 
 impl ToolResult {
     pub fn ok(content: impl Into<String>) -> Self {
-        ToolResult { ok: true, content: content.into() }
+        ToolResult {
+            ok: true,
+            content: content.into(),
+        }
     }
     pub fn err(content: impl Into<String>) -> Self {
-        ToolResult { ok: false, content: content.into() }
+        ToolResult {
+            ok: false,
+            content: content.into(),
+        }
     }
 }
 

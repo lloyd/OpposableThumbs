@@ -1,1 +1,416 @@
+//! The node's HTTP endpoint: the WebSocket transport at `/ws` and a live web
+//! UI with no JavaScript (rule 1).  It speaks to the node only through
+//! [`Connect`], so it depends on `thumbs-proto` and nothing else from the
+//! engine (rule 3).
 
+mod render;
+
+use std::convert::Infallible;
+use std::net::SocketAddr;
+use std::sync::Arc;
+use std::time::Duration;
+
+use axum::Router;
+use axum::body::Body;
+use axum::extract::ws::{Message, WebSocket, WebSocketUpgrade};
+use axum::extract::{Form, Path, Query, State};
+use axum::http::{StatusCode, header};
+use axum::response::{Html, IntoResponse, Redirect, Response};
+use axum::routing::{get, post};
+use serde::Deserialize;
+use thumbs_proto::{ClientMsg, DEFAULT_SESSION, ServerMsg, SessionInfo, SessionState, to_line};
+use tokio::net::TcpListener;
+use tokio::sync::mpsc::{self, UnboundedReceiver, UnboundedSender};
+
+/// Opens one in-process connection to the node.
+pub type Connect =
+    Arc<dyn Fn() -> (UnboundedSender<ClientMsg>, UnboundedReceiver<ServerMsg>) + Send + Sync>;
+
+/// Renders a page of trace text, run off the async threads since it reads files.
+pub type TraceIndex = Arc<dyn Fn() -> anyhow::Result<String> + Send + Sync>;
+pub type TracePage = Arc<dyn Fn(&str) -> anyhow::Result<String> + Send + Sync>;
+
+pub struct WebOptions {
+    pub listen: SocketAddr,
+    pub connect: Connect,
+    pub trace_index: Option<TraceIndex>,
+    pub trace_page: Option<TracePage>,
+}
+
+/// Binds `opts.listen` and serves until the process ends.
+pub async fn serve(opts: WebOptions) -> anyhow::Result<()> {
+    let listener = TcpListener::bind(opts.listen).await?;
+    serve_on(listener, opts).await
+}
+
+/// Serves on a listener the caller already bound, such as one on port 0.
+pub async fn serve_on(listener: TcpListener, opts: WebOptions) -> anyhow::Result<()> {
+    axum::serve(listener, router(opts)).await?;
+    Ok(())
+}
+
+#[derive(Clone)]
+struct App {
+    connect: Connect,
+    trace_index: Option<TraceIndex>,
+    trace_page: Option<TracePage>,
+}
+
+fn router(opts: WebOptions) -> Router {
+    let app = App {
+        connect: opts.connect,
+        trace_index: opts.trace_index,
+        trace_page: opts.trace_page,
+    };
+    Router::new()
+        .route("/ws", get(ws))
+        .route("/", get(chat))
+        .route("/stream", get(stream))
+        .route("/status", get(status))
+        .route("/compose", get(compose))
+        .route("/say", post(say))
+        .route("/cancel", post(cancel))
+        .route("/sessions", get(sessions))
+        .route("/traces", get(traces))
+        .route("/trace/{session}", get(trace))
+        .with_state(app)
+}
+
+const CLIENT: &str = "web";
+
+/// How long a one-shot request waits for the node's welcome.
+const WELCOME_WAIT: Duration = Duration::from_secs(2);
+
+/// Live documents write this often so a closed tab is noticed and its
+/// connection to the node dropped.
+const HEARTBEAT: Duration = Duration::from_secs(15);
+
+#[derive(Deserialize)]
+struct SessionQuery {
+    session: Option<String>,
+}
+
+impl SessionQuery {
+    fn id(self) -> String {
+        self.session
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| DEFAULT_SESSION.to_string())
+    }
+}
+
+async fn ws(State(app): State<App>, upgrade: WebSocketUpgrade) -> Response {
+    upgrade.on_upgrade(move |socket| bridge(socket, app.connect))
+}
+
+/// One node connection per socket, one JSON message per text frame.
+async fn bridge(mut socket: WebSocket, connect: Connect) {
+    let (tx, mut rx) = connect();
+    loop {
+        tokio::select! {
+            incoming = socket.recv() => match incoming {
+                Some(Ok(Message::Text(text))) => match serde_json::from_str::<ClientMsg>(&text) {
+                    Ok(msg) => {
+                        if tx.send(msg).is_err() {
+                            break;
+                        }
+                    }
+                    Err(e) => {
+                        let err = ServerMsg::Error { message: format!("bad message: {e}") };
+                        if socket.send(Message::Text(to_line(&err).into())).await.is_err() {
+                            break;
+                        }
+                    }
+                },
+                Some(Ok(Message::Close(_))) | Some(Err(_)) | None => break,
+                Some(Ok(_)) => {}
+            },
+            outgoing = rx.recv() => match outgoing {
+                Some(msg) => {
+                    if socket.send(Message::Text(to_line(&msg).into())).await.is_err() {
+                        break;
+                    }
+                }
+                None => {
+                    let _ = socket.send(Message::Close(None)).await;
+                    break;
+                }
+            },
+        }
+    }
+}
+
+async fn chat(Query(q): Query<SessionQuery>) -> Html<String> {
+    Html(render::chat_page(&q.id()))
+}
+
+async fn compose(Query(q): Query<SessionQuery>) -> Html<String> {
+    Html(render::compose_page(&q.id()))
+}
+
+/// A response that never finishes on its own: `feed` writes HTML chunks to
+/// the sender until the node hangs up or the browser goes away.
+fn live<F, Fut>(feed: F) -> Response
+where
+    F: FnOnce(mpsc::Sender<String>) -> Fut,
+    Fut: Future<Output = ()> + Send + 'static,
+{
+    let (tx, rx) = mpsc::channel::<String>(64);
+    tokio::spawn(feed(tx));
+    let body = futures_util::stream::unfold(rx, |mut rx| async move {
+        rx.recv()
+            .await
+            .map(|chunk| (Ok::<_, Infallible>(chunk), rx))
+    });
+    (
+        [
+            (header::CONTENT_TYPE, "text/html; charset=utf-8"),
+            (header::CACHE_CONTROL, "no-store"),
+            (header::X_CONTENT_TYPE_OPTIONS, "nosniff"),
+        ],
+        Body::from_stream(body),
+    )
+        .into_response()
+}
+
+/// Pumps node messages into a live document, writing what `step` makes of
+/// each, and a blank line on a heartbeat so a closed tab ends the loop.
+/// Returns why the node side ended, or `None` when the browser left.
+async fn pump(
+    out: mpsc::Sender<String>,
+    mut rx: UnboundedReceiver<ServerMsg>,
+    mut step: impl FnMut(ServerMsg) -> Option<String>,
+) -> Option<String> {
+    let mut beat = tokio::time::interval(HEARTBEAT);
+    beat.tick().await;
+    loop {
+        let chunk = tokio::select! {
+            msg = rx.recv() => match msg {
+                Some(msg) => match step(msg) {
+                    Some(html) => html,
+                    None => continue,
+                },
+                None => return Some("The node closed the connection.".into()),
+            },
+            _ = beat.tick() => "\n".into(),
+            _ = out.closed() => return None,
+        };
+        if out.send(chunk).await.is_err() {
+            return None;
+        }
+    }
+}
+
+async fn stream(State(app): State<App>, Query(q): Query<SessionQuery>) -> Response {
+    let session = q.id();
+    live(move |out| async move {
+        let (tx, rx) = (app.connect)();
+        let _ = tx.send(ClientMsg::Hello {
+            client: CLIENT.into(),
+            filter: None,
+        });
+        let _ = tx.send(ClientMsg::Attach {
+            session: session.clone(),
+            from: 0,
+        });
+        if out.send(render::stream_head()).await.is_err() {
+            return;
+        }
+        let mut transcript = render::Transcript::default();
+        let why = pump(out.clone(), rx, |msg| match msg {
+            ServerMsg::Event(e) if e.session == session => {
+                Some(transcript.event(&e)).filter(|h| !h.is_empty())
+            }
+            ServerMsg::Error { message } => Some(render::error_fragment(&message)),
+            _ => None,
+        })
+        .await;
+        if let Some(why) = why {
+            let _ = out.send(render::stream_tail(&why)).await;
+        }
+        drop(tx);
+    })
+}
+
+/// The header's live session line: model and idle or working.
+async fn status(State(app): State<App>, Query(q): Query<SessionQuery>) -> Response {
+    let session = q.id();
+    live(move |out| async move {
+        let (tx, rx) = (app.connect)();
+        let kinds = ["session.opened", "turn.started", "turn.ended"]
+            .map(String::from)
+            .to_vec();
+        let _ = tx.send(ClientMsg::Hello {
+            client: CLIENT.into(),
+            filter: Some(kinds),
+        });
+        let _ = tx.send(ClientMsg::Attach {
+            session: session.clone(),
+            from: 0,
+        });
+        if out.send(render::status_head(&session)).await.is_err() {
+            return;
+        }
+        let mut model = String::new();
+        let mut state = None;
+        let mut caught_up = false;
+        pump(out.clone(), rx, |msg| {
+            match msg {
+                ServerMsg::Welcome { sessions, .. } => {
+                    if let Some(info) = sessions.into_iter().find(|s| s.id == session) {
+                        model = info.model;
+                        state = Some(info.state);
+                    }
+                }
+                ServerMsg::Event(e) if e.session == session => match e.kind {
+                    thumbs_proto::EventKind::SessionOpened { model: m, .. } => {
+                        model = m;
+                        state.get_or_insert(SessionState::Idle);
+                    }
+                    thumbs_proto::EventKind::TurnStarted {} => state = Some(SessionState::Working),
+                    thumbs_proto::EventKind::TurnEnded { .. } => state = Some(SessionState::Idle),
+                    _ => return None,
+                },
+                ServerMsg::Live { session: s, .. } if s == session => {
+                    caught_up = true;
+                    state.get_or_insert(SessionState::Idle);
+                }
+                ServerMsg::Error { .. } if !caught_up => caught_up = true,
+                _ => return None,
+            }
+            caught_up.then(|| render::status_update(&model, state))
+        })
+        .await;
+        drop(tx);
+    })
+}
+
+/// A short-lived connection for one request: hello, then the welcome's
+/// session list, or nothing if the node doesn't answer in time.
+async fn welcome(app: &App) -> (UnboundedSender<ClientMsg>, Option<Vec<SessionInfo>>) {
+    let (tx, mut rx) = (app.connect)();
+    let _ = tx.send(ClientMsg::Hello {
+        client: CLIENT.into(),
+        filter: None,
+    });
+    let wait = async {
+        while let Some(msg) = rx.recv().await {
+            if let ServerMsg::Welcome { sessions, .. } = msg {
+                return Some(sessions);
+            }
+        }
+        None
+    };
+    let sessions = tokio::time::timeout(WELCOME_WAIT, wait)
+        .await
+        .ok()
+        .flatten();
+    (tx, sessions)
+}
+
+#[derive(Deserialize)]
+struct SayForm {
+    session: Option<String>,
+    #[serde(default)]
+    text: String,
+    urgent: Option<String>,
+}
+
+/// A message while the session works is a steer, so it lands in the inbox
+/// and the urgent box can cut the model off.
+async fn say(State(app): State<App>, Form(form): Form<SayForm>) -> Response {
+    let session = SessionQuery {
+        session: form.session,
+    }
+    .id();
+    let text = form.text.trim().to_string();
+    if !text.is_empty() {
+        let (tx, sessions) = welcome(&app).await;
+        let working = sessions
+            .unwrap_or_default()
+            .iter()
+            .any(|s| s.id == session && s.state == SessionState::Working);
+        let msg = if form.urgent.is_some() || working {
+            ClientMsg::Steer {
+                session: session.clone(),
+                text,
+                urgent: form.urgent.is_some(),
+            }
+        } else {
+            ClientMsg::Say {
+                session: session.clone(),
+                text,
+            }
+        };
+        let _ = tx.send(msg);
+    }
+    back_to_composer(&session)
+}
+
+async fn cancel(State(app): State<App>, Form(form): Form<SayForm>) -> Response {
+    let session = SessionQuery {
+        session: form.session,
+    }
+    .id();
+    let (tx, _) = (app.connect)();
+    let _ = tx.send(ClientMsg::Hello {
+        client: CLIENT.into(),
+        filter: None,
+    });
+    let _ = tx.send(ClientMsg::Cancel {
+        session: session.clone(),
+    });
+    back_to_composer(&session)
+}
+
+fn back_to_composer(session: &str) -> Response {
+    Redirect::to(&format!("/compose?session={}", render::url(session))).into_response()
+}
+
+async fn sessions(State(app): State<App>) -> Response {
+    match welcome(&app).await.1 {
+        Some(list) => Html(render::sessions_page(&list, app.trace_page.is_some())).into_response(),
+        None => unavailable("The node didn't answer."),
+    }
+}
+
+async fn traces(State(app): State<App>) -> Response {
+    let Some(index) = app.trace_index else {
+        return not_found("This node doesn't serve traces.");
+    };
+    trace_text("Traces", move || index()).await
+}
+
+async fn trace(State(app): State<App>, Path(session): Path<String>) -> Response {
+    let Some(page) = app.trace_page else {
+        return not_found("This node doesn't serve traces.");
+    };
+    let title = format!("Trace {session}");
+    trace_text(&title, move || page(&session)).await
+}
+
+async fn trace_text(
+    title: &str,
+    f: impl FnOnce() -> anyhow::Result<String> + Send + 'static,
+) -> Response {
+    match tokio::task::spawn_blocking(f).await {
+        Ok(Ok(text)) => Html(render::text_page(title, &text)).into_response(),
+        Ok(Err(e)) => not_found(&format!("{e:#}")),
+        Err(e) => unavailable(&e.to_string()),
+    }
+}
+
+fn not_found(why: &str) -> Response {
+    (
+        StatusCode::NOT_FOUND,
+        Html(render::message_page("Not found", why)),
+    )
+        .into_response()
+}
+
+fn unavailable(why: &str) -> Response {
+    (
+        StatusCode::SERVICE_UNAVAILABLE,
+        Html(render::message_page("Unavailable", why)),
+    )
+        .into_response()
+}

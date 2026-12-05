@@ -1,0 +1,876 @@
+//! The node: owns sessions, the registry and the searchers, speaks the
+//! protocol to any number of clients (rules 3 and 4) and is the `Host` every
+//! tool calls back into.
+
+use std::collections::{HashMap, HashSet};
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, RwLock, Weak};
+use std::time::{Instant, SystemTime, UNIX_EPOCH};
+
+use anyhow::{anyhow, bail};
+use async_trait::async_trait;
+use serde::Serialize;
+use serde_json::{Value, json};
+use thumbs_proto::{
+    ClientMsg, DEFAULT_SESSION, Event, EventKind, Seq, ServerMsg, SessionId, SessionInfo,
+    ToolSource, ToolSpec,
+};
+use tokio::sync::mpsc::{self, UnboundedReceiver, UnboundedSender};
+use tokio_util::sync::CancellationToken;
+
+use crate::config::{Loading, ModelConfig, Scope, SessionConfig, StartMode, ToolStart};
+use crate::model::Model;
+use crate::prompt;
+use crate::registry::Registry;
+use crate::search::{
+    self, AllSearcher, LexicalSearcher, SearchRequest, Searcher, TOOL_CALL, TOOL_SEARCH, is_builtin,
+};
+use crate::session::{Filter, Session, SessionParts, Subscriber, preview};
+use crate::sources;
+use crate::tool::{Host, Tool, ToolCx, ToolResult};
+use crate::trace::{Blobs, TraceFile, now_rfc3339, sha256_hex};
+
+/// Builds a model from config.  A hook, because core never depends on the
+/// model crate.
+pub type ModelFactory = Arc<dyn Fn(&ModelConfig) -> anyhow::Result<Arc<dyn Model>> + Send + Sync>;
+
+/// Turns a client's `tools.put` into a tool.
+pub type PutHook = Arc<dyn Fn(ToolSpec, ToolSource) -> anyhow::Result<Arc<dyn Tool>> + Send + Sync>;
+
+pub struct NodeOptions {
+    pub trace_dir: PathBuf,
+    pub defaults: SessionConfig,
+    /// The `main` session's working directory, and the default for others.
+    pub cwd: PathBuf,
+    pub model_factory: ModelFactory,
+}
+
+/// What a headless turn did, for `thumbs run` and bench runners.
+#[derive(Serialize, Clone, Debug, PartialEq)]
+pub struct TurnSummary {
+    /// The last assistant message.
+    pub text: String,
+    pub steps: u32,
+    pub tokens_in: u64,
+    pub tokens_out: u64,
+    pub cached: u64,
+    pub ms: u64,
+    pub reason: String,
+}
+
+/// Who may call a tool natively.  The model's own calls are held to the
+/// session's tool list; calls from tools and `tool_call` aren't.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Check {
+    Loaded,
+    Any,
+}
+
+pub struct Node {
+    me: Weak<Node>,
+    opts: NodeOptions,
+    blobs: Blobs,
+    registry: Registry,
+    sessions: Mutex<Vec<Arc<Session>>>,
+    searchers: RwLock<HashMap<String, Arc<dyn Searcher>>>,
+    put_hook: RwLock<Option<PutHook>>,
+    next_conn: AtomicU64,
+    next_id: AtomicU64,
+}
+
+impl Node {
+    /// Starts a node with the `main` session open.  Needs a tokio runtime.
+    /// Panics when the defaults can't open a session; `try_new` doesn't.
+    pub fn new(opts: NodeOptions) -> Arc<Node> {
+        Node::try_new(opts).expect("could not start the node")
+    }
+
+    pub fn try_new(opts: NodeOptions) -> anyhow::Result<Arc<Node>> {
+        let blobs = Blobs::new(&opts.trace_dir);
+        let mut searchers: HashMap<String, Arc<dyn Searcher>> = HashMap::new();
+        for s in [
+            Arc::new(AllSearcher) as Arc<dyn Searcher>,
+            Arc::new(LexicalSearcher),
+        ] {
+            searchers.insert(s.name(), s);
+        }
+        let node = Arc::new_cyclic(|me| Node {
+            me: me.clone(),
+            opts,
+            blobs,
+            registry: Registry::default(),
+            sessions: Mutex::new(Vec::new()),
+            searchers: RwLock::new(searchers),
+            put_hook: RwLock::new(None),
+            next_conn: AtomicU64::new(1),
+            next_id: AtomicU64::new(1),
+        });
+        // `main` opens even when its model can't be built, so clients can
+        // still attach and see the error the first turn reports.
+        node.open(Some(DEFAULT_SESSION.into()), None, None, None, None, false)?;
+        Ok(node)
+    }
+
+    fn arc(&self) -> Arc<Node> {
+        self.me
+            .upgrade()
+            .expect("a node is only reached through its Arc")
+    }
+
+    pub(crate) fn registry(&self) -> &Registry {
+        &self.registry
+    }
+
+    /// Adds or replaces a tool and tells every session (rule 8).  Returns the
+    /// new version.
+    pub fn register(&self, tool: Arc<dyn Tool>) -> u32 {
+        let (spec, change) = self.registry.put(tool);
+        self.announce(&spec.name, spec.version, change.as_str(), Some(&spec));
+        spec.version
+    }
+
+    pub fn unregister(&self, name: &str) -> bool {
+        match self.registry.drop_tool(name) {
+            Some(spec) => {
+                self.announce(name, spec.version, "dropped", None);
+                true
+            }
+            None => false,
+        }
+    }
+
+    /// The event goes to every session.  The conversation note only reaches
+    /// sessions that loaded or found the tool, so a change never moves the
+    /// prompt prefix (rule 11).
+    fn announce(&self, name: &str, version: u32, change: &str, spec: Option<&ToolSpec>) {
+        let text = match spec {
+            Some(s) => format!(
+                "Tool {name} was {change}; it is now version {version}.\n{}\ninput schema: {}",
+                s.description, s.input_schema
+            ),
+            None => format!("Tool {name} was removed and can no longer be called."),
+        };
+        for s in self.sessions.lock().unwrap().iter() {
+            s.emit(
+                None,
+                EventKind::ToolsChanged {
+                    name: name.into(),
+                    version,
+                    change: change.into(),
+                },
+            );
+            s.note_tool_change(name, text.clone());
+        }
+    }
+
+    /// Makes a searcher available to sessions whose config names it.
+    pub fn add_searcher(&self, searcher: Arc<dyn Searcher>) {
+        self.searchers
+            .write()
+            .unwrap()
+            .insert(searcher.name(), searcher);
+    }
+
+    /// Replaces how `tools.put` builds tools.  Without one, commands and
+    /// prompts run on core's own minimal runners.
+    pub fn set_put_hook(&self, hook: PutHook) {
+        *self.put_hook.write().unwrap() = Some(hook);
+    }
+
+    /// Opens a session, or returns `id` when it's already open.  `config` is a
+    /// partial `SessionConfig` over the node's defaults.
+    pub fn open_session(
+        &self,
+        id: Option<String>,
+        cwd: Option<PathBuf>,
+        config: Option<Value>,
+    ) -> anyhow::Result<SessionId> {
+        Ok(self.open(id, cwd, config, None, None, true)?.id.clone())
+    }
+
+    fn open(
+        &self,
+        id: Option<String>,
+        cwd: Option<PathBuf>,
+        config: Option<Value>,
+        parent: Option<SessionId>,
+        name: Option<String>,
+        strict: bool,
+    ) -> anyhow::Result<Arc<Session>> {
+        let mut sessions = self.sessions.lock().unwrap();
+        if let Some(id) = &id {
+            check_id(id)?;
+            if let Some(s) = sessions.iter().find(|s| &s.id == id) {
+                return Ok(s.clone());
+            }
+        }
+        let id = id.unwrap_or_else(|| {
+            let secs = SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_secs();
+            format!("s{secs}-{}", self.next_id.fetch_add(1, Ordering::SeqCst))
+        });
+        let config = self.opts.defaults.merged(config.as_ref())?;
+        if !self
+            .searchers
+            .read()
+            .unwrap()
+            .contains_key(&config.tools.searcher)
+        {
+            bail!(
+                "unknown searcher {:?}; use \"all\", \"lexical\" or one added to the node",
+                config.tools.searcher
+            );
+        }
+        let model = (self.opts.model_factory)(&config.model).map_err(|e| format!("{e:#}"));
+        if strict && let Err(e) = &model {
+            bail!("could not build the model: {e}");
+        }
+        let loaded = self.initial_tools(&config.tools.start)?;
+        let cwd = cwd.unwrap_or_else(|| self.opts.cwd.clone());
+        let template = prompt::template(
+            config.system_prompt.as_deref(),
+            loaded.iter().any(|t| t.name == TOOL_SEARCH),
+        );
+        let cwd_text = cwd.display().to_string();
+        let system = prompt::render(&template, &cwd_text, &now_rfc3339()[..10]);
+        let opened = EventKind::SessionOpened {
+            cwd: cwd_text,
+            model: config.model.model.clone(),
+            prompt_hash: sha256_hex(template.as_bytes()),
+            tools_hash: sha256_hex(serde_json::to_string(&loaded)?.as_bytes()),
+            config: serde_json::to_value(&config)?,
+            parent: parent.clone(),
+        };
+        let trace = TraceFile::create(&self.opts.trace_dir, &id);
+        let parts = SessionParts {
+            id,
+            cwd,
+            parent,
+            name,
+            config,
+            model,
+            loaded,
+            system,
+            blobs: self.blobs.clone(),
+            trace,
+        };
+        let s = Session::start(parts, self.me.clone());
+        s.emit(None, opened);
+        sessions.push(s.clone());
+        Ok(s)
+    }
+
+    /// The session's tool list, fixed here for its whole life (rule 11).
+    /// `start = "all"` leaves the search builtins out so E1 runs Pi's tools
+    /// and nothing else.
+    fn initial_tools(&self, start: &ToolStart) -> anyhow::Result<Vec<ToolSpec>> {
+        let builtins = || vec![search::tool_search_spec(), search::tool_call_spec()];
+        Ok(match start {
+            ToolStart::Mode(StartMode::All) => self
+                .registry
+                .specs()
+                .into_iter()
+                .filter(|t| !is_builtin(&t.name))
+                .collect(),
+            ToolStart::Mode(StartMode::Search) => builtins(),
+            ToolStart::List(names) => {
+                let mut tools = Vec::new();
+                for n in names.iter().filter(|n| !is_builtin(n)) {
+                    let e = self.registry.get(n).ok_or_else(|| {
+                        anyhow!("tools.start names {n:?}, which isn't registered")
+                    })?;
+                    tools.push(e.spec);
+                }
+                tools.extend(builtins());
+                tools
+            }
+        })
+    }
+
+    pub(crate) fn session(&self, id: &str) -> Option<Arc<Session>> {
+        self.sessions
+            .lock()
+            .unwrap()
+            .iter()
+            .find(|s| s.id == id)
+            .cloned()
+    }
+
+    fn session_or_err(&self, id: &str) -> anyhow::Result<Arc<Session>> {
+        self.session(id)
+            .ok_or_else(|| anyhow!("no session {id:?}; send sessions to list them"))
+    }
+
+    /// A session by id, or a subagent by name.
+    fn resolve(&self, to: &str) -> Option<Arc<Session>> {
+        self.session(to).or_else(|| {
+            self.sessions
+                .lock()
+                .unwrap()
+                .iter()
+                .find(|s| s.name.as_deref() == Some(to))
+                .cloned()
+        })
+    }
+
+    /// User input.  Starts a turn when idle, lands in the inbox otherwise.
+    /// Returns the `inbox.received` seq.
+    pub fn say(&self, session: &str, text: &str, from: &str) -> anyhow::Result<Seq> {
+        Ok(self.session_or_err(session)?.post(from, text, false, None))
+    }
+
+    /// An inbox message; `urgent` cuts off the model call in flight.
+    pub fn steer(
+        &self,
+        session: &str,
+        text: &str,
+        from: &str,
+        urgent: bool,
+    ) -> anyhow::Result<Seq> {
+        Ok(self.session_or_err(session)?.post(from, text, urgent, None))
+    }
+
+    pub fn cancel(&self, session: &str) -> anyhow::Result<()> {
+        self.session_or_err(session)?.cancel();
+        Ok(())
+    }
+
+    /// The session's traced events so far, from memory.
+    pub fn events(&self, session: &str) -> anyhow::Result<Vec<Event>> {
+        Ok(self.session_or_err(session)?.events())
+    }
+
+    /// A payload from the blob store, by `blob:<hex>`.
+    pub fn blob(&self, blob: &str) -> Option<Vec<u8>> {
+        self.blobs.get(blob)
+    }
+
+    /// An in-process subscription: replay from `from`, `live`, then the stream.
+    pub fn subscribe(
+        &self,
+        session: &str,
+        from: Seq,
+    ) -> anyhow::Result<UnboundedReceiver<ServerMsg>> {
+        let s = self.session_or_err(session)?;
+        let (tx, rx) = mpsc::unbounded_channel();
+        let conn = self.next_conn.fetch_add(1, Ordering::SeqCst);
+        s.attach(
+            Subscriber {
+                conn,
+                tx,
+                filter: Filter::default(),
+            },
+            from,
+        );
+        Ok(rx)
+    }
+
+    /// Says `text` and waits for the turn that answers it to end.  Meant for
+    /// an idle session: a busy one may end its current turn first.
+    pub async fn run_turn(&self, session: &str, text: &str) -> anyhow::Result<TurnSummary> {
+        let s = self.session_or_err(session)?;
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        let conn = self.next_conn.fetch_add(1, Ordering::SeqCst);
+        s.attach(
+            Subscriber {
+                conn,
+                tx,
+                filter: Filter::default(),
+            },
+            Seq::MAX,
+        );
+        let mine = s.post("user", text, false, None);
+        let mut last_text = String::new();
+        let summary = loop {
+            let Some(msg) = rx.recv().await else {
+                break Err(anyhow!("session {session} went away"));
+            };
+            let ServerMsg::Event(e) = msg else { continue };
+            if e.seq <= mine {
+                continue;
+            }
+            match e.kind {
+                EventKind::Message { role, text, .. } if role == "assistant" => last_text = text,
+                EventKind::TurnEnded {
+                    reason,
+                    ms,
+                    steps,
+                    tokens_in,
+                    tokens_out,
+                    cached,
+                } => {
+                    break Ok(TurnSummary {
+                        text: last_text,
+                        steps,
+                        tokens_in,
+                        tokens_out,
+                        cached,
+                        ms,
+                        reason,
+                    });
+                }
+                _ => {}
+            }
+        };
+        s.detach(conn);
+        summary
+    }
+
+    /// An in-process client.  Every transport bridges to this.
+    pub fn connect(&self) -> (UnboundedSender<ClientMsg>, UnboundedReceiver<ServerMsg>) {
+        let (ctx, mut crx) = mpsc::unbounded_channel::<ClientMsg>();
+        let (stx, srx) = mpsc::unbounded_channel::<ServerMsg>();
+        let node = self.arc();
+        let conn = Conn {
+            id: self.next_conn.fetch_add(1, Ordering::SeqCst),
+            tx: stx,
+            filter: Filter::default(),
+        };
+        tokio::spawn(async move {
+            while let Some(msg) = crx.recv().await {
+                if let Err(e) = node.handle(&conn, msg).await {
+                    let _ = conn.tx.send(ServerMsg::Error {
+                        message: format!("{e:#}"),
+                    });
+                }
+            }
+            for s in node.sessions.lock().unwrap().iter() {
+                s.detach(conn.id);
+            }
+        });
+        (ctx, srx)
+    }
+
+    async fn handle(&self, conn: &Conn, msg: ClientMsg) -> anyhow::Result<()> {
+        let reply = |m: ServerMsg| {
+            let _ = conn.tx.send(m);
+        };
+        match msg {
+            ClientMsg::Hello { filter, .. } => {
+                *conn.filter.lock().unwrap() =
+                    filter.map(|f| f.into_iter().collect::<HashSet<_>>());
+                reply(ServerMsg::Welcome {
+                    node: "thumbs".into(),
+                    version: env!("CARGO_PKG_VERSION").into(),
+                    sessions: self.sessions(),
+                });
+            }
+            ClientMsg::Open {
+                session,
+                cwd,
+                config,
+            } => {
+                let s = self.open(session, cwd.map(PathBuf::from), config, None, None, true)?;
+                reply(ServerMsg::Opened { session: s.info() });
+            }
+            ClientMsg::Attach { session, from } => {
+                let sub = Subscriber {
+                    conn: conn.id,
+                    tx: conn.tx.clone(),
+                    filter: conn.filter.clone(),
+                };
+                self.session_or_err(&session)?.attach(sub, from);
+            }
+            ClientMsg::Detach { session } => self.session_or_err(&session)?.detach(conn.id),
+            ClientMsg::Say { session, text } => {
+                self.say(&session, &text, "user")?;
+            }
+            ClientMsg::Steer {
+                session,
+                text,
+                urgent,
+            } => {
+                self.steer(&session, &text, "user", urgent)?;
+            }
+            ClientMsg::Cancel { session } => self.cancel(&session)?,
+            ClientMsg::Sessions => reply(ServerMsg::Sessions {
+                sessions: self.sessions(),
+            }),
+            ClientMsg::Tools => reply(ServerMsg::Tools {
+                tools: self.tools(),
+            }),
+            ClientMsg::ToolsPut { spec, source } => {
+                self.put_tool(spec, source)?;
+                reply(ServerMsg::Tools {
+                    tools: self.tools(),
+                });
+            }
+            ClientMsg::ToolsDrop { name } => {
+                if !self.unregister(&name) {
+                    bail!("no tool named {name:?}");
+                }
+                reply(ServerMsg::Tools {
+                    tools: self.tools(),
+                });
+            }
+        }
+        Ok(())
+    }
+
+    /// Runs one tool call as a traced pair of events under `parent`, and
+    /// returns the result with the `tool.returned` seq.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) async fn run_call(
+        self: &Arc<Self>,
+        s: &Arc<Session>,
+        parent: Seq,
+        call_id: String,
+        name: &str,
+        args: &str,
+        check: Check,
+        cancel: CancellationToken,
+    ) -> (ToolResult, Seq) {
+        let entry = if is_builtin(name) {
+            None
+        } else {
+            self.registry.get(name)
+        };
+        let version = entry.as_ref().map_or(1, |e| e.spec.version);
+        let called = s.emit(
+            Some(parent),
+            EventKind::ToolCalled {
+                call_id: call_id.clone(),
+                tool: name.into(),
+                version,
+                args: preview(args),
+                input: self.blobs.put(args.as_bytes()),
+            },
+        );
+        let t0 = Instant::now();
+        let r = self
+            .dispatch(s, called, name, args, entry.map(|e| e.tool), check, cancel)
+            .await;
+        let returned = s.emit(
+            Some(called),
+            EventKind::ToolReturned {
+                call_id,
+                tool: name.into(),
+                ok: r.ok,
+                ms: t0.elapsed().as_millis() as u64,
+                preview: preview(&r.content),
+                output: self.blobs.put(r.content.as_bytes()),
+                bytes: r.content.len() as u64,
+            },
+        );
+        (r, returned)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn dispatch(
+        self: &Arc<Self>,
+        s: &Arc<Session>,
+        called: Seq,
+        name: &str,
+        args: &str,
+        tool: Option<Arc<dyn Tool>>,
+        check: Check,
+        cancel: CancellationToken,
+    ) -> ToolResult {
+        let input: Value = if args.trim().is_empty() {
+            json!({})
+        } else {
+            match serde_json::from_str(args) {
+                Ok(v) => v,
+                Err(e) => {
+                    return ToolResult::err(format!(
+                        "the arguments for {name} are not valid JSON ({e}). Send one JSON object matching its input schema."
+                    ));
+                }
+            }
+        };
+        if check == Check::Loaded && !s.can_call_directly(name) {
+            return ToolResult::err(not_loaded(s, name));
+        }
+        let cx = ToolCx {
+            session: s.id.clone(),
+            cwd: s.cwd.clone(),
+            call_seq: called,
+            host: self.clone(),
+            cancel,
+        };
+        match name {
+            TOOL_SEARCH => self.tool_search(s, &cx, input).await,
+            TOOL_CALL => self.tool_call(s, &cx, input).await,
+            _ => match tool {
+                None => ToolResult::err(not_loaded(s, name)),
+                Some(t) => {
+                    let cancel = cx.cancel.clone();
+                    tokio::select! {
+                        r = t.call(cx, input) => r,
+                        _ = cancel.cancelled() => ToolResult::err("cancelled"),
+                    }
+                }
+            },
+        }
+    }
+
+    /// The `tool_search` builtin (rule 10).
+    async fn tool_search(&self, s: &Arc<Session>, cx: &ToolCx, input: Value) -> ToolResult {
+        let req: SearchRequest = match serde_json::from_value(input) {
+            Ok(r) => r,
+            Err(e) => {
+                return ToolResult::err(format!(
+                    "tool_search takes {{\"looking_for\", \"goal\", \"domains\"}}: {e}"
+                ));
+            }
+        };
+        let Some(searcher) = self
+            .searchers
+            .read()
+            .unwrap()
+            .get(&s.config.tools.searcher)
+            .cloned()
+        else {
+            return ToolResult::err(format!(
+                "searcher {:?} is gone from the node",
+                s.config.tools.searcher
+            ));
+        };
+        let candidates: Vec<ToolSpec> = self
+            .registry
+            .specs()
+            .into_iter()
+            .filter(|t| !is_builtin(&t.name) && !s.is_loaded(&t.name))
+            .collect();
+        let res = searcher.search(&req, &candidates).await;
+        let by_name: HashMap<&str, &ToolSpec> =
+            candidates.iter().map(|t| (t.name.as_str(), t)).collect();
+        let found: Vec<ToolSpec> = res
+            .found
+            .iter()
+            .filter_map(|n| by_name.get(n.as_str()).map(|t| (*t).clone()))
+            .collect();
+        let names: Vec<String> = found.iter().map(|t| t.name.clone()).collect();
+        s.mark_found(&names);
+        s.emit(
+            Some(cx.call_seq),
+            EventKind::ToolSearched {
+                looking_for: req.looking_for,
+                goal: req.goal,
+                domains: req.domains,
+                searcher: searcher.name(),
+                found: names,
+            },
+        );
+        ToolResult::ok(search::render(
+            &found,
+            res.note.as_deref(),
+            s.config.tools.loading == Loading::Inline,
+        ))
+    }
+
+    /// The `tool_call` builtin: runs a found tool, traced under its own name.
+    async fn tool_call(
+        self: &Arc<Self>,
+        s: &Arc<Session>,
+        cx: &ToolCx,
+        input: Value,
+    ) -> ToolResult {
+        let Some(name) = input.get("name").and_then(Value::as_str) else {
+            return ToolResult::err("tool_call takes {\"name\": \"<tool>\", \"input\": {...}}");
+        };
+        if is_builtin(name) {
+            return ToolResult::err(format!("call {name} directly, not through tool_call"));
+        }
+        if !s.has_found(name) && !s.is_loaded(name) {
+            let when = if s.config.tools.scope == Scope::Turn {
+                " this turn"
+            } else {
+                ""
+            };
+            return ToolResult::err(format!(
+                "{name} hasn't been found{when}. Call tool_search first."
+            ));
+        }
+        let inner = match input.get("input").cloned().unwrap_or(json!({})) {
+            // Small models often send the input as a JSON string.
+            Value::String(text) => serde_json::from_str(&text).unwrap_or(Value::String(text)),
+            v => v,
+        };
+        let (call_id, args) = (format!("{}.call", cx.call_seq), inner.to_string());
+        let run = self.run_call(
+            s,
+            cx.call_seq,
+            call_id,
+            name,
+            &args,
+            Check::Any,
+            cx.cancel.child_token(),
+        );
+        Box::pin(run).await.0
+    }
+
+    pub fn sessions(&self) -> Vec<SessionInfo> {
+        self.sessions
+            .lock()
+            .unwrap()
+            .iter()
+            .map(|s| s.info())
+            .collect()
+    }
+
+    /// Every registered tool.  The search builtins aren't in the registry.
+    pub fn tools(&self) -> Vec<ToolSpec> {
+        self.registry.specs()
+    }
+
+    pub fn trace_dir(&self) -> PathBuf {
+        self.opts.trace_dir.clone()
+    }
+
+    /// Builds a tool from a client's spec and source and registers it,
+    /// returning its version.
+    pub fn put_tool(&self, spec: ToolSpec, source: ToolSource) -> anyhow::Result<u32> {
+        let hook = self.put_hook.read().unwrap().clone();
+        let tool = match hook {
+            Some(h) => h(spec, source)?,
+            None => sources::default_put(spec, source, || {
+                (self.opts.model_factory)(&self.opts.defaults.model)
+            })?,
+        };
+        Ok(self.register(tool))
+    }
+}
+
+struct Conn {
+    id: u64,
+    tx: UnboundedSender<ServerMsg>,
+    filter: Filter,
+}
+
+fn not_loaded(s: &Session, name: &str) -> String {
+    if s.has_tool_call() {
+        format!(
+            "{name} isn't in your tool list. If tool_search found it, call it with tool_call {{\"name\": \"{name}\", \"input\": {{...}}}}; otherwise search for it first."
+        )
+    } else {
+        let names: Vec<&str> = s.loaded.iter().map(|t| t.name.as_str()).collect();
+        format!(
+            "there is no tool named {name}. Your tools are: {}.",
+            names.join(", ")
+        )
+    }
+}
+
+/// Ids name trace files, so they stay filename-safe.
+fn check_id(id: &str) -> anyhow::Result<()> {
+    let ok = !id.is_empty()
+        && !id.starts_with('.')
+        && id.len() <= 128
+        && id
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || "-_.".contains(c));
+    if ok {
+        Ok(())
+    } else {
+        bail!("bad session id {id:?}: use letters, digits, '-', '_' and '.'")
+    }
+}
+
+#[async_trait]
+impl Host for Node {
+    async fn invoke(&self, parent: &ToolCx, name: &str, input: Value) -> ToolResult {
+        let Some(s) = self.session(&parent.session) else {
+            return ToolResult::err(format!("no session {}", parent.session));
+        };
+        let call_id = format!(
+            "{}.{}",
+            parent.call_seq,
+            self.next_id.fetch_add(1, Ordering::SeqCst)
+        );
+        let node = self.arc();
+        let args = input.to_string();
+        let run = node.run_call(
+            &s,
+            parent.call_seq,
+            call_id,
+            name,
+            &args,
+            Check::Any,
+            parent.cancel.child_token(),
+        );
+        Box::pin(run).await.0
+    }
+
+    fn emit(&self, session: &SessionId, parent: Option<Seq>, kind: EventKind) -> Seq {
+        self.session(session).map_or(0, |s| s.emit(parent, kind))
+    }
+
+    async fn spawn_agent(
+        &self,
+        parent: &SessionId,
+        name: &str,
+        task: &str,
+        config: Option<Value>,
+    ) -> anyhow::Result<SessionId> {
+        let p = self.session_or_err(parent)?;
+        let base: String = name
+            .chars()
+            .map(|c| {
+                if c.is_ascii_alphanumeric() || c == '-' || c == '_' {
+                    c
+                } else {
+                    '_'
+                }
+            })
+            .collect();
+        let base = if base.is_empty() {
+            "agent".to_string()
+        } else {
+            base
+        };
+        let mut id = base.clone();
+        let mut n = 1;
+        while self.session(&id).is_some() {
+            n += 1;
+            id = format!("{base}-{n}");
+        }
+        let child = self.open(
+            Some(id.clone()),
+            Some(p.cwd.clone()),
+            config,
+            Some(p.id.clone()),
+            Some(name.into()),
+            true,
+        )?;
+        p.emit(
+            None,
+            EventKind::AgentSpawned {
+                name: name.into(),
+                session: id.clone(),
+            },
+        );
+        child.post(&p.label(), task, false, None);
+        Ok(id)
+    }
+
+    async fn send(&self, from: &SessionId, to: &str, text: &str) -> anyhow::Result<()> {
+        let target = self
+            .resolve(to)
+            .ok_or_else(|| anyhow!("no session or agent named {to:?}"))?;
+        let label = self
+            .session(from)
+            .map_or_else(|| format!("agent:{from}"), |s| s.label());
+        target.post(&label, text, false, None);
+        Ok(())
+    }
+
+    fn sessions(&self) -> Vec<SessionInfo> {
+        Node::sessions(self)
+    }
+
+    fn tools(&self) -> Vec<ToolSpec> {
+        Node::tools(self)
+    }
+
+    async fn put_tool(&self, spec: ToolSpec, source: ToolSource) -> anyhow::Result<u32> {
+        Node::put_tool(self, spec, source)
+    }
+
+    fn trace_dir(&self) -> PathBuf {
+        Node::trace_dir(self)
+    }
+}

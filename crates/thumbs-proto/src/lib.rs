@@ -145,7 +145,9 @@ pub enum EventKind {
         prompt_hash: String,
         tools_hash: String,
         config: Value,
-        #[serde(default)]
+        /// The session that spawned this one.  Its own key, because `parent`
+        /// is the event's causal parent and both share one flattened object.
+        #[serde(default, rename = "parent_session")]
         parent: Option<SessionId>,
     },
     #[serde(rename = "turn.started")]
@@ -328,6 +330,27 @@ mod tests {
         let line = to_line(&e);
         assert!(line.contains("\"kind\":\"tool.called\""));
         assert!(line.contains("\"s\":\"a1\""));
+        let back: Event = serde_json::from_str(&line).unwrap();
+        assert_eq!(back, e);
+    }
+
+    #[test]
+    fn session_opened_round_trips_with_both_parents() {
+        let e = Event {
+            seq: 1,
+            parent: None,
+            session: "child".into(),
+            at: "2026-12-04T19:30:01.120Z".into(),
+            kind: EventKind::SessionOpened {
+                cwd: "/tmp".into(),
+                model: "m".into(),
+                prompt_hash: "p".into(),
+                tools_hash: "t".into(),
+                config: Value::Null,
+                parent: Some("main".into()),
+            },
+        };
+        let line = to_line(&e);
         let back: Event = serde_json::from_str(&line).unwrap();
         assert_eq!(back, e);
     }

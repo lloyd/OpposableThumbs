@@ -1,7 +1,19 @@
 [package]
 name = "thumbs-trace"
+description = "Reading, searching, analyzing and drawing opposablethumbs traces"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
 
 [dependencies]
+thumbs-proto.workspace = true
+thumbs-core.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+anyhow.workspace = true
+async-trait.workspace = true
+regex = "1.13"
+
+[dev-dependencies]
+tokio.workspace = true
+tokio-util.workspace = true

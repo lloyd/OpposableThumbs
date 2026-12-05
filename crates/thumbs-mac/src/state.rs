@@ -1,0 +1,589 @@
+//! Everything the window shows, as a plain struct that only [`Chat::apply`]
+//! changes, so the UI is a pure function of the messages the node sent.
+
+use thumbs_proto::{EventKind, ServerMsg, SessionInfo, SessionState};
+
+#[derive(Clone, Debug, PartialEq)]
+pub enum Item {
+    User {
+        text: String,
+    },
+    /// `streaming` stays true until the finished `message` replaces the deltas.
+    Assistant {
+        text: String,
+        streaming: bool,
+    },
+    Tool(ToolRow),
+    /// Steering and agent chatter, which reach the session through its inbox.
+    Inbox {
+        from: String,
+        text: String,
+        urgent: bool,
+    },
+    /// The agent wants an answer from the user.
+    Ask {
+        text: String,
+    },
+    /// One-line facts that aren't conversation: searches, registry changes, jobs.
+    Note {
+        text: String,
+    },
+    Error {
+        text: String,
+    },
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct ToolRow {
+    pub call_id: String,
+    pub tool: String,
+    pub args: String,
+    pub result: Option<ToolResult>,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct ToolResult {
+    pub ok: bool,
+    pub ms: u64,
+    pub preview: String,
+}
+
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Chat {
+    pub session: String,
+    pub sessions: Vec<SessionInfo>,
+    pub connected: bool,
+    /// True once the replay has caught up and events are arriving as they happen.
+    pub live: bool,
+    pub model: String,
+    pub working: bool,
+    pub tokens_in: u64,
+    pub tokens_out: u64,
+    pub cached: u64,
+    pub last_seq: u64,
+    pub items: Vec<Item>,
+    pub last_error: Option<String>,
+}
+
+impl Chat {
+    pub fn new(session: &str) -> Chat {
+        Chat {
+            session: session.to_string(),
+            ..Chat::default()
+        }
+    }
+
+    /// Forgets the transcript before a fresh replay, keeping what's node-wide.
+    pub fn reset(&mut self, session: &str) {
+        let sessions = std::mem::take(&mut self.sessions);
+        let connected = self.connected;
+        *self = Chat {
+            sessions,
+            connected,
+            ..Chat::new(session)
+        };
+    }
+
+    /// Prompt tokens served from cache, as a whole percentage of prompt tokens.
+    pub fn cache_pct(&self) -> Option<u64> {
+        (self.tokens_in > 0).then(|| self.cached * 100 / self.tokens_in)
+    }
+
+    pub fn apply(&mut self, msg: ServerMsg) {
+        match msg {
+            ServerMsg::Welcome { sessions, .. } | ServerMsg::Sessions { sessions } => {
+                self.set_sessions(sessions)
+            }
+            ServerMsg::Opened { session } => {
+                let mut sessions = self.sessions.clone();
+                sessions.retain(|s| s.id != session.id);
+                sessions.push(session);
+                self.set_sessions(sessions);
+            }
+            ServerMsg::Live { session, seq } if session == self.session => {
+                self.live = true;
+                self.last_seq = self.last_seq.max(seq);
+            }
+            ServerMsg::Live { .. } | ServerMsg::Tools { .. } => {}
+            ServerMsg::Error { message } => {
+                self.items.push(Item::Error {
+                    text: message.clone(),
+                });
+                self.last_error = Some(message);
+            }
+            ServerMsg::Event(e) if e.session == self.session => {
+                self.last_seq = self.last_seq.max(e.seq);
+                self.apply_kind(e.kind);
+            }
+            ServerMsg::Event(_) => {}
+        }
+    }
+
+    fn set_sessions(&mut self, mut sessions: Vec<SessionInfo>) {
+        sessions.sort_by(|a, b| a.id.cmp(&b.id));
+        if let Some(me) = sessions.iter().find(|s| s.id == self.session) {
+            if self.model.is_empty() {
+                self.model = me.model.clone();
+            }
+            // Before the replay arrives, the session list is the only word on whether it's busy.
+            if !self.live {
+                self.working = me.state == SessionState::Working;
+            }
+        }
+        self.sessions = sessions;
+    }
+
+    fn apply_kind(&mut self, kind: EventKind) {
+        match kind {
+            EventKind::SessionOpened { model, .. } => self.model = model,
+            EventKind::TurnStarted {} => self.working = true,
+            EventKind::TurnEnded { reason, .. } => {
+                self.working = false;
+                self.finish_streaming();
+                if reason != "done" && reason != "stop" && reason != "end" {
+                    self.items.push(Item::Note {
+                        text: format!("turn ended: {reason}"),
+                    });
+                }
+            }
+            EventKind::ModelCalled {
+                model,
+                tokens_in,
+                tokens_out,
+                cached,
+                ..
+            } => {
+                if !model.is_empty() {
+                    self.model = model;
+                }
+                self.tokens_in += tokens_in;
+                self.tokens_out += tokens_out;
+                self.cached += cached;
+            }
+            EventKind::TextDelta { text } => match self.items.last_mut() {
+                Some(Item::Assistant {
+                    text: t,
+                    streaming: true,
+                }) => t.push_str(&text),
+                _ => self.items.push(Item::Assistant {
+                    text,
+                    streaming: true,
+                }),
+            },
+            EventKind::Message { role, text, from } => self.message(&role, text, from),
+            EventKind::Ask { text } => self.items.push(Item::Ask { text }),
+            EventKind::ToolCalled {
+                call_id,
+                tool,
+                args,
+                ..
+            } => {
+                self.finish_streaming();
+                self.items.push(Item::Tool(ToolRow {
+                    call_id,
+                    tool,
+                    args,
+                    result: None,
+                }));
+            }
+            EventKind::ToolReturned {
+                call_id,
+                tool,
+                ok,
+                ms,
+                preview,
+                ..
+            } => {
+                let result = ToolResult { ok, ms, preview };
+                let row = self.items.iter_mut().rev().find_map(|i| match i {
+                    Item::Tool(r) if r.call_id == call_id => Some(r),
+                    _ => None,
+                });
+                match row {
+                    Some(r) => r.result = Some(result),
+                    None => self.items.push(Item::Tool(ToolRow {
+                        call_id,
+                        tool,
+                        args: String::new(),
+                        result: Some(result),
+                    })),
+                }
+            }
+            EventKind::ToolSearched {
+                looking_for,
+                found,
+                searcher,
+                ..
+            } => {
+                let found = if found.is_empty() {
+                    "nothing".to_string()
+                } else {
+                    found.join(", ")
+                };
+                self.note(format!("searched ({searcher}) \"{looking_for}\": {found}"));
+            }
+            EventKind::ToolsChanged {
+                name,
+                version,
+                change,
+            } => self.note(format!("tool {name}@{version} {change}")),
+            EventKind::InboxReceived { from, text, urgent } => {
+                self.items.push(Item::Inbox { from, text, urgent })
+            }
+            EventKind::JobStarted { job, tool } => self.note(format!("job {job} started ({tool})")),
+            EventKind::JobFinished { job, ok } => self.note(format!(
+                "job {job} {}",
+                if ok { "finished" } else { "failed" }
+            )),
+            EventKind::AgentSpawned { name, session } => {
+                self.note(format!("agent {name} spawned as session {session}"))
+            }
+            EventKind::Error { message } => {
+                self.items.push(Item::Error {
+                    text: message.clone(),
+                });
+                self.last_error = Some(message);
+            }
+        }
+    }
+
+    fn message(&mut self, role: &str, text: String, from: Option<String>) {
+        if role != "assistant" {
+            match from {
+                Some(from) if from != "user" => self.items.push(Item::Inbox {
+                    from,
+                    text,
+                    urgent: false,
+                }),
+                _ => self.items.push(Item::User { text }),
+            }
+            return;
+        }
+        // The finished message repeats the deltas in full, so it replaces them.
+        let streaming = self.items.iter_mut().rev().find_map(|i| match i {
+            Item::Assistant {
+                text: t,
+                streaming: s @ true,
+            } => Some((t, s)),
+            _ => None,
+        });
+        match streaming {
+            Some((t, s)) => {
+                *t = text;
+                *s = false;
+            }
+            None => self.items.push(Item::Assistant {
+                text,
+                streaming: false,
+            }),
+        }
+    }
+
+    fn finish_streaming(&mut self) {
+        for item in &mut self.items {
+            if let Item::Assistant { streaming, .. } = item {
+                *streaming = false;
+            }
+        }
+    }
+
+    fn note(&mut self, text: String) {
+        self.items.push(Item::Note { text });
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use thumbs_proto::Event;
+
+    fn ev(seq: u64, kind: EventKind) -> ServerMsg {
+        ServerMsg::Event(Event {
+            seq,
+            parent: None,
+            session: "main".into(),
+            at: "2026-12-04T19:30:01.120Z".into(),
+            kind,
+        })
+    }
+
+    fn delta(seq: u64, t: &str) -> ServerMsg {
+        ev(seq, EventKind::TextDelta { text: t.into() })
+    }
+
+    fn info(id: &str, state: SessionState) -> SessionInfo {
+        SessionInfo {
+            id: id.into(),
+            cwd: "/tmp".into(),
+            model: "gemma".into(),
+            state,
+            parent: None,
+            name: None,
+            created_at: String::new(),
+            last_seq: 0,
+        }
+    }
+
+    #[test]
+    fn deltas_stream_into_one_bubble_and_the_message_replaces_them() {
+        let mut c = Chat::new("main");
+        c.apply(ev(1, EventKind::TurnStarted {}));
+        assert!(c.working);
+        c.apply(delta(2, "Hel"));
+        c.apply(delta(3, "lo"));
+        assert_eq!(
+            c.items,
+            vec![Item::Assistant {
+                text: "Hello".into(),
+                streaming: true
+            }]
+        );
+        c.apply(ev(
+            4,
+            EventKind::Message {
+                role: "assistant".into(),
+                text: "Hello!".into(),
+                from: None,
+            },
+        ));
+        assert_eq!(
+            c.items,
+            vec![Item::Assistant {
+                text: "Hello!".into(),
+                streaming: false
+            }]
+        );
+        c.apply(ev(
+            5,
+            EventKind::TurnEnded {
+                reason: "done".into(),
+                ms: 9,
+                steps: 1,
+                tokens_in: 1,
+                tokens_out: 1,
+                cached: 0,
+            },
+        ));
+        assert!(!c.working);
+        assert_eq!(c.items.len(), 1);
+        assert_eq!(c.last_seq, 5);
+    }
+
+    #[test]
+    fn a_replayed_message_without_deltas_gets_its_own_bubble() {
+        let mut c = Chat::new("main");
+        c.apply(ev(
+            1,
+            EventKind::Message {
+                role: "user".into(),
+                text: "hi".into(),
+                from: None,
+            },
+        ));
+        c.apply(ev(
+            2,
+            EventKind::Message {
+                role: "assistant".into(),
+                text: "yo".into(),
+                from: None,
+            },
+        ));
+        c.apply(ev(
+            3,
+            EventKind::Message {
+                role: "assistant".into(),
+                text: "again".into(),
+                from: None,
+            },
+        ));
+        assert_eq!(
+            c.items,
+            vec![
+                Item::User { text: "hi".into() },
+                Item::Assistant {
+                    text: "yo".into(),
+                    streaming: false
+                },
+                Item::Assistant {
+                    text: "again".into(),
+                    streaming: false
+                },
+            ]
+        );
+    }
+
+    #[test]
+    fn tool_rows_pair_calls_with_results() {
+        let mut c = Chat::new("main");
+        c.apply(delta(1, "let me look"));
+        c.apply(ev(
+            2,
+            EventKind::ToolCalled {
+                call_id: "c1".into(),
+                tool: "read".into(),
+                version: 1,
+                args: "{\"path\":\"a\"}".into(),
+                input: "blob:1".into(),
+            },
+        ));
+        assert_eq!(
+            c.items[0],
+            Item::Assistant {
+                text: "let me look".into(),
+                streaming: false
+            }
+        );
+        c.apply(ev(
+            3,
+            EventKind::ToolReturned {
+                call_id: "c1".into(),
+                tool: "read".into(),
+                ok: true,
+                ms: 13,
+                preview: "fn main".into(),
+                output: "blob:2".into(),
+                bytes: 7,
+            },
+        ));
+        let Item::Tool(row) = &c.items[1] else {
+            panic!("expected a tool row")
+        };
+        assert_eq!(
+            row.result,
+            Some(ToolResult {
+                ok: true,
+                ms: 13,
+                preview: "fn main".into()
+            })
+        );
+        c.apply(delta(4, "found it"));
+        assert_eq!(c.items.len(), 3);
+    }
+
+    #[test]
+    fn tokens_add_up_and_cache_is_a_share_of_prompt_tokens() {
+        let mut c = Chat::new("main");
+        assert_eq!(c.cache_pct(), None);
+        for seq in [1, 2] {
+            c.apply(ev(
+                seq,
+                EventKind::ModelCalled {
+                    model: "gemma-4-e4b".into(),
+                    req: String::new(),
+                    resp: String::new(),
+                    tokens_in: 1000,
+                    tokens_out: 50,
+                    cached: 750,
+                    ms: 1,
+                    ttft_ms: 1,
+                    finish: "stop".into(),
+                },
+            ));
+        }
+        assert_eq!((c.tokens_in, c.tokens_out, c.cached), (2000, 100, 1500));
+        assert_eq!(c.cache_pct(), Some(75));
+        assert_eq!(c.model, "gemma-4-e4b");
+    }
+
+    #[test]
+    fn events_for_other_sessions_are_ignored() {
+        let mut c = Chat::new("other");
+        c.apply(delta(1, "not mine"));
+        assert!(c.items.is_empty());
+        assert_eq!(c.last_seq, 0);
+    }
+
+    #[test]
+    fn inbox_and_agent_messages_are_shown_with_who_sent_them() {
+        let mut c = Chat::new("main");
+        c.apply(ev(
+            1,
+            EventKind::InboxReceived {
+                from: "client:tui".into(),
+                text: "faster".into(),
+                urgent: true,
+            },
+        ));
+        c.apply(ev(
+            2,
+            EventKind::Message {
+                role: "user".into(),
+                text: "done".into(),
+                from: Some("agent:helper".into()),
+            },
+        ));
+        assert_eq!(
+            c.items,
+            vec![
+                Item::Inbox {
+                    from: "client:tui".into(),
+                    text: "faster".into(),
+                    urgent: true
+                },
+                Item::Inbox {
+                    from: "agent:helper".into(),
+                    text: "done".into(),
+                    urgent: false
+                },
+            ]
+        );
+    }
+
+    #[test]
+    fn session_list_seeds_state_until_the_replay_is_live() {
+        let mut c = Chat::new("main");
+        c.apply(ServerMsg::Welcome {
+            node: "n".into(),
+            version: "0".into(),
+            sessions: vec![
+                info("zeta", SessionState::Idle),
+                info("main", SessionState::Working),
+            ],
+        });
+        assert!(c.working);
+        assert_eq!(c.model, "gemma");
+        assert_eq!(
+            c.sessions.iter().map(|s| s.id.as_str()).collect::<Vec<_>>(),
+            ["main", "zeta"]
+        );
+        c.apply(ServerMsg::Live {
+            session: "main".into(),
+            seq: 7,
+        });
+        assert!(c.live);
+        assert_eq!(c.last_seq, 7);
+        c.apply(ServerMsg::Sessions {
+            sessions: vec![info("main", SessionState::Idle)],
+        });
+        assert!(c.working, "after live, only turn events move the state");
+    }
+
+    #[test]
+    fn reset_keeps_the_session_list_and_drops_the_transcript() {
+        let mut c = Chat::new("main");
+        c.connected = true;
+        c.apply(ServerMsg::Sessions {
+            sessions: vec![info("main", SessionState::Idle)],
+        });
+        c.apply(delta(1, "x"));
+        c.reset("zeta");
+        assert_eq!(c.session, "zeta");
+        assert!(c.items.is_empty() && c.connected);
+        assert_eq!(c.sessions.len(), 1);
+    }
+
+    #[test]
+    fn errors_show_in_the_transcript() {
+        let mut c = Chat::new("main");
+        c.apply(ServerMsg::Error {
+            message: "no such session".into(),
+        });
+        assert_eq!(c.last_error.as_deref(), Some("no such session"));
+        assert_eq!(
+            c.items,
+            vec![Item::Error {
+                text: "no such session".into()
+            }]
+        );
+    }
+}

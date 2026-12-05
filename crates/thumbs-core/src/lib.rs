@@ -1,9 +1,23 @@
 //! The engine: a node that owns sessions, each with an inbox and a loop, a
 //! live tool registry, tool search and the trace writer.  It defines the
-//! `Tool`, `Host` and `Model` traits and implements none of the sources.
+//! `Tool`, `Host`, `Model` and `Searcher` traits and implements none of the
+//! sources.
 
+pub mod config;
 pub mod model;
+pub mod node;
+pub mod prompt;
+pub mod registry;
+pub mod search;
+mod session;
+pub mod sources;
 pub mod tool;
+pub mod trace;
 
+pub use config::{Loading, ModelConfig, Scope, SessionConfig, StartMode, ToolStart, ToolsConfig};
 pub use model::{ChatMessage, ChatRequest, ChatResponse, Model, Role, ToolCall, Usage};
+pub use node::{ModelFactory, Node, NodeOptions, PutHook, TurnSummary};
+pub use search::{SearchRequest, SearchResult, Searcher};
+pub use session::{preview, truncate};
+pub use sources::text_tool;
 pub use tool::{Host, Tool, ToolCx, ToolResult};

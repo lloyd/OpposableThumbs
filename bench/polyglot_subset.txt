@@ -1,0 +1,29 @@
+# Aider Polyglot subset: 15 Python and 10 Rust exercises.  Each language's names
+# sorted, then every (count / pick)th, so the pick is fixed and spread out.
+# https://github.com/Aider-AI/polyglot-benchmark at 7e0611e77b54e2dea774cdc0aa00cf9f7ed6144f
+# made by: python3 bench/run_polyglot.py subset
+python/affine-cipher
+python/book-store
+python/bowling
+python/dominoes
+python/forth
+python/grade-school
+python/hangman
+python/paasio
+python/poker
+python/proverb
+python/rest-api
+python/scale-generator
+python/transpose
+python/two-bucket
+python/wordy
+rust/accumulate
+rust/book-store
+rust/dot-dsl
+rust/forth
+rust/grep
+rust/nucleotide-codons
+rust/pig-latin
+rust/robot-name
+rust/simple-cipher
+rust/word-count
