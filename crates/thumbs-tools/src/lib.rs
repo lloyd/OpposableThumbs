@@ -40,7 +40,7 @@ pub fn pi_tools_with(b: &Builtins) -> Vec<Arc<dyn Tool>> {
     vec![
         Arc::new(Read),
         Arc::new(Write),
-        Arc::new(Edit { mode: b.edit }),
+        Arc::new(Edit::new(b)),
         Arc::new(Bash {
             output: b.bash_output,
             ..Default::default()

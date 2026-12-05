@@ -81,6 +81,7 @@ impl Script {
             preview: preview.into(),
             output: "blob:03".into(),
             bytes: preview.len() as u64,
+            effect: String::new(),
         });
     }
 

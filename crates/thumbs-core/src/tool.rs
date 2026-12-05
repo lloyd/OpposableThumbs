@@ -14,6 +14,24 @@ use tokio_util::sync::CancellationToken;
 pub struct ToolResult {
     pub ok: bool,
     pub content: String,
+    /// What the call did besides answering, for the loop's guards.  A tool
+    /// that doesn't say leaves `Effect::None`.
+    pub effect: Effect,
+}
+
+/// What a call did, as far as the loop's guards care.  Only `ok` can't tell a
+/// failing test run from a malformed call, or an edit that moved the work on
+/// from one that didn't.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Effect {
+    #[default]
+    None,
+    /// Files changed on disk.
+    Changed,
+    /// The call ran a command, which may have changed files.  When it
+    /// failed (exited nonzero, timed out) that's news about the code, not
+    /// about the call.
+    Ran,
 }
 
 impl ToolResult {
@@ -21,13 +39,19 @@ impl ToolResult {
         ToolResult {
             ok: true,
             content: content.into(),
+            effect: Effect::None,
         }
     }
     pub fn err(content: impl Into<String>) -> Self {
         ToolResult {
             ok: false,
             content: content.into(),
+            effect: Effect::None,
         }
+    }
+    pub fn with(mut self, effect: Effect) -> Self {
+        self.effect = effect;
+        self
     }
 }
 

@@ -2,20 +2,44 @@
 //! from small models are an `oldText` that's slightly off, so the errors say
 //! where the text nearly matched instead of only that it didn't.  That, and
 //! guessing what a malformed call meant, is `EditMode::Lenient`; `Strict` is
-//! Pi's edit, so an ablation can measure what the leniency is worth.
+//! Pi's edit, so an ablation can measure what the leniency is worth.  The
+//! `builtins.edit_*` switches add to either mode, one at a time.
 
 use std::path::Path;
 
 use async_trait::async_trait;
 use serde_json::{Value, json};
-use thumbs_core::{EditMode, Tool, ToolCx, ToolResult};
+use thumbs_core::{Builtins, EditMode, Effect, Tool, ToolCx, ToolResult};
 use thumbs_proto::ToolSpec;
 
-use crate::{Args, builtin, finish, resolve};
+use crate::{Args, builtin, resolve};
 
+/// The edit tool.  `Default` is lenient with every `builtins.edit_*` switch
+/// off; `Edit::new` takes them from the config.
 #[derive(Default)]
 pub struct Edit {
     pub mode: EditMode,
+    /// `builtins.edit_applied`
+    pub applied: bool,
+    /// `builtins.edit_aliases`
+    pub aliases: bool,
+    /// `builtins.edit_context`
+    pub context: bool,
+}
+
+impl Edit {
+    pub fn new(b: &Builtins) -> Self {
+        Edit {
+            mode: b.edit,
+            applied: b.edit_applied,
+            aliases: b.edit_aliases,
+            context: b.edit_context,
+        }
+    }
+
+    fn strict(&self) -> bool {
+        self.mode == EditMode::Strict
+    }
 }
 
 #[async_trait]
@@ -50,7 +74,11 @@ impl Tool for Edit {
     }
 
     async fn call(&self, cx: ToolCx, input: Value) -> ToolResult {
-        finish(edit(&cx, input, self.mode == EditMode::Strict).await)
+        match edit(&cx, input, self).await {
+            Ok((text, true)) => ToolResult::ok(text).with(Effect::Changed),
+            Ok((text, false)) => ToolResult::ok(text),
+            Err(text) => ToolResult::err(text),
+        }
     }
 }
 
@@ -76,7 +104,41 @@ const KEYS: [(&str, &str); 3] = [
     ("old_string", "new_string"),
 ];
 
-fn one_change(v: &Value) -> Option<Result<Change, String>> {
+/// With `builtins.edit_aliases`, any of these, mixed freely: small models
+/// pair names from different harnesses (`old_text` with `output_text`) and
+/// then resend the same call.
+const OLD_KEYS: [&str; 6] = [
+    "oldText",
+    "old_text",
+    "old_string",
+    "old",
+    "search",
+    "input_text",
+];
+const NEW_KEYS: [&str; 7] = [
+    "newText",
+    "new_text",
+    "new_string",
+    "new",
+    "replace",
+    "replacement",
+    "output_text",
+];
+const PATH_KEYS: [&str; 5] = ["path", "input_file", "file", "file_path", "filename"];
+
+fn one_change(v: &Value, aliases: bool) -> Option<Result<Change, String>> {
+    if aliases {
+        let o = OLD_KEYS.iter().find(|k| v.get(**k).is_some())?;
+        let new = NEW_KEYS.iter().find_map(|k| v.get(*k));
+        return Some(match (v[*o].as_str(), new.and_then(Value::as_str)) {
+            (Some(old), Some(new)) => Ok(Change {
+                old: old.into(),
+                new: new.into(),
+            }),
+            (Some(_), None) => Err(format!("`{o}` needs a matching `newText` string")),
+            _ => Err(format!("`{o}` must be a string")),
+        });
+    }
     KEYS.iter().find_map(|(o, n)| {
         let (old, new) = (v.get(*o), v.get(*n));
         Some(match (old?.as_str(), new.and_then(Value::as_str)) {
@@ -93,7 +155,11 @@ fn one_change(v: &Value) -> Option<Result<Change, String>> {
 /// A change with only the new text: the model meant to replace the whole
 /// file, which is write's job, and it should hear that rather than "no
 /// changes".
-fn only_new(v: &Value) -> bool {
+fn only_new(v: &Value, aliases: bool) -> bool {
+    if aliases {
+        return !OLD_KEYS.iter().any(|k| v.get(*k).is_some())
+            && NEW_KEYS.iter().any(|k| v.get(*k).is_some());
+    }
     KEYS.iter()
         .any(|(o, n)| v.get(*o).is_none() && v.get(*n).is_some())
 }
@@ -103,9 +169,9 @@ the file; to replace the whole file, call write with path and content.";
 
 /// Accepts `edits` as an array, a single object or a JSON string of either,
 /// plus a top-level oldText/newText pair, because models send all of them.
-fn changes(args: &Args) -> Result<Vec<Change>, String> {
+fn changes(args: &Args, aliases: bool) -> Result<Vec<Change>, String> {
     let mut out = Vec::new();
-    if let Some((key, edits)) = edits_value(args) {
+    if let Some((key, edits)) = edits_value(args, aliases) {
         let parsed;
         let edits = match edits {
             Value::String(s) => {
@@ -126,16 +192,18 @@ fn changes(args: &Args) -> Result<Vec<Change>, String> {
             }
         };
         for (i, e) in list.into_iter().enumerate() {
-            match one_change(e) {
+            match one_change(e, aliases) {
                 Some(c) => out.push(c.map_err(|m| format!("edits[{i}]: {m}"))?),
-                None if only_new(e) => return Err(format!("edits[{i}] {ONLY_NEW}")),
+                None if only_new(e, aliases) => return Err(format!("edits[{i}] {ONLY_NEW}")),
                 None => return Err(format!("edits[{i}] needs oldText and newText strings")),
             }
         }
     }
-    match one_change(&args.0) {
+    match one_change(&args.0, aliases) {
         Some(c) => out.push(c?),
-        None if out.is_empty() && only_new(&args.0) => return Err(format!("The call {ONLY_NEW}")),
+        None if out.is_empty() && only_new(&args.0, aliases) => {
+            return Err(format!("The call {ONLY_NEW}"));
+        }
         None => {}
     }
     if out.is_empty() {
@@ -147,23 +215,31 @@ fn changes(args: &Args) -> Result<Vec<Change>, String> {
 /// The list of changes: `edits`, or another key holding something shaped
 /// like it.  Small models rename the list (`edit`, `edit_items`, `changes`)
 /// and then resend the same call, so guessing beats a fourth failed call.
-fn edits_value(args: &Args) -> Option<(&str, &Value)> {
+fn edits_value(args: &Args, aliases: bool) -> Option<(&str, &Value)> {
     if let Some(v) = args.get("edits") {
         return Some(("edits", v));
     }
-    fn shaped(v: &Value) -> bool {
-        let change = |e: &Value| one_change(e).is_some() || only_new(e);
+    fn shaped(v: &Value, aliases: bool) -> bool {
+        let change = |e: &Value| one_change(e, aliases).is_some() || only_new(e, aliases);
         match v {
             Value::Array(a) => a.iter().all(change),
             Value::Object(_) => change(v),
-            Value::String(s) => serde_json::from_str::<Value>(s).is_ok_and(|v| shaped(&v)),
+            Value::String(s) => serde_json::from_str::<Value>(s).is_ok_and(|v| shaped(&v, aliases)),
             _ => false,
         }
     }
+    // A key that names the path or a text holds that text, even when it
+    // reads as JSON: an edit to a JSON file isn't a list of edits.
+    let text_key = |k: &str| {
+        k == "path"
+            || KEYS.iter().any(|(o, n)| k == *o || k == *n)
+            || (aliases
+                && (OLD_KEYS.contains(&k) || NEW_KEYS.contains(&k) || PATH_KEYS.contains(&k)))
+    };
     args.0
         .as_object()?
         .iter()
-        .find(|(k, v)| k.as_str() != "path" && shaped(v))
+        .find(|(k, v)| !text_key(k) && shaped(v, aliases))
         .map(|(k, v)| (k.as_str(), v))
 }
 
@@ -215,15 +291,25 @@ fn strict_call(args: &Args) -> Result<(String, Vec<Change>), String> {
 }
 
 /// The path when the model put it inside the edits instead of beside them.
-fn item_path(args: &Args) -> Option<&str> {
-    let (_, edits) = edits_value(args)?;
+fn item_path(args: &Args, aliases: bool) -> Option<&str> {
+    let (_, edits) = edits_value(args, aliases)?;
     let first = match edits {
         Value::Array(a) => a.first()?,
         v => v,
     };
-    first
-        .get("path")
-        .and_then(Value::as_str)
+    path_in(first, aliases)
+}
+
+/// The path a JSON object names, under `path` or, with aliases, any of
+/// `PATH_KEYS`.
+fn path_in(v: &Value, aliases: bool) -> Option<&str> {
+    let keys = if aliases {
+        &PATH_KEYS[..]
+    } else {
+        &PATH_KEYS[..1]
+    };
+    keys.iter()
+        .find_map(|k| v.get(*k).and_then(Value::as_str))
         .filter(|p| !p.trim().is_empty())
 }
 
@@ -259,11 +345,19 @@ fn guess_path(root: &Path, olds: &[String]) -> Option<String> {
 
 /// The file and the changes, read leniently: a path inside the edits, or
 /// the one file holding every oldText, when the call has none.
-async fn lenient_call(cx: &ToolCx, args: &Args) -> Result<(String, Vec<Change>), String> {
-    let changes = changes(args)?;
-    let shown = match args.opt_str("path")?.filter(|p| !p.trim().is_empty()) {
+async fn lenient_call(
+    cx: &ToolCx,
+    args: &Args,
+    aliases: bool,
+) -> Result<(String, Vec<Change>), String> {
+    let changes = changes(args, aliases)?;
+    let top = match args.opt_str("path")?.filter(|p| !p.trim().is_empty()) {
+        Some(p) => Some(p),
+        None => path_in(&args.0, aliases),
+    };
+    let shown = match top {
         Some(p) => p.to_string(),
-        None => match item_path(args) {
+        None => match item_path(args, aliases) {
             Some(p) => p.to_string(),
             None => {
                 let root = cx.cwd.clone();
@@ -279,12 +373,13 @@ async fn lenient_call(cx: &ToolCx, args: &Args) -> Result<(String, Vec<Change>),
     Ok((shown, changes))
 }
 
-async fn edit(cx: &ToolCx, input: Value, strict: bool) -> Result<String, String> {
+/// The result text, and whether the file changed.
+async fn edit(cx: &ToolCx, input: Value, tool: &Edit) -> Result<(String, bool), String> {
     let args = Args::new(input)?;
-    let (shown, changes) = if strict {
+    let (shown, changes) = if tool.strict() {
         strict_call(&args)?
     } else {
-        lenient_call(cx, &args).await?
+        lenient_call(cx, &args, tool.aliases).await?
     };
     let shown = shown.as_str();
     if cx.cancel.is_cancelled() {
@@ -312,26 +407,94 @@ async fn edit(cx: &ToolCx, input: Value, strict: bool) -> Result<String, String>
     } else {
         body.to_string()
     };
-    let (new_text, lines) = apply(&text, &changes, shown, strict)?;
+    let done = apply(&text, &changes, shown, tool)?;
+    let many = changes.len() > 1;
+    let already = |a: &[(usize, usize)]| {
+        and_list(
+            &a.iter()
+                .map(|(i, l)| {
+                    if many {
+                        format!("edits[{i}] at line {l}")
+                    } else {
+                        format!("line {l}")
+                    }
+                })
+                .collect::<Vec<_>>(),
+        )
+    };
+    if done.lines.is_empty() {
+        return Ok((
+            format!(
+                "No change needed: the newText is already in the file at {} of {shown}, so this \
+                 edit was made before. Go on to the next step.",
+                already(&done.already)
+            ),
+            false,
+        ));
+    }
     let new_text = if crlf {
-        new_text.replace('\n', "\r\n")
+        done.text.replace('\n', "\r\n")
     } else {
-        new_text
+        done.text
     };
     tokio::fs::write(&path, format!("{bom}{new_text}"))
         .await
         .map_err(|e| format!("Could not write {shown}: {e}"))?;
-    let at = lines.iter().map(|l| l.to_string()).collect::<Vec<_>>();
+    let at = done.lines.iter().map(|l| l.to_string()).collect::<Vec<_>>();
     let (blocks, lines_word) = if at.len() == 1 {
         ("block", "line")
     } else {
         ("blocks", "lines")
     };
-    Ok(format!(
+    let mut msg = format!(
         "Successfully replaced {} {blocks} in {shown} (at {lines_word} {}).",
         at.len(),
         and_list(&at)
-    ))
+    );
+    if !done.already.is_empty() {
+        msg.push_str(&format!(
+            " Already in the file, so skipped: {}.",
+            already(&done.already)
+        ));
+    }
+    Ok((msg, true))
+}
+
+/// What `apply` did: the new text, the line each applied change starts on,
+/// and, by index, the changes already in the file with their line.
+struct Applied {
+    text: String,
+    lines: Vec<usize>,
+    already: Vec<(usize, usize)>,
+}
+
+/// Where `new` already sits in `text`, when an edit looks made before: its
+/// oldText is gone (`old_at` is `None`, and no loose match found it either),
+/// or found only at its own place inside the one copy of newText (an
+/// insertion that would go in twice).  A false "made before" tells the model
+/// to move on from an edit that never landed, which is worse than an error,
+/// so newText must be whole lines, at least two of them with text, found
+/// once: a single line, or a piece of one, turns up elsewhere by chance.
+fn made_before(text: &str, old: &str, new: &str, old_at: Option<usize>) -> Option<usize> {
+    let new = new.replace("\r\n", "\n");
+    if new == old || new.lines().filter(|l| !l.trim().is_empty()).count() < 2 {
+        return None;
+    }
+    let mut found = text.match_indices(&new).map(|(at, _)| at);
+    let at = found.next()?;
+    let end = at + new.len();
+    let whole = (at == 0 || text[..at].ends_with('\n'))
+        && (end == text.len() || new.ends_with('\n') || text[end..].starts_with('\n'));
+    if found.next().is_some() || !whole {
+        return None;
+    }
+    match old_at {
+        None => Some(line_of(text, at)),
+        Some(o) if o >= at && new.match_indices(old).any(|(i, _)| at + i == o) => {
+            Some(line_of(text, at))
+        }
+        Some(_) => None,
+    }
 }
 
 fn and_list(items: &[String]) -> String {
@@ -349,12 +512,9 @@ fn line_of(text: &str, byte: usize) -> usize {
 /// Applies every change against the original text, returning the result and
 /// the line each change starts on in the new text.  `strict` matches and
 /// fails as Pi does: no squeezed match, and no near misses in the errors.
-fn apply(
-    text: &str,
-    changes: &[Change],
-    shown: &str,
-    strict: bool,
-) -> Result<(String, Vec<usize>), String> {
+fn apply(text: &str, changes: &[Change], shown: &str, tool: &Edit) -> Result<Applied, String> {
+    let strict = tool.strict();
+    let context = tool.context;
     let many = changes.len() > 1;
     let which = |i: usize| {
         if many {
@@ -372,6 +532,7 @@ fn apply(
     };
     let mut loose: [Option<Loose>; 2] = [None, None];
     let mut spans: Vec<(usize, usize, usize)> = Vec::new();
+    let mut already = Vec::new();
     for (i, c) in changes.iter().enumerate() {
         let old = c.old.replace("\r\n", "\n");
         if old.is_empty() {
@@ -381,6 +542,13 @@ fn apply(
             ));
         }
         let exact: Vec<usize> = text.match_indices(&old).map(|(at, _)| at).collect();
+        if tool.applied
+            && let [at] = exact.as_slice()
+            && let Some(line) = made_before(text, &old, &c.new, Some(*at))
+        {
+            already.push((i, line));
+            continue;
+        }
         let span = match exact.as_slice() {
             [at] => (*at, at + old.len()),
             [] => {
@@ -396,24 +564,50 @@ fn apply(
                             break;
                         }
                         [] => {}
-                        found if strict => {
-                            return Err(pi_duplicates(found.len(), &which(i), many, shown));
-                        }
-                        many => {
+                        found => {
                             let at: Vec<usize> =
-                                many.iter().map(|&b| l.original_span(b, 1).0).collect();
-                            return Err(duplicates(text, &at, &name(i), shown));
+                                found.iter().map(|&b| l.original_span(b, 1).0).collect();
+                            let mut e = if strict {
+                                pi_duplicates(found.len(), &which(i), many, shown)
+                            } else {
+                                duplicates(text, &at, &name(i), shown)
+                            };
+                            if context {
+                                e.push_str(&around_each(text, &at, &old, shown));
+                            }
+                            return Err(e);
                         }
                     }
                 }
                 match span {
                     Some(span) => span,
-                    None if strict => return Err(pi_not_found(&which(i), many, shown)),
-                    None => return Err(not_found(text, &old, &name(i), shown)),
+                    None if tool.applied
+                        && let Some(line) = made_before(text, &old, &c.new, None) =>
+                    {
+                        already.push((i, line));
+                        continue;
+                    }
+                    None if strict => {
+                        let mut e = pi_not_found(&which(i), many, shown);
+                        if context {
+                            e.push_str(&nearby(text, &old, shown).1);
+                        }
+                        return Err(e);
+                    }
+                    None => return Err(not_found(text, &old, &name(i), shown, context)),
                 }
             }
-            found if strict => return Err(pi_duplicates(found.len(), &which(i), many, shown)),
-            many => return Err(duplicates(text, many, &name(i), shown)),
+            found => {
+                let mut e = if strict {
+                    pi_duplicates(found.len(), &which(i), many, shown)
+                } else {
+                    duplicates(text, found, &name(i), shown)
+                };
+                if context {
+                    e.push_str(&around_each(text, found, &old, shown));
+                }
+                return Err(e);
+            }
         };
         spans.push((span.0, span.1, i));
     }
@@ -436,12 +630,18 @@ fn apply(
         pos = end;
     }
     out.push_str(&text[pos..]);
-    if out == text {
+    // An edit whose newText matches what it replaces is usually a botched
+    // change, so it stays an error even with `edit_applied`.
+    if out == text && !spans.is_empty() {
         return Err(format!(
             "No changes made to {shown}: newText is the same as the text it replaces."
         ));
     }
-    Ok((out, lines))
+    Ok(Applied {
+        text: out,
+        lines,
+        already,
+    })
 }
 
 /// Text with trailing whitespace dropped from each line and typographic
@@ -542,25 +742,53 @@ fn pi_duplicates(n: usize, which: &str, many: bool, shown: &str) -> String {
 
 const SNIPPET_LINES: usize = 20;
 const SNIPPET_BYTES: usize = 2048;
+/// With `edit_context`, a file this short is shown whole when oldText isn't
+/// in it: a small model copies from what it sees better than it remembers.
+const SMALL_LINES: usize = 200;
+const SMALL_BYTES: usize = 16 * 1024;
 
-fn not_found(text: &str, old: &str, name: &str, shown: &str) -> String {
-    let mut msg = format!(
-        "{name} was not found in {shown}. It must match the file exactly, including whitespace, \
-         indentation and newlines."
-    );
-    let file: Vec<&str> = text.lines().collect();
+/// Where oldText nearly matched: its first line, once whitespace is ignored,
+/// or failing that the line most like it.
+enum Near {
+    /// The file line its first line matches, and the span of lines that
+    /// oldText would cover there.
+    First(usize, usize, usize),
+    Closest(usize),
+}
+
+fn near(file: &[&str], old: &str) -> Option<Near> {
     let want: Vec<&str> = old.lines().collect();
-    let Some((first_i, first)) = want.iter().enumerate().find(|(_, l)| !l.trim().is_empty()) else {
-        return msg;
-    };
+    let (first_i, first) = want
+        .iter()
+        .enumerate()
+        .find(|(_, l)| !l.trim().is_empty())?;
     let first = first.trim();
-    let same = file.iter().position(|l| l.trim() == first);
-    let hint = match same {
+    match file.iter().position(|l| l.trim() == first) {
         Some(n) => {
             let start = n.saturating_sub(first_i);
             let end = (start + want.len() + 2)
                 .min(file.len())
                 .min(start + SNIPPET_LINES);
+            Some(Near::First(n, start, end))
+        }
+        None => closest(file, first).map(|(n, _)| Near::Closest(n)),
+    }
+}
+
+fn not_found(text: &str, old: &str, name: &str, shown: &str, context: bool) -> String {
+    let mut msg = format!(
+        "{name} was not found in {shown}. It must match the file exactly, including whitespace, \
+         indentation and newlines."
+    );
+    let file: Vec<&str> = text.lines().collect();
+    if context {
+        let (hint, lines) = nearby(text, old, shown);
+        msg.push_str(&hint);
+        msg.push_str(&lines);
+        return msg;
+    }
+    let hint = match near(&file, old) {
+        Some(Near::First(n, start, end)) => {
             let snippet =
                 crate::truncate::start_within(&file[start..end].join("\n"), SNIPPET_BYTES)
                     .to_string();
@@ -571,18 +799,104 @@ fn not_found(text: &str, old: &str, name: &str, shown: &str) -> String {
                 start + 1
             )
         }
-        None => match closest(&file, first) {
-            Some((n, line)) => format!(
-                "\n\nThe closest line is {}:\n```\n{}\n```",
-                n + 1,
-                crate::truncate::start_within(line, 400)
-            ),
-            None => String::new(),
-        },
+        Some(Near::Closest(n)) => format!(
+            "\n\nThe closest line is {}:\n```\n{}\n```",
+            n + 1,
+            crate::truncate::start_within(file[n], 400)
+        ),
+        None if old.trim().is_empty() => return msg,
+        None => String::new(),
     };
     msg.push_str(&hint);
     msg.push_str("\nRead the file again if you are unsure of its current text.");
     msg
+}
+
+/// For an oldText that isn't in the file: a sentence on where it nearly
+/// matched, and the file with line numbers, all of it when it's small or
+/// the lines around the near miss.  Small models given only "not found"
+/// resend the same oldText, or edit blind instead of reading first.
+fn nearby(text: &str, old: &str, shown: &str) -> (String, String) {
+    let file: Vec<&str> = text.lines().collect();
+    let near = near(&file, old);
+    let hint = match near {
+        Some(Near::First(n, ..)) => format!(
+            "\n\nIts first line matches line {} once whitespace is ignored, but what follows \
+             differs.",
+            n + 1
+        ),
+        Some(Near::Closest(n)) => format!("\n\nThe closest line is {}.", n + 1),
+        None => String::new(),
+    };
+    let copy = "\nCopy oldText from these lines exactly, without the line numbers.";
+    if file.len() <= SMALL_LINES && text.len() <= SMALL_BYTES {
+        let all = numbered(&file, 0, file.len());
+        return (
+            hint,
+            format!(
+                "\n\n{shown} as it is now (line numbers are not part of the file):\n```\n{all}\n```{copy}"
+            ),
+        );
+    }
+    let (from, to) = match near {
+        Some(Near::First(_, start, end)) => (start.saturating_sub(2), end + 2),
+        Some(Near::Closest(n)) => (n.saturating_sub(5), n + 6),
+        None => {
+            return (
+                hint,
+                "\nRead the file again to see its current text.".into(),
+            );
+        }
+    };
+    let to = to.min(file.len());
+    let lines = crate::truncate::start_within(&numbered(&file, from, to), SMALL_BYTES).to_string();
+    (
+        hint,
+        format!(
+            "\n\nLines {}-{to} of {shown} (line numbers are not part of the file):\n```\n{lines}\n```{copy}",
+            from + 1
+        ),
+    )
+}
+
+/// For an oldText in more than one place: the lines around each, numbered,
+/// so the model can see what tells them apart.
+fn around_each(text: &str, at: &[usize], old: &str, shown: &str) -> String {
+    const SHOWN: usize = 5;
+    const PAD: usize = 2;
+    let file: Vec<&str> = text.lines().collect();
+    let tall = old.trim_end_matches('\n').lines().count().max(1);
+    let mut spans: Vec<(usize, usize)> = Vec::new();
+    for &b in at.iter().take(SHOWN) {
+        let n = line_of(text, b) - 1;
+        let span = (n.saturating_sub(PAD), (n + tall + PAD).min(file.len()));
+        match spans.last_mut() {
+            Some(last) if span.0 <= last.1 => last.1 = last.1.max(span.1),
+            _ => spans.push(span),
+        }
+    }
+    let blocks: Vec<String> = spans
+        .iter()
+        .map(|&(from, to)| numbered(&file, from, to))
+        .collect();
+    let more = if at.len() > SHOWN {
+        format!(" (the first {SHOWN})")
+    } else {
+        String::new()
+    };
+    let blocks = crate::truncate::start_within(&blocks.join("\n...\n"), SMALL_BYTES).to_string();
+    format!(
+        "\n\nWhere it matches in {shown}{more} (line numbers are not part of the file):\n```\n{blocks}\n```\n\
+         Add lines from around the one you mean to oldText, so it matches only there."
+    )
+}
+
+/// Lines `from..to` of `file`, each with its 1-based number.
+fn numbered(file: &[&str], from: usize, to: usize) -> String {
+    (from..to.min(file.len()))
+        .map(|i| format!("{:>4}  {}", i + 1, file[i]))
+        .collect::<Vec<_>>()
+        .join("\n")
 }
 
 /// The file line most like `want` by shared character pairs, if any is
@@ -638,6 +952,7 @@ mod tests {
     async fn strict(dir: &Path, input: Value) -> ToolResult {
         Edit {
             mode: EditMode::Strict,
+            ..Edit::default()
         }
         .call(cx(dir), input)
         .await
@@ -992,6 +1307,270 @@ mod tests {
         let r = run(d.path(), json!({"path": "f.rs", "oldText": "a"})).await;
         assert!(r.content.contains("`newText`"), "{}", r.content);
         assert_eq!(read(d.path()), "abcdef");
+    }
+
+    fn with(mode: EditMode) -> Edit {
+        Edit::new(&Builtins {
+            edit: mode,
+            ..Builtins::default()
+        })
+    }
+
+    #[tokio::test]
+    async fn an_edit_made_before_succeeds_without_writing() {
+        let d = tempfile::tempdir().unwrap();
+        file(
+            d.path(),
+            "def f():\n    x = 0\n    return 2\n\ndef g():\n    pass\n",
+        );
+        let resend = json!({"path": "f.rs", "edits": [
+            {"oldText": "    x = 0\n    return 1\n", "newText": "    x = 0\n    return 2\n"}
+        ]});
+        for mode in [EditMode::Lenient, EditMode::Strict] {
+            let r = with(mode).call(cx(d.path()), resend.clone()).await;
+            assert!(r.ok, "{}", r.content);
+            assert!(
+                r.content.contains("already in the file at line 2"),
+                "{}",
+                r.content
+            );
+            assert_eq!(r.effect, Effect::None);
+        }
+        assert!(
+            !run(d.path(), resend).await.ok,
+            "off, it's an error as before"
+        );
+        let insert =
+            json!({"path": "f.rs", "oldText": "def g():\n", "newText": "def g():\n    y = 1\n"});
+        let r = with(EditMode::Lenient)
+            .call(cx(d.path()), insert.clone())
+            .await;
+        assert!(r.ok && r.effect == Effect::Changed, "{}", r.content);
+        let r = with(EditMode::Lenient).call(cx(d.path()), insert).await;
+        assert!(r.ok && r.content.contains("line 5"), "{}", r.content);
+        assert_eq!(
+            read(d.path()),
+            "def f():\n    x = 0\n    return 2\n\ndef g():\n    y = 1\n    pass\n"
+        );
+        let r = with(EditMode::Lenient)
+            .call(
+                cx(d.path()),
+                json!({"path": "f.rs", "edits": [
+                    {"oldText": "    x = 0\n    return 1", "newText": "    x = 0\n    return 2"},
+                    {"oldText": "    pass", "newText": "    return 3"}
+                ]}),
+            )
+            .await;
+        assert!(r.ok && r.effect == Effect::Changed, "{}", r.content);
+        assert!(
+            r.content.contains("skipped: edits[0] at line 2"),
+            "{}",
+            r.content
+        );
+        assert!(read(d.path()).ends_with("    y = 1\n    return 3\n"));
+    }
+
+    #[tokio::test]
+    async fn an_edit_that_changes_nothing_is_still_an_error() {
+        let d = tempfile::tempdir().unwrap();
+        file(d.path(), "def g():\n    pass\n");
+        let same = json!({"path": "f.rs", "edits": [
+            {"oldText": "def g():\n    pass", "newText": "def g():\n    pass"}
+        ]});
+        for tool in [
+            with(EditMode::Lenient),
+            with(EditMode::Strict),
+            Edit::default(),
+        ] {
+            let r = tool.call(cx(d.path()), same.clone()).await;
+            assert!(
+                !r.ok && r.content.contains("No changes made"),
+                "{}",
+                r.content
+            );
+        }
+    }
+
+    /// A false "made before" sends the model on from an edit that never
+    /// landed, so only whole lines found once count.
+    #[tokio::test]
+    async fn new_text_found_by_chance_is_not_taken_as_made() {
+        let d = tempfile::tempdir().unwrap();
+        let src = "def f(xs):\n    total = 0  \n    for x in xs:\n        total += x\n    return total\n\ndef g():\n    return None\n    return None\n";
+        let lenient = with(EditMode::Lenient);
+        let strict = with(EditMode::Strict);
+        for (tool, old, new) in [
+            (&lenient, "    return Nil", "    return total"),
+            (&lenient, "    return totl", "    return tot"),
+            (&strict, "    retrun total", "    return total"),
+            (
+                &lenient,
+                "        total += y\n    return total",
+                "total += x\n    return total",
+            ),
+            (
+                &strict,
+                "    total = 1",
+                "    total = 0  \n    for x in xs:",
+            ),
+        ] {
+            file(d.path(), src);
+            let r = tool
+                .call(
+                    cx(d.path()),
+                    json!({"path": "f.rs", "oldText": old, "newText": new}),
+                )
+                .await;
+            assert!(!r.ok, "{old:?} -> {new:?}: {}", r.content);
+        }
+        file(d.path(), src);
+        let r = lenient
+            .call(
+                cx(d.path()),
+                json!({"path": "f.rs", "oldText": "    total = 0\n    for x in xs:", "newText": "    return None"}),
+            )
+            .await;
+        assert!(r.ok && r.effect == Effect::Changed, "{}", r.content);
+        assert!(
+            read(d.path()).starts_with("def f(xs):\n    return None\n        total"),
+            "a whitespace-only miss is applied, not taken as made: {}",
+            read(d.path())
+        );
+    }
+
+    #[tokio::test]
+    async fn json_text_with_alias_names_is_text() {
+        let d = tempfile::tempdir().unwrap();
+        for (src, old, new) in [
+            ("{\"new\": 1}\n", "{\"new\": 1}", "{\"new\": 2}"),
+            (
+                "{\"search\": \"a\", \"replace\": \"b\"}\n",
+                "{\"search\": \"a\", \"replace\": \"b\"}",
+                "{\"search\": \"a\", \"replace\": \"c\"}",
+            ),
+            (
+                "{\"oldText\": \"a\", \"newText\": \"b\"}\n",
+                "{\"oldText\": \"a\", \"newText\": \"b\"}",
+                "{}",
+            ),
+        ] {
+            for tool in [with(EditMode::Lenient), Edit::default()] {
+                file(d.path(), src);
+                let r = tool
+                    .call(
+                        cx(d.path()),
+                        json!({"path": "f.rs", "oldText": old, "newText": new}),
+                    )
+                    .await;
+                assert!(r.ok, "{src}: {}", r.content);
+                assert_eq!(read(d.path()), format!("{new}\n"));
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn new_text_in_two_places_is_not_taken_as_made() {
+        let d = tempfile::tempdir().unwrap();
+        file(d.path(), "x = 2\ny = 2\nx = 2\ny = 2\n");
+        let r = with(EditMode::Lenient)
+            .call(
+                cx(d.path()),
+                json!({"path": "f.rs", "oldText": "x = 1\ny = 1", "newText": "x = 2\ny = 2"}),
+            )
+            .await;
+        assert!(!r.ok && r.content.contains("not found"), "{}", r.content);
+    }
+
+    #[tokio::test]
+    async fn lenient_takes_other_names_for_path_and_texts() {
+        let d = tempfile::tempdir().unwrap();
+        file(d.path(), "a b c d");
+        for call in [
+            json!({"input_file": "f.rs", "old_text": "a", "output_text": "A"}),
+            json!({"file_path": "f.rs", "search": "b", "replace": "B"}),
+            json!({"filename": "f.rs", "edits": [{"input_text": "c", "replacement": "C"}]}),
+            json!({"file": "f.rs", "old": "d", "new": "D"}),
+        ] {
+            let r = with(EditMode::Lenient)
+                .call(cx(d.path()), call.clone())
+                .await;
+            assert!(r.ok, "{call}: {}", r.content);
+        }
+        assert_eq!(read(d.path()), "A B C D");
+        let r = run(
+            d.path(),
+            json!({"input_file": "f.rs", "old_text": "A", "output_text": "a"}),
+        )
+        .await;
+        assert!(!r.ok, "off, as before");
+        let r = with(EditMode::Strict)
+            .call(
+                cx(d.path()),
+                json!({"path": "f.rs", "edits": [{"old_text": "A", "new_text": "a"}]}),
+            )
+            .await;
+        assert!(
+            r.content.starts_with("Validation failed"),
+            "strict ignores aliases"
+        );
+    }
+
+    #[tokio::test]
+    async fn context_shows_a_small_file_whole_and_a_big_one_near_the_miss() {
+        let d = tempfile::tempdir().unwrap();
+        file(d.path(), "def total(b):\n    return 0\n");
+        let miss = json!({"path": "f.rs", "edits": [
+            {"oldText": "def total(b):\n    return 1", "newText": "z"}
+        ]});
+        for mode in [EditMode::Lenient, EditMode::Strict] {
+            let r = with(mode).call(cx(d.path()), miss.clone()).await;
+            assert!(!r.ok);
+            assert!(
+                r.content.contains("f.rs as it is now")
+                    && r.content
+                        .contains("   1  def total(b):\n   2      return 0\n```"),
+                "{}",
+                r.content
+            );
+        }
+        let big: String = (1..=300).map(|i| format!("line_{i} = {i}\n")).collect();
+        file(d.path(), &big);
+        let r = with(EditMode::Lenient)
+            .call(
+                cx(d.path()),
+                json!({"path": "f.rs", "oldText": "line_150 = 151", "newText": "z"}),
+            )
+            .await;
+        assert!(r.content.contains("Lines 145-155 of f.rs"), "{}", r.content);
+        assert!(r.content.contains(" 150  line_150 = 150"), "{}", r.content);
+        assert!(!r.content.contains("line_1 = 1\n"), "{}", r.content);
+    }
+
+    #[tokio::test]
+    async fn context_shows_each_match_with_its_neighbours() {
+        let d = tempfile::tempdir().unwrap();
+        file(
+            d.path(),
+            "def a():\n    x = 1\n    y = 2\n    z = 3\n\n\ndef b():\n    x = 1\n",
+        );
+        let dup =
+            json!({"path": "f.rs", "edits": [{"oldText": "    x = 1", "newText": "    x = 2"}]});
+        for mode in [EditMode::Lenient, EditMode::Strict] {
+            let r = with(mode).call(cx(d.path()), dup.clone()).await;
+            assert!(!r.ok);
+            assert!(
+                r.content
+                    .contains("   1  def a():\n   2      x = 1\n   3      y = 2\n   4  ")
+                    && r.content.contains(
+                        "   4      z = 3\n...\n   6  \n   7  def b():\n   8      x = 1\n```"
+                    ),
+                "{}",
+                r.content
+            );
+            assert!(r.content.contains("Add lines from around"), "{}", r.content);
+        }
+        let r = run(d.path(), dup).await;
+        assert!(!r.content.contains("..."), "off, as before: {}", r.content);
     }
 
     #[test]

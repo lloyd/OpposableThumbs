@@ -156,17 +156,27 @@ system_prompt_file = "~/dev/ot-bench/pi-profile/system.txt"  # or system_prompt;
 tool_text_file = "~/dev/ot-bench/pi-profile/tools.json"      # {"bash": {"description": "...", "input_schema": {...}}}
 tool_order = ["read", "bash", "edit", "write"]
 error_prefix = false        # "error: " in front of a failed tool's output
+reasoning = "keep"          # thinking goes back with each assistant turn; "turn" only since the turn began, "drop" never
+on_length = "end"           # a reply that is all thinking, cut off, ends the turn; "nudge" tells it to act, once a turn
 
 [guards]                    # 0 turns a count off
 repeats = false             # flag a call that comes back exactly as before
 streak_note = 0             # one tool's failures in a row before "stop and look again"
 stuck_after = 0             # repeats before the turn ends "stuck"
+stuck_after_fail = 0        # the same for a call that failed the same way, nothing changed between
 streak_stuck = 0            # one tool's failures in a row before the turn ends "stuck"
+streak_idle_stuck = 0       # the same, sooner, when no file changed since the first (any command counts as a change)
+exit_code_streak = true     # a command that ran and exited nonzero counts as a failure in a streak
 
 [builtins]
 edit = "strict"             # "lenient" guesses at malformed calls, ignores stray spaces and shows near misses
 bash_output = "tail"        # Pi's last 2000 lines or 50KB, or "head_tail" for the first 60 and last 40
+edit_applied = false        # an edit already in the file (newText of two or more whole lines) succeeds, saying where
+edit_aliases = false        # lenient edit mixes key names freely and adds input_file, file_path, search, output_text and the like
+edit_context = false        # edit errors show the file with line numbers, or the lines around each match
 ```
+
+Left out, OT sends thinking back within a turn (`reasoning = "turn"`, about what Gemma 4's chat template renders unless llama.cpp asks it to preserve thinking, which it does by default).  That keeps old turns' thinking out of the context, and costs a prompt cache miss at each new turn, back to the start of the last one.  It also nudges once when a reply is all thinking, ends a turn on the second identical failure with nothing changed between (`stuck_after_fail = 2`) or on four failures in a row with nothing changed (`streak_idle_stuck = 4`), and has the three edit switches on.  A turn a guard ends says which in its reason (`stuck: streak_idle_stuck`), and each `tool.returned` says whether the call changed files or ran a command.
 
 Pi's prompt and tool text aren't ours to commit, so `python3 bench/pi_profile.py` pulls them out of a Pi session into `~/dev/ot-bench/pi-profile/`, and `bench/run_polyglot.py run --agent ot --thumbs-config FILE` runs one ablation into `runs/ot-<file name>-<timestamp>`.
 

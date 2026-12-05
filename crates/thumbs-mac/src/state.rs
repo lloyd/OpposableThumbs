@@ -512,6 +512,7 @@ mod tests {
                 preview: "fn main".into(),
                 output: "blob:2".into(),
                 bytes: 7,
+                effect: String::new(),
             },
         ));
         let Item::Tool(row) = &c.items[1] else {
