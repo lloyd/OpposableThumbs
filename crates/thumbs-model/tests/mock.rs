@@ -120,6 +120,7 @@ async fn openai_streams_text_and_tool_call_with_auth() {
         .await
         .unwrap();
     assert_eq!(resp.text, "On it.");
+    assert_eq!(resp.reasoning, "plan");
     assert_eq!(deltas, vec!["On it."]);
     assert_eq!(resp.tool_calls.len(), 1);
     assert_eq!(resp.tool_calls[0].name, "read");

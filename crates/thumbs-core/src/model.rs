@@ -1,4 +1,5 @@
-//! What the loop needs from a model.  Frozen like `tool.rs`.
+//! What the loop needs from a model.  Frozen like `tool.rs`: changes are
+//! additive only, fields that default when a trace or client leaves them out.
 
 use async_trait::async_trait;
 use serde::{Deserialize, Serialize};
@@ -29,6 +30,13 @@ pub struct ChatMessage {
     pub tool_calls: Vec<ToolCall>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub tool_call_id: Option<String>,
+    /// What an assistant turn thought before it answered.  Reasoning models
+    /// are trained to see their earlier thinking within a turn, and without
+    /// it a small model plans every step from scratch.  The loop decides
+    /// whether it goes back (`SessionConfig::reasoning`); a client sends it
+    /// the way its server expects.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub reasoning: String,
 }
 
 impl ChatMessage {
@@ -38,6 +46,7 @@ impl ChatMessage {
             content: content.into(),
             tool_calls: vec![],
             tool_call_id: None,
+            reasoning: String::new(),
         }
     }
 }
@@ -62,6 +71,10 @@ pub struct ChatResponse {
     pub usage: Usage,
     pub finish: String,
     pub ttft_ms: u64,
+    /// The reasoning the model streamed, kept so the trace has it and the
+    /// loop can send it back.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub reasoning: String,
 }
 
 #[async_trait]
