@@ -92,15 +92,15 @@ The first version is on master: a node with sessions, inboxes and a live registr
 | `thumbs-proto` | The wire types.  serde and nothing else |
 | `thumbs-core` | The node: sessions, the loop, inboxes, the registry, `tool_search` and `tool_call`, the trace writer, config.  It defines the `Tool`, `Host`, `Model` and `Searcher` traits |
 | `thumbs-model` | Streaming clients for OpenAI-compatible servers and the Anthropic Messages API |
-| `thumbs-tools` | read, write, edit, bash, grep, find, ls (Pi's set, in pure Rust), the agent tools and `tool_put` |
+| `thumbs-tools` | read, write, edit, bash, grep, find, ls (Pi's set, in pure Rust), the edit designs (`edit_lines`, `edit_anchor`, `apply_patch`), the agent tools and `tool_put` |
 | `thumbs-mcp` | MCP servers as tools, over stdio or streamable HTTP |
 | `thumbs-trace` | Reading, searching and analysing traces, the HTML pages and the `trace_*` tools the agent uses on itself |
 | `thumbs-web` | The node's HTTP endpoint: the WebSocket transport and a live web UI with no JavaScript |
 | `thumbs-tui` | The terminal client |
 | `thumbs-mac` | The Mac app (egui), and the bundler that builds `OpposableThumbs.app` |
-| `thumbs` | The binary: `node`, `run`, `attach`, `tools`, `trace`, `mcp` |
+| `thumbs` | The binary: `node`, `run`, `attach`, `tools`, `trace`, `mcp`, `replay` |
 | `xtask` | The gate (rule 26) |
-| `bench/` | Python: the Polyglot runner, the token-counting proxy, the Harbor adapter and the `opposablethumbs` driver package |
+| `bench/` | Python: the Polyglot runner, the replay scorer, the token-counting proxy, the Harbor adapter and the `opposablethumbs` driver package |
 
 ### Running it
 
@@ -183,6 +183,19 @@ Pi's prompt and tool text aren't ours to commit, so `python3 bench/pi_profile.py
 ### Traces
 
 Every session writes `~/.thumbs/traces/<session>.jsonl`, with payloads in `blobs/`.  `thumbs trace ls | show | why | calls | stats | search | html` reads them, and a running node serves the pages at `/traces`.  The page for a session has a timeline of every model and tool call, each turn's cost, prompt cache use per call, the tool sequence, the conversation and the causal tree.  The agent reads its own traces with `trace_list`, `trace_search`, `trace_show`, `trace_why` and `trace_stats`.
+
+### Replay
+
+`thumbs replay` is the tool design bench: it goes back to the model calls in recorded traces that changed a file, rebuilds the files as they were (the starting files plus every earlier successful write and edit), asks the model again with another prompt and tool set, and scores the call it makes.  That's one model call per sample instead of a whole task.  A design is a config file, so the one that wins goes straight into a full run with `--thumbs-config`.  `[builtins] edit` picks the edit tool: `lines` (`edit_lines` replaces a numbered line range, and `read` numbers lines), `anchor` (`edit_anchor` names lines by number and a two-letter hash of their text, which `read` shows, and refuses a stale one) or `patch` (`apply_patch` takes a unified diff and matches its context loosely).
+
+```sh
+thumbs --trace-dir RUN/ot-traces replay points --first-change-only
+thumbs --trace-dir RUN/ot-traces replay run --stub-root ~/dev/ot-bench/polyglot-benchmark \
+  --design a.toml --design b.toml --samples 4 --first-change-only --out OUT
+python3 bench/replay_score.py OUT          # runs each exercise's tests on what every call left
+```
+
+The history before a point stays as recorded, earlier tool calls included, so a design meets calls to tools it doesn't have.  `--first-change-only` keeps the points with no earlier file-changing call, and earlier `read` results are shown the way the design's own `read` shows them.  A point after a shell command that might have changed files is flagged `impure`, since the rebuild only knows about writes and edits.
 
 ### Driving it from Python
 
