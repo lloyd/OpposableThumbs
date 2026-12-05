@@ -6,6 +6,7 @@ members = [
   "crates/thumbs-model",
   "crates/thumbs-tools",
   "crates/thumbs-mcp",
+  "crates/thumbs-script",
   "crates/thumbs-trace",
   "crates/thumbs-web",
   "crates/thumbs-tui",
@@ -25,6 +26,7 @@ thumbs-core = { path = "crates/thumbs-core" }
 thumbs-model = { path = "crates/thumbs-model" }
 thumbs-tools = { path = "crates/thumbs-tools" }
 thumbs-mcp = { path = "crates/thumbs-mcp" }
+thumbs-script = { path = "crates/thumbs-script" }
 thumbs-trace = { path = "crates/thumbs-trace" }
 thumbs-web = { path = "crates/thumbs-web" }
 serde = { version = "1", features = ["derive"] }
