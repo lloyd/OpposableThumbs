@@ -138,10 +138,15 @@ pub fn stray_doc(rel: &str) -> bool {
     !(rel == "README.md" || rel == "CLAUDE.md" || sow)
 }
 
-/// Rule 1: only `bench/` may hold another language.  A shebang catches
+/// Rule 1: only `bench/` may hold another language, and `adapters/` may hold
+/// Lua, the one language extensions are written in.  A shebang catches
 /// scripts with no extension.
 pub fn foreign_code(rel: &str, bytes: &[u8]) -> bool {
     if rel.starts_with("bench/") {
+        return false;
+    }
+    let lua = ext(rel).is_some_and(|e| e == "lua");
+    if lua && rel.starts_with("adapters/") && !bytes.starts_with(b"#!") {
         return false;
     }
     match ext(rel) {
@@ -210,6 +215,16 @@ mod tests {
         assert!(!foreign_code("Cargo.toml", b""));
         assert!(!foreign_code(".gitignore", b"/target\n"));
         assert!(!foreign_code(".claude/settings.json", b"{}"));
+    }
+
+    #[test]
+    fn lua_only_in_adapters() {
+        assert!(!foreign_code("adapters/strava/adapter.lua", b"return {}"));
+        assert!(!foreign_code("adapters/strava/tools/streak.lua", b""));
+        assert!(foreign_code("crates/thumbs-script/src/prelude.lua", b""));
+        assert!(foreign_code("lua/init.lua", b""));
+        assert!(foreign_code("adapters/strava/run.sh", b""));
+        assert!(foreign_code("adapters/x/main.lua", b"#!/usr/bin/env lua\n"));
     }
 
     #[test]
