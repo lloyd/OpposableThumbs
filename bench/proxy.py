@@ -80,6 +80,14 @@ WORKDIR = re.compile(r"ot-polyglot-[A-Za-z0-9_]+")
 # 1.23s"), so a request after a test run differs from the last run's by a few
 # digits nobody acts on.  The key reads any such duration as one placeholder.
 DURATION = re.compile(r"\b\d+\.\d+s\b")
+# Other bytes that change per process and that nobody acts on: Python object
+# addresses and ids in reprs (<Mock at 0x10b08a5a0>, id='4480506464'), and the
+# random names of the temp files thumbs saves long tool output to.
+PER_PROCESS = [
+    (re.compile(r"\b0x[0-9a-f]{6,}\b"), "0xADDR"),
+    (re.compile(r"id='\d+'"), "id='N'"),
+    (re.compile(r"thumbs-[A-Za-z0-9_]{6,}"), "thumbs-T"),
+]
 
 
 def workdir_of(body):
@@ -265,6 +273,8 @@ def cache_key(path, req):
         sort_keys=True, separators=(",", ":"), ensure_ascii=False,
     )
     canon = DURATION.sub("N.Ns", WORKDIR.sub("ot-polyglot-W", canon))
+    for pattern, placeholder in PER_PROCESS:
+        canon = pattern.sub(placeholder, canon)
     return hashlib.sha256(canon.encode()).hexdigest()
 
 
