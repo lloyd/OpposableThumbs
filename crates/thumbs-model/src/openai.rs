@@ -1,0 +1,452 @@
+//! OpenAI-compatible `/chat/completions`, streaming.  This is how the local
+//! reference model is reached (llama-server, vLLM, Ollama and most gateways
+//! speak it).
+
+use std::collections::BTreeMap;
+use std::time::Instant;
+
+use anyhow::bail;
+use async_trait::async_trait;
+use reqwest::Client;
+use reqwest::header::{AUTHORIZATION, HeaderMap};
+use serde_json::{Value, json};
+use thumbs_core::{ChatMessage, ChatRequest, ChatResponse, Model, Role, ToolCall, Usage};
+
+use crate::{ModelSettings, api_key, http};
+
+/// End-of-turn tokens that leak into content when a llama.cpp server runs with
+/// `--special`, which Gemma 4 needs so its string tool arguments survive
+/// detokenizing.  They arrive as one whole delta, so dropping exact matches is enough.
+const END_OF_TURN_MARKERS: &[&str] = &["<turn|>", "<end_of_turn>", "<|im_end|>", "<|eot_id|>"];
+
+pub struct OpenAiModel {
+    client: Client,
+    base_url: String,
+    url: String,
+    model: String,
+    temperature: Option<f32>,
+    max_tokens: Option<u32>,
+    headers: HeaderMap,
+}
+
+impl OpenAiModel {
+    pub fn new(s: &ModelSettings) -> anyhow::Result<Self> {
+        let base_url = s.base_url.trim_end_matches('/').to_string();
+        let mut headers = http::headers(&s.headers)?;
+        if let Some(key) = api_key(s)? {
+            headers.insert(AUTHORIZATION, http::secret(&format!("Bearer {key}"))?);
+        }
+        Ok(OpenAiModel {
+            client: http::client()?,
+            url: format!("{base_url}/chat/completions"),
+            base_url,
+            model: s.model.clone(),
+            temperature: s.temperature,
+            max_tokens: s.max_tokens,
+            headers,
+        })
+    }
+
+    fn body(&self, req: &ChatRequest) -> Value {
+        let mut body = json!({
+            "model": self.model,
+            "messages": req.messages.iter().map(message).collect::<Vec<_>>(),
+            "stream": true,
+            "stream_options": {"include_usage": true},
+        });
+        if !req.tools.is_empty() {
+            body["tools"] = req
+                .tools
+                .iter()
+                .map(|t| {
+                    json!({"type": "function", "function": {
+                        "name": t.name,
+                        "description": t.description,
+                        "parameters": t.input_schema,
+                    }})
+                })
+                .collect();
+        }
+        if let Some(t) = self.temperature {
+            body["temperature"] = json!(t);
+        }
+        if let Some(n) = self.max_tokens {
+            body["max_tokens"] = json!(n);
+        }
+        body
+    }
+}
+
+fn message(m: &ChatMessage) -> Value {
+    match m.role {
+        Role::System => json!({"role": "system", "content": m.content}),
+        Role::User => json!({"role": "user", "content": m.content}),
+        Role::Tool => json!({
+            "role": "tool",
+            "tool_call_id": m.tool_call_id.clone().unwrap_or_default(),
+            "content": m.content,
+        }),
+        Role::Assistant if m.tool_calls.is_empty() => {
+            json!({"role": "assistant", "content": m.content})
+        }
+        Role::Assistant => {
+            let calls: Vec<Value> = m
+                .tool_calls
+                .iter()
+                .map(|c| {
+                    // Servers reject an empty arguments string on replay, and
+                    // `{}` is what a call with no arguments meant.
+                    let args = if c.arguments.trim().is_empty() { "{}" } else { &c.arguments };
+                    json!({"id": c.id, "type": "function", "function": {"name": c.name, "arguments": args}})
+                })
+                .collect();
+            let content = if m.content.is_empty() {
+                Value::Null
+            } else {
+                json!(m.content)
+            };
+            json!({"role": "assistant", "content": content, "tool_calls": calls})
+        }
+    }
+}
+
+/// Folds streamed chunks into one response.
+#[derive(Default)]
+pub(crate) struct Stream {
+    pub text: String,
+    /// Reasoning stays out of the transcript (the loop never replays it), but
+    /// its size is kept so a trace can tell thinking from silence.
+    pub reasoning_chars: usize,
+    calls: BTreeMap<u64, ToolCall>,
+    pub usage: Usage,
+    pub finish: String,
+    pub done: bool,
+}
+
+impl Stream {
+    /// Applies one SSE `data:` payload.  Returns whether it carried a token of
+    /// any kind, for time to first token.
+    pub fn feed(
+        &mut self,
+        data: &str,
+        on_delta: &mut (dyn FnMut(&str) + Send + '_),
+    ) -> anyhow::Result<bool> {
+        if data.trim() == "[DONE]" {
+            self.done = true;
+            return Ok(false);
+        }
+        let v: Value = match serde_json::from_str(data) {
+            Ok(v) => v,
+            Err(e) => bail!("the server streamed something that isn't JSON ({e}): {data}"),
+        };
+        if let Some(err) = v.get("error") {
+            let msg = err
+                .get("message")
+                .and_then(Value::as_str)
+                .map_or_else(|| err.to_string(), str::to_string);
+            bail!("the model server reported an error mid-stream: {msg}");
+        }
+        self.usage_from(&v);
+        let mut token = false;
+        let Some(choice) = v.get("choices").and_then(|c| c.get(0)) else {
+            return Ok(false);
+        };
+        if let Some(f) = choice.get("finish_reason").and_then(Value::as_str) {
+            self.finish = f.to_string();
+        }
+        let Some(delta) = choice.get("delta") else {
+            return Ok(false);
+        };
+        if let Some(t) = delta
+            .get("content")
+            .and_then(Value::as_str)
+            .filter(|t| !t.is_empty() && !END_OF_TURN_MARKERS.contains(t))
+        {
+            on_delta(t);
+            self.text.push_str(t);
+            token = true;
+        }
+        for key in ["reasoning_content", "reasoning"] {
+            if let Some(r) = delta
+                .get(key)
+                .and_then(Value::as_str)
+                .filter(|r| !r.is_empty())
+            {
+                self.reasoning_chars += r.len();
+                token = true;
+            }
+        }
+        for (i, tc) in delta
+            .get("tool_calls")
+            .and_then(Value::as_array)
+            .into_iter()
+            .flatten()
+            .enumerate()
+        {
+            let index = tc.get("index").and_then(Value::as_u64).unwrap_or(i as u64);
+            let call = self.calls.entry(index).or_insert_with(|| ToolCall {
+                id: String::new(),
+                name: String::new(),
+                arguments: String::new(),
+            });
+            if let Some(id) = tc
+                .get("id")
+                .and_then(Value::as_str)
+                .filter(|s| !s.is_empty())
+            {
+                call.id = id.to_string();
+            }
+            let f = tc.get("function");
+            // The name arrives whole in the first fragment.  Some servers
+            // repeat it later, so only the first one counts.
+            if let Some(name) = f.and_then(|f| f.get("name")).and_then(Value::as_str)
+                && call.name.is_empty()
+            {
+                call.name = name.to_string();
+            }
+            if let Some(args) = f.and_then(|f| f.get("arguments")).and_then(Value::as_str) {
+                call.arguments.push_str(args);
+            }
+            token = true;
+        }
+        Ok(token)
+    }
+
+    fn usage_from(&mut self, v: &Value) {
+        let Some(u) = v.get("usage").filter(|u| u.is_object()) else {
+            return;
+        };
+        let n = |x: Option<&Value>| x.and_then(Value::as_u64);
+        if let Some(p) = n(u.get("prompt_tokens")) {
+            self.usage.prompt = p;
+        }
+        if let Some(c) = n(u.get("completion_tokens")) {
+            self.usage.completion = c;
+        }
+        let cached = n(u.pointer("/prompt_tokens_details/cached_tokens"))
+            .or_else(|| n(v.pointer("/timings/cache_n")));
+        if let Some(c) = cached {
+            self.usage.cached = c;
+        }
+    }
+
+    pub fn tool_calls(&self) -> Vec<ToolCall> {
+        self.calls
+            .iter()
+            .filter(|(_, c)| !c.name.is_empty())
+            .map(|(i, c)| ToolCall {
+                id: if c.id.is_empty() {
+                    format!("call_{i}")
+                } else {
+                    c.id.clone()
+                },
+                name: c.name.clone(),
+                arguments: c.arguments.clone(),
+            })
+            .collect()
+    }
+
+    pub fn into_response(self, ttft_ms: u64) -> ChatResponse {
+        ChatResponse {
+            tool_calls: self.tool_calls(),
+            text: END_OF_TURN_MARKERS
+                .iter()
+                .fold(self.text, |t, m| t.trim_end_matches(m).to_string()),
+            usage: self.usage,
+            finish: self.finish,
+            ttft_ms,
+        }
+    }
+}
+
+#[async_trait]
+impl Model for OpenAiModel {
+    fn name(&self) -> String {
+        self.model.clone()
+    }
+
+    async fn complete(
+        &self,
+        req: &ChatRequest,
+        on_delta: &mut (dyn for<'a> FnMut(&'a str) + Send),
+    ) -> anyhow::Result<ChatResponse> {
+        let body = self.body(req);
+        let started = Instant::now();
+        let resp = http::post(
+            &self.client,
+            &self.url,
+            &self.headers,
+            &body,
+            &self.base_url,
+        )
+        .await?;
+        let mut ttft = None;
+        let mut s = Stream::default();
+        http::read_sse(resp, &self.url, |ev| {
+            if s.feed(&ev.data, on_delta)? && ttft.is_none() {
+                ttft = Some(started.elapsed().as_millis() as u64);
+            }
+            Ok(s.done)
+        })
+        .await?;
+        if !s.done && s.finish.is_empty() {
+            bail!(
+                "the stream from {} ended before the model finished: the server may have crashed or dropped the connection",
+                self.url
+            );
+        }
+        Ok(s.into_response(ttft.unwrap_or(0)))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use thumbs_proto::ToolSpec;
+
+    fn run(chunks: &[&str]) -> (Stream, String) {
+        let mut s = Stream::default();
+        let mut seen = String::new();
+        let mut on = |t: &str| seen.push_str(t);
+        for c in chunks {
+            s.feed(c, &mut on).unwrap();
+        }
+        (s, seen)
+    }
+
+    #[test]
+    fn content_streams_to_delta_and_text() {
+        let (s, seen) = run(&[
+            r#"{"choices":[{"index":0,"delta":{"role":"assistant","content":"Hel"}}]}"#,
+            r#"{"choices":[{"index":0,"delta":{"content":"lo"}}]}"#,
+            r#"{"choices":[{"index":0,"delta":{},"finish_reason":"stop"}]}"#,
+            "[DONE]",
+        ]);
+        assert_eq!(s.text, "Hello");
+        assert_eq!(seen, "Hello");
+        assert_eq!(s.finish, "stop");
+        assert!(s.done);
+    }
+
+    #[test]
+    fn tool_call_fragments_accumulate_by_index() {
+        let (s, _) = run(&[
+            r#"{"choices":[{"delta":{"tool_calls":[{"index":0,"id":"c1","type":"function","function":{"name":"read","arguments":""}}]}}]}"#,
+            r#"{"choices":[{"delta":{"tool_calls":[{"index":0,"function":{"arguments":"{\"pa"}}]}}]}"#,
+            r#"{"choices":[{"delta":{"tool_calls":[{"index":1,"id":"c2","function":{"name":"bash","arguments":"{}"}}]}}]}"#,
+            r#"{"choices":[{"delta":{"tool_calls":[{"index":0,"function":{"arguments":"th\":\"a.rs\"}"}}]}}]}"#,
+            r#"{"choices":[{"delta":{},"finish_reason":"tool_calls"}]}"#,
+        ]);
+        let calls = s.tool_calls();
+        assert_eq!(calls.len(), 2);
+        assert_eq!(
+            calls[0],
+            ToolCall {
+                id: "c1".into(),
+                name: "read".into(),
+                arguments: r#"{"path":"a.rs"}"#.into()
+            }
+        );
+        assert_eq!(calls[1].name, "bash");
+        assert_eq!(s.finish, "tool_calls");
+        assert!(s.text.is_empty());
+    }
+
+    #[test]
+    fn usage_with_cached_tokens_and_llama_fallback() {
+        let (s, _) = run(&[
+            r#"{"choices":[],"usage":{"prompt_tokens":120,"completion_tokens":7,"prompt_tokens_details":{"cached_tokens":100}}}"#,
+        ]);
+        assert_eq!(
+            s.usage,
+            Usage {
+                prompt: 120,
+                completion: 7,
+                cached: 100
+            }
+        );
+        let (s, _) = run(&[
+            r#"{"choices":[],"usage":{"prompt_tokens":50,"completion_tokens":3},"timings":{"cache_n":42}}"#,
+        ]);
+        assert_eq!(s.usage.cached, 42);
+    }
+
+    #[test]
+    fn reasoning_is_counted_but_not_text() {
+        let (s, seen) = run(&[
+            r#"{"choices":[{"delta":{"reasoning_content":"let me think"}}]}"#,
+            r#"{"choices":[{"delta":{"content":"4"}}]}"#,
+        ]);
+        assert_eq!(s.text, "4");
+        assert_eq!(seen, "4");
+        assert_eq!(s.reasoning_chars, "let me think".len());
+    }
+
+    #[test]
+    fn stream_errors_and_garbage_are_reported() {
+        let mut s = Stream::default();
+        let mut on = |_: &str| {};
+        let e = s
+            .feed(r#"{"error":{"message":"context too long"}}"#, &mut on)
+            .unwrap_err();
+        assert!(e.to_string().contains("context too long"));
+        assert!(s.feed("not json", &mut on).is_err());
+    }
+
+    #[test]
+    fn request_maps_roles_tools_and_settings() {
+        let m = OpenAiModel::new(&ModelSettings {
+            temperature: Some(0.5),
+            max_tokens: Some(64),
+            model: "m".into(),
+            ..ModelSettings::default()
+        })
+        .unwrap();
+        let call = ToolCall {
+            id: "c1".into(),
+            name: "read".into(),
+            arguments: String::new(),
+        };
+        let req = ChatRequest {
+            messages: vec![
+                ChatMessage::new(Role::System, "sys"),
+                ChatMessage::new(Role::User, "hi"),
+                ChatMessage {
+                    tool_calls: vec![call],
+                    ..ChatMessage::new(Role::Assistant, "")
+                },
+                ChatMessage {
+                    tool_call_id: Some("c1".into()),
+                    ..ChatMessage::new(Role::Tool, "file")
+                },
+            ],
+            tools: vec![ToolSpec {
+                name: "read".into(),
+                description: "Read a file".into(),
+                input_schema: json!({"type": "object"}),
+                version: 1,
+                source: "builtin".into(),
+                domains: vec![],
+                chest: None,
+            }],
+        };
+        let b = m.body(&req);
+        assert_eq!(b["stream_options"]["include_usage"], true);
+        assert_eq!(b["temperature"], 0.5);
+        assert_eq!(b["max_tokens"], 64);
+        assert_eq!(b["messages"][2]["content"], Value::Null);
+        assert_eq!(
+            b["messages"][2]["tool_calls"][0]["function"]["arguments"],
+            "{}"
+        );
+        assert_eq!(
+            b["messages"][3],
+            json!({"role": "tool", "tool_call_id": "c1", "content": "file"})
+        );
+        assert_eq!(
+            b["tools"][0]["function"]["parameters"],
+            json!({"type": "object"})
+        );
+        assert_eq!(m.url, "http://127.0.0.1:8080/v1/chat/completions");
+    }
+}

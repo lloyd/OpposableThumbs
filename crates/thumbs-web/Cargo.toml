@@ -1,7 +1,20 @@
 [package]
 name = "thumbs-web"
+description = "The node's HTTP endpoint: a WebSocket transport and a live web UI with no JavaScript"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
 
 [dependencies]
+thumbs-proto.workspace = true
+anyhow.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+tokio.workspace = true
+axum = { version = "0.8.9", features = ["ws"] }
+futures-util = { version = "0.3.34", default-features = false }
+
+[dev-dependencies]
+reqwest = { version = "0.12.28", default-features = false }
+tokio-tungstenite = "0.28.0"
+futures-util = { version = "0.3.34", default-features = false, features = ["sink"] }

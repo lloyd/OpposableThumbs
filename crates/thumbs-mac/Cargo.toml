@@ -1,7 +1,23 @@
 [package]
 name = "thumbs-mac"
+description = "Native macOS chat client for an opposablethumbs node"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
 
+[[bin]]
+name = "thumbs-mac"
+path = "src/main.rs"
+
+[[bin]]
+name = "thumbs-mac-bundle"
+path = "src/bin/bundle.rs"
+
 [dependencies]
+thumbs-proto.workspace = true
+serde_json.workspace = true
+eframe = { version = "0.36.2", default-features = false, features = ["glow", "default_fonts"] }
+tungstenite = "0.28.0"
+
+[dev-dependencies]
+egui_kittest = "0.36.2"
