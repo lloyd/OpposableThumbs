@@ -1,0 +1,35 @@
+[workspace]
+resolver = "2"
+members = [
+  "crates/thumbs-proto",
+  "crates/thumbs-core",
+  "crates/thumbs-model",
+  "crates/thumbs-tools",
+  "crates/thumbs-mcp",
+  "crates/thumbs-trace",
+  "crates/thumbs-web",
+  "crates/thumbs-tui",
+  "crates/thumbs-mac",
+  "crates/thumbs",
+  "xtask",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+license = "MIT OR Apache-2.0"
+
+[workspace.dependencies]
+thumbs-proto = { path = "crates/thumbs-proto" }
+thumbs-core = { path = "crates/thumbs-core" }
+thumbs-model = { path = "crates/thumbs-model" }
+thumbs-tools = { path = "crates/thumbs-tools" }
+thumbs-mcp = { path = "crates/thumbs-mcp" }
+thumbs-trace = { path = "crates/thumbs-trace" }
+thumbs-web = { path = "crates/thumbs-web" }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+tokio = { version = "1", features = ["full"] }
+async-trait = "0.1"
+anyhow = "1"
+tokio-util = "0.7"
