@@ -4,7 +4,10 @@
 //! coroutine, the request crosses to tokio, and the reply resumes it.  The
 //! harness enforces the budget around the VM's own fuel and memory limits.
 
+pub mod connect;
+pub mod fake;
 mod json;
+pub mod net;
 mod sched;
 
 use std::sync::Arc;
@@ -83,6 +86,9 @@ pub struct Run {
     /// Lines the script printed.
     pub output: Vec<String>,
     pub used: Used,
+    /// The ids of the host replies each scheduling point delivered, in order.
+    /// `replay` with these, and the same replies, gives the same run.
+    pub batches: Vec<Vec<u64>>,
 }
 
 /// The harness's side of every host call a script makes.  A call that fails
@@ -109,5 +115,18 @@ pub async fn run(
     budget: Budget,
     cancel: CancellationToken,
 ) -> Result<Run, ScriptError> {
-    sched::run(src, args, host, budget, cancel).await
+    sched::run(src, args, host, budget, cancel, None).await
+}
+
+/// Runs `src` again, delivering host replies in the batches a recorded run
+/// delivered them, so the script sees them in the same order.
+pub async fn replay(
+    src: &str,
+    args: Json,
+    host: Arc<dyn HostFns>,
+    budget: Budget,
+    cancel: CancellationToken,
+    batches: Vec<Vec<u64>>,
+) -> Result<Run, ScriptError> {
+    sched::run(src, args, host, budget, cancel, Some(batches)).await
 }
