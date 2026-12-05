@@ -3,6 +3,8 @@
 //! [`Connect`], so it depends on `thumbs-proto` and nothing else from the
 //! engine (rule 3).
 
+mod clock;
+mod md;
 mod render;
 
 use std::convert::Infallible;
@@ -18,7 +20,9 @@ use axum::http::{StatusCode, header};
 use axum::response::{Html, IntoResponse, Redirect, Response};
 use axum::routing::{get, post};
 use serde::Deserialize;
-use thumbs_proto::{ClientMsg, DEFAULT_SESSION, ServerMsg, SessionInfo, SessionState, to_line};
+use thumbs_proto::{
+    ClientMsg, DEFAULT_SESSION, EventKind, ServerMsg, SessionInfo, SessionState, to_line,
+};
 use tokio::net::TcpListener;
 use tokio::sync::mpsc::{self, UnboundedReceiver, UnboundedSender};
 
@@ -143,8 +147,89 @@ async fn chat(Query(q): Query<SessionQuery>) -> Html<String> {
     Html(render::chat_page(&q.id()))
 }
 
-async fn compose(Query(q): Query<SessionQuery>) -> Html<String> {
-    Html(render::compose_page(&q.id()))
+/// The composer follows the session's state, so it can offer to steer.
+async fn compose(State(app): State<App>, Query(q): Query<SessionQuery>) -> Response {
+    let session = q.id();
+    live(move |out| async move {
+        if out.send(render::compose_head(&session)).await.is_err() {
+            return;
+        }
+        let (tx, rx) = (app.connect)();
+        let _ = tx.send(ClientMsg::Hello {
+            client: CLIENT.into(),
+            filter: Some(turn_kinds()),
+        });
+        let _ = tx.send(ClientMsg::Attach {
+            session: session.clone(),
+            from: 0,
+        });
+        let mut tracker = StateTracker::new(&session);
+        pump(out.clone(), rx, |msg| {
+            tracker
+                .take(msg)
+                .then(|| render::compose_update(tracker.state == Some(SessionState::Working)))
+        })
+        .await;
+        drop(tx);
+    })
+}
+
+fn turn_kinds() -> Vec<String> {
+    ["session.opened", "turn.started", "turn.ended"]
+        .map(String::from)
+        .to_vec()
+}
+
+/// Follows one session's model and state from the welcome, its replay and
+/// live turn events, and says when something worth redrawing changed.
+struct StateTracker {
+    session: String,
+    model: String,
+    endpoint: String,
+    state: Option<SessionState>,
+    caught_up: bool,
+}
+
+impl StateTracker {
+    fn new(session: &str) -> StateTracker {
+        StateTracker {
+            session: session.to_string(),
+            model: String::new(),
+            endpoint: String::new(),
+            state: None,
+            caught_up: false,
+        }
+    }
+
+    /// Applies `msg`, and returns whether the page should redraw: only once
+    /// the replay is caught up, so a long history doesn't flicker past.
+    fn take(&mut self, msg: ServerMsg) -> bool {
+        match msg {
+            ServerMsg::Welcome { sessions, .. } => {
+                if let Some(info) = sessions.into_iter().find(|s| s.id == self.session) {
+                    self.model = info.model;
+                    self.state = Some(info.state);
+                }
+            }
+            ServerMsg::Event(e) if e.session == self.session => match e.kind {
+                EventKind::SessionOpened { model, config, .. } => {
+                    self.model = model;
+                    self.endpoint = render::endpoint(&config);
+                    self.state.get_or_insert(SessionState::Idle);
+                }
+                EventKind::TurnStarted {} => self.state = Some(SessionState::Working),
+                EventKind::TurnEnded { .. } => self.state = Some(SessionState::Idle),
+                _ => return false,
+            },
+            ServerMsg::Live { session, .. } if session == self.session => {
+                self.caught_up = true;
+                self.state.get_or_insert(SessionState::Idle);
+            }
+            ServerMsg::Error { .. } if !self.caught_up => self.caught_up = true,
+            _ => return false,
+        }
+        self.caught_up
+    }
 }
 
 /// A response that never finishes on its own: `feed` writes HTML chunks to
@@ -215,7 +300,7 @@ async fn stream(State(app): State<App>, Query(q): Query<SessionQuery>) -> Respon
         if out.send(render::stream_head()).await.is_err() {
             return;
         }
-        let mut transcript = render::Transcript::default();
+        let mut transcript = render::Transcript::new(clock::local_offset());
         let why = pump(out.clone(), rx, |msg| match msg {
             ServerMsg::Event(e) if e.session == session => {
                 Some(transcript.event(&e)).filter(|h| !h.is_empty())
@@ -231,17 +316,14 @@ async fn stream(State(app): State<App>, Query(q): Query<SessionQuery>) -> Respon
     })
 }
 
-/// The header's live session line: model and idle or working.
+/// The header's live session line: idle or working, the model and where it runs.
 async fn status(State(app): State<App>, Query(q): Query<SessionQuery>) -> Response {
     let session = q.id();
     live(move |out| async move {
         let (tx, rx) = (app.connect)();
-        let kinds = ["session.opened", "turn.started", "turn.ended"]
-            .map(String::from)
-            .to_vec();
         let _ = tx.send(ClientMsg::Hello {
             client: CLIENT.into(),
-            filter: Some(kinds),
+            filter: Some(turn_kinds()),
         });
         let _ = tx.send(ClientMsg::Attach {
             session: session.clone(),
@@ -250,34 +332,10 @@ async fn status(State(app): State<App>, Query(q): Query<SessionQuery>) -> Respon
         if out.send(render::status_head(&session)).await.is_err() {
             return;
         }
-        let mut model = String::new();
-        let mut state = None;
-        let mut caught_up = false;
+        let mut t = StateTracker::new(&session);
         pump(out.clone(), rx, |msg| {
-            match msg {
-                ServerMsg::Welcome { sessions, .. } => {
-                    if let Some(info) = sessions.into_iter().find(|s| s.id == session) {
-                        model = info.model;
-                        state = Some(info.state);
-                    }
-                }
-                ServerMsg::Event(e) if e.session == session => match e.kind {
-                    thumbs_proto::EventKind::SessionOpened { model: m, .. } => {
-                        model = m;
-                        state.get_or_insert(SessionState::Idle);
-                    }
-                    thumbs_proto::EventKind::TurnStarted {} => state = Some(SessionState::Working),
-                    thumbs_proto::EventKind::TurnEnded { .. } => state = Some(SessionState::Idle),
-                    _ => return None,
-                },
-                ServerMsg::Live { session: s, .. } if s == session => {
-                    caught_up = true;
-                    state.get_or_insert(SessionState::Idle);
-                }
-                ServerMsg::Error { .. } if !caught_up => caught_up = true,
-                _ => return None,
-            }
-            caught_up.then(|| render::status_update(&model, state))
+            t.take(msg)
+                .then(|| render::status_update(&t.model, &t.endpoint, t.state))
         })
         .await;
         drop(tx);

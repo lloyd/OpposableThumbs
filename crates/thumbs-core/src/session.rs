@@ -74,7 +74,6 @@ pub(crate) struct Session {
     pub model: Result<Arc<dyn Model>, String>,
     /// The tool list, fixed at open (rule 11).
     pub loaded: Vec<ToolSpec>,
-    pub system: String,
     pub blobs: Blobs,
     bus: Mutex<Bus>,
     trace: TraceFile,
@@ -85,6 +84,11 @@ pub(crate) struct Session {
     cancel: Mutex<CancellationToken>,
     /// Tool name to the turn a search found it in.
     found: Mutex<HashMap<String, u64>>,
+    /// Every call this turn, as name, normalized arguments and a hash of
+    /// its result, and how many times each came out exactly that way.
+    seen: Mutex<HashMap<(String, String, u64), u32>>,
+    /// Failures in a row this turn, by tool, since its last success.
+    streak: Mutex<HashMap<String, u32>>,
 }
 
 pub(crate) struct SessionParts {
@@ -98,6 +102,8 @@ pub(crate) struct SessionParts {
     pub system: String,
     pub blobs: Blobs,
     pub trace: TraceFile,
+    /// A resumed session's old events and rebuilt conversation.
+    pub history: Option<(Vec<Event>, Vec<ChatMessage>)>,
 }
 
 #[derive(Default)]
@@ -126,6 +132,15 @@ enum Step {
 impl Session {
     pub fn start(p: SessionParts, node: Weak<Node>) -> Arc<Session> {
         let (tx, rx) = mpsc::unbounded_channel();
+        let (log, mut convo) = p.history.unwrap_or_default();
+        if convo.is_empty() {
+            convo.push(ChatMessage::new(Role::System, p.system));
+        }
+        let bus = Bus {
+            last: log.iter().map(|e| e.seq).max().unwrap_or(0),
+            log,
+            subs: Vec::new(),
+        };
         let s = Arc::new(Session {
             id: p.id,
             cwd: p.cwd,
@@ -135,9 +150,8 @@ impl Session {
             config: p.config,
             model: p.model,
             loaded: p.loaded,
-            system: p.system,
             blobs: p.blobs,
-            bus: Mutex::new(Bus::default()),
+            bus: Mutex::new(bus),
             trace: p.trace,
             inbox: tx,
             working: AtomicBool::new(false),
@@ -145,8 +159,10 @@ impl Session {
             jobs: AtomicU64::new(0),
             cancel: Mutex::new(CancellationToken::new()),
             found: Mutex::new(HashMap::new()),
+            seen: Mutex::new(HashMap::new()),
+            streak: Mutex::new(HashMap::new()),
         });
-        tokio::spawn(s.clone().run(node, rx));
+        tokio::spawn(s.clone().run(node, rx, convo));
         s
     }
 
@@ -284,6 +300,33 @@ impl Session {
             .is_some_and(|t| self.config.tools.scope == Scope::Session || *t == turn)
     }
 
+    /// Counts a call and its result: how many times this turn the same
+    /// call has now come back the same way.  Arguments are compared as parsed
+    /// JSON, so key order and spacing don't hide a repeat, and the result is
+    /// part of the key, so rerunning the tests after a change isn't one.
+    fn note_call(&self, call: &ToolCall, result: &ToolResult) -> u32 {
+        use std::hash::{Hash, Hasher};
+        let args = serde_json::from_str::<serde_json::Value>(&call.arguments)
+            .map(|v| v.to_string())
+            .unwrap_or_else(|_| call.arguments.clone());
+        let mut h = std::collections::hash_map::DefaultHasher::new();
+        (result.ok, &result.content).hash(&mut h);
+        let mut seen = self.seen.lock().unwrap();
+        let n = seen
+            .entry((call.name.clone(), args, h.finish()))
+            .or_insert(0);
+        *n += 1;
+        *n
+    }
+
+    /// Counts a tool's failures in a row this turn; a success resets them.
+    fn note_streak(&self, name: &str, ok: bool) -> u32 {
+        let mut streak = self.streak.lock().unwrap();
+        let n = streak.entry(name.to_string()).or_insert(0);
+        *n = if ok { 0 } else { *n + 1 };
+        *n
+    }
+
     /// Native calls go to the tool list, plus found tools when `loading = list`
     /// put them there.
     pub fn can_call_directly(&self, name: &str) -> bool {
@@ -305,8 +348,12 @@ impl Session {
         tools
     }
 
-    async fn run(self: Arc<Self>, node: Weak<Node>, mut inbox: UnboundedReceiver<InboxMsg>) {
-        let mut convo = vec![ChatMessage::new(Role::System, self.system.clone())];
+    async fn run(
+        self: Arc<Self>,
+        node: Weak<Node>,
+        mut inbox: UnboundedReceiver<InboxMsg>,
+        mut convo: Vec<ChatMessage>,
+    ) {
         let mut pending: Vec<InboxMsg> = Vec::new();
         loop {
             while !pending.iter().any(|m| !m.quiet) {
@@ -354,6 +401,8 @@ impl Session {
         let token = CancellationToken::new();
         *self.cancel.lock().unwrap() = token.clone();
         self.turn.fetch_add(1, Ordering::SeqCst);
+        self.seen.lock().unwrap().clear();
+        self.streak.lock().unwrap().clear();
         self.working.store(true, Ordering::SeqCst);
         let t0 = Instant::now();
         let first = pending.iter().find(|m| !m.quiet).map(|m| m.seq);
@@ -537,7 +586,7 @@ impl Session {
         if calls.is_empty() {
             return Step::Done(last, resp.text);
         }
-        let (results, last, cancelled) = self
+        let (results, last, stop) = self
             .run_tools(node, mc, &calls, pending, inbox, token)
             .await;
         for (c, content) in calls.iter().zip(results) {
@@ -548,16 +597,17 @@ impl Session {
                 tool_call_id: Some(c.id.clone()),
             });
         }
-        if cancelled {
-            Step::Stop(last, "cancelled")
-        } else {
-            Step::Again(last)
+        match stop {
+            Some(why) => Step::Stop(last, why),
+            None => Step::Again(last),
         }
     }
 
     /// Runs one step's tool calls at once.  Whatever hasn't finished by
     /// `job_after_ms`, or when an urgent message lands, becomes a job: the
     /// model hears "started job" now and gets the result in its inbox later.
+    /// Also says whether the turn should stop: cancelled, or stuck repeating
+    /// a call that keeps coming back the same.
     async fn run_tools(
         self: &Arc<Self>,
         node: &Arc<Node>,
@@ -566,7 +616,7 @@ impl Session {
         pending: &mut Vec<InboxMsg>,
         inbox: &mut UnboundedReceiver<InboxMsg>,
         token: &CancellationToken,
-    ) -> (Vec<String>, Seq, bool) {
+    ) -> (Vec<String>, Seq, Option<&'static str>) {
         let (tx, mut rx) = mpsc::unbounded_channel();
         for (i, c) in calls.iter().enumerate() {
             let (node, me, c, tx, cancel) = (
@@ -618,12 +668,35 @@ impl Session {
             }
         }
         let limit = self.config.tool_output_limit;
+        let g = &self.config.guards;
+        let reached = |n: u32, at: u32| at > 0 && n >= at;
+        let err = if self.config.error_prefix {
+            "error: "
+        } else {
+            ""
+        };
+        let mut stuck = false;
         let mut jobs = HashMap::new();
         let mut out = Vec::with_capacity(calls.len());
         for (i, r) in results.into_iter().enumerate() {
             out.push(match r {
-                Some(r) if r.ok => truncate(&r.content, limit),
-                Some(r) => format!("error: {}", truncate(&r.content, limit)),
+                Some(r) => {
+                    let name = &calls[i].name;
+                    let n = self.note_call(&calls[i], &r);
+                    let streak = self.note_streak(name, r.ok);
+                    stuck |= reached(n, g.stuck_after) || reached(streak, g.streak_stuck);
+                    let text = truncate(&r.content, limit);
+                    match (r.ok, g.repeats && n > 1) {
+                        (true, false) => text,
+                        (true, true) => SAME_AGAIN.to_string(),
+                        (false, true) => format!("{err}{text}{REPEATED}"),
+                        (false, false) if reached(streak, g.streak_note) => format!(
+                            "{err}{text}\n[That is {streak} failed {name} calls in a row. Stop and \
+                             look again at what you're changing, or take another approach.]"
+                        ),
+                        (false, false) => format!("{err}{text}"),
+                    }
+                }
                 None if cancelled => "cancelled".to_string(),
                 None => {
                     let job = format!("j{}", self.jobs.fetch_add(1, Ordering::SeqCst) + 1);
@@ -659,9 +732,31 @@ impl Session {
                 }
             });
         }
-        (out, last, cancelled)
+        let stop = if cancelled {
+            Some("cancelled")
+        } else if stuck {
+            Some("stuck")
+        } else {
+            None
+        };
+        (out, last, stop)
     }
 }
+
+/// Small models repeat a call word for word, a failing edit or a read of a
+/// file that hasn't changed, and each repeat costs a whole model call on a
+/// context that only grows.  The second time a call comes back the same way
+/// the model is told so, and a repeated success isn't sent again in full.
+/// After `guards.stuck_after` times the turn ends as "stuck": the model isn't
+/// taking in what it gets back, and whoever drives the session can say
+/// something new.  The same goes for one tool failing again and again with
+/// small changes to its input, the way a model retries an edit whose oldText
+/// it misremembers (`guards.streak_note` and `guards.streak_stuck`).
+const REPEATED: &str = "\n[This exact call already failed the same way earlier in this turn. \
+Don't repeat it: look again at what you're changing (read the file, run the command), or take \
+another approach.]";
+const SAME_AGAIN: &str = "[Same result as the last time you made this exact call this turn; \
+nothing has changed since. Use what you already have, or do something different.]";
 
 /// Cuts `s` to `limit` bytes on a char boundary, saying so.
 pub fn truncate(s: &str, limit: usize) -> String {

@@ -1,0 +1,134 @@
+//! `thumbs node`: a long-running node, over HTTP (the WebSocket and the web
+//! UI) or over stdio for a parent process such as the Python driver.
+
+use std::net::SocketAddr;
+use std::path::PathBuf;
+use std::sync::Arc;
+use std::time::Duration;
+
+use anyhow::Context;
+use clap::Args;
+use thumbs_core::Node;
+use thumbs_proto::{ClientMsg, ServerMsg, SessionState, to_line};
+use thumbs_web::{Connect, TraceIndex, TracePage, WebOptions};
+use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+use tokio::net::TcpListener;
+use tokio::sync::mpsc;
+
+use crate::config::{self, ConfigFlags, ModelFlags};
+use crate::setup;
+
+#[derive(Args, Debug)]
+pub struct NodeArgs {
+    #[command(flatten)]
+    pub model: ModelFlags,
+    /// Where to serve HTTP: the web UI at /, the WebSocket at /ws
+    #[arg(long, default_value = "127.0.0.1:7878")]
+    pub listen: SocketAddr,
+    /// Speak one JSON message per line on stdin and stdout instead of HTTP
+    #[arg(long)]
+    pub stdio: bool,
+    /// The main session's working directory [default: .]
+    #[arg(long)]
+    pub cwd: Option<PathBuf>,
+}
+
+pub async fn node(cf: &ConfigFlags, a: NodeArgs) -> anyhow::Result<()> {
+    let settings = config::load(cf, &a.model)?;
+    let cwd = match &a.cwd {
+        Some(d) => config::expand(d)
+            .canonicalize()
+            .with_context(|| format!("--cwd {}", d.display()))?,
+        None => std::env::current_dir()?,
+    };
+    let node = setup::node(&settings, cwd, true).await?;
+    if a.stdio {
+        return stdio(node).await;
+    }
+    let listener = TcpListener::bind(a.listen)
+        .await
+        .with_context(|| format!("can't listen on {}", a.listen))?;
+    let addr = listener.local_addr()?;
+    println!(
+        "thumbs node on http://{addr}/ (WebSocket ws://{addr}/ws), traces in {}",
+        settings.trace_dir.display()
+    );
+    let connect: Connect = {
+        let node = node.clone();
+        Arc::new(move || node.connect())
+    };
+    let link = |s: &str| format!("/trace/{s}");
+    let dir = settings.trace_dir.clone();
+    let trace_index: TraceIndex =
+        Arc::new(move || thumbs_trace::render_index_html_with(&dir, &link));
+    let dir = settings.trace_dir.clone();
+    let trace_page: TracePage =
+        Arc::new(move |s| thumbs_trace::render_session_html_with(&dir, s, &link));
+    thumbs_web::serve_on(
+        listener,
+        WebOptions {
+            listen: addr,
+            connect,
+            trace_index: Some(trace_index),
+            trace_page: Some(trace_page),
+        },
+    )
+    .await
+}
+
+/// Bridges stdin and stdout to one node connection.  When stdin closes, the
+/// node finishes the turns it's running and then exits, so a driver can send
+/// a `say` and hang up.
+async fn stdio(node: Arc<Node>) -> anyhow::Result<()> {
+    let (tx, mut rx) = node.connect();
+    let (out, mut lines) = mpsc::unbounded_channel::<String>();
+    let writer = tokio::spawn(async move {
+        let mut stdout = tokio::io::stdout();
+        while let Some(mut line) = lines.recv().await {
+            line.push('\n');
+            if stdout.write_all(line.as_bytes()).await.is_err() || stdout.flush().await.is_err() {
+                break;
+            }
+        }
+    });
+    let forward = out.clone();
+    tokio::spawn(async move {
+        while let Some(msg) = rx.recv().await {
+            if forward.send(to_line(&msg)).is_err() {
+                break;
+            }
+        }
+    });
+    let mut stdin = BufReader::new(tokio::io::stdin()).lines();
+    while let Some(line) = stdin.next_line().await? {
+        if line.trim().is_empty() {
+            continue;
+        }
+        match serde_json::from_str::<ClientMsg>(&line) {
+            Ok(msg) => {
+                if tx.send(msg).is_err() {
+                    break;
+                }
+            }
+            Err(e) => {
+                let err = ServerMsg::Error {
+                    message: format!("bad message: {e}. Send one ClientMsg JSON object per line."),
+                };
+                let _ = out.send(to_line(&err));
+            }
+        }
+    }
+    // A say sent just before hanging up may not have started its turn yet.
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    while node
+        .sessions()
+        .iter()
+        .any(|s| s.state == SessionState::Working)
+    {
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    drop(tx);
+    drop(out);
+    let _ = tokio::time::timeout(Duration::from_secs(2), writer).await;
+    Ok(())
+}

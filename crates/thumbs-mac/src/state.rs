@@ -1,17 +1,25 @@
 //! Everything the window shows, as a plain struct that only [`Chat::apply`]
 //! changes, so the UI is a pure function of the messages the node sent.
 
+use serde_json::Value;
 use thumbs_proto::{EventKind, ServerMsg, SessionInfo, SessionState};
+
+use crate::clock::clock;
 
 #[derive(Clone, Debug, PartialEq)]
 pub enum Item {
+    /// What a person typed.  `tag` says how it reached the session (`steer`,
+    /// `urgent`), `at` is local wall-clock time.
     User {
         text: String,
+        tag: Option<String>,
+        at: Option<String>,
     },
     /// `streaming` stays true until the finished `message` replaces the deltas.
     Assistant {
         text: String,
         streaming: bool,
+        at: Option<String>,
     },
     Tool(ToolRow),
     /// Steering and agent chatter, which reach the session through its inbox.
@@ -56,6 +64,8 @@ pub struct Chat {
     /// True once the replay has caught up and events are arriving as they happen.
     pub live: bool,
     pub model: String,
+    /// Where the model runs, from the session's config: profile, client kind, host.
+    pub endpoint: String,
     pub working: bool,
     pub tokens_in: u64,
     pub tokens_out: u64,
@@ -63,6 +73,8 @@ pub struct Chat {
     pub last_seq: u64,
     pub items: Vec<Item>,
     pub last_error: Option<String>,
+    /// Seconds east of UTC, for message times.
+    pub offset: i64,
 }
 
 impl Chat {
@@ -77,9 +89,11 @@ impl Chat {
     pub fn reset(&mut self, session: &str) {
         let sessions = std::mem::take(&mut self.sessions);
         let connected = self.connected;
+        let offset = self.offset;
         *self = Chat {
             sessions,
             connected,
+            offset,
             ..Chat::new(session)
         };
     }
@@ -113,7 +127,8 @@ impl Chat {
             }
             ServerMsg::Event(e) if e.session == self.session => {
                 self.last_seq = self.last_seq.max(e.seq);
-                self.apply_kind(e.kind);
+                let at = clock(&e.at, self.offset);
+                self.apply_kind(e.kind, at);
             }
             ServerMsg::Event(_) => {}
         }
@@ -133,9 +148,12 @@ impl Chat {
         self.sessions = sessions;
     }
 
-    fn apply_kind(&mut self, kind: EventKind) {
+    fn apply_kind(&mut self, kind: EventKind, at: Option<String>) {
         match kind {
-            EventKind::SessionOpened { model, .. } => self.model = model,
+            EventKind::SessionOpened { model, config, .. } => {
+                self.model = model;
+                self.endpoint = endpoint(&config);
+            }
             EventKind::TurnStarted {} => self.working = true,
             EventKind::TurnEnded { reason, .. } => {
                 self.working = false;
@@ -164,13 +182,15 @@ impl Chat {
                 Some(Item::Assistant {
                     text: t,
                     streaming: true,
+                    ..
                 }) => t.push_str(&text),
                 _ => self.items.push(Item::Assistant {
                     text,
                     streaming: true,
+                    at,
                 }),
             },
-            EventKind::Message { role, text, from } => self.message(&role, text, from),
+            EventKind::Message { role, text, from } => self.message(&role, text, from, at),
             EventKind::Ask { text } => self.items.push(Item::Ask { text }),
             EventKind::ToolCalled {
                 call_id,
@@ -227,6 +247,18 @@ impl Chat {
                 version,
                 change,
             } => self.note(format!("tool {name}@{version} {change}")),
+            // Everything a person types reaches the session as an inbox
+            // message from "user", and reads as their side of the chat.
+            EventKind::InboxReceived { from, text, urgent } if from == "user" => {
+                let tag = if urgent {
+                    Some("urgent".to_string())
+                } else if self.working {
+                    Some("steer".to_string())
+                } else {
+                    None
+                };
+                self.items.push(Item::User { text, tag, at })
+            }
             EventKind::InboxReceived { from, text, urgent } => {
                 self.items.push(Item::Inbox { from, text, urgent })
             }
@@ -247,7 +279,7 @@ impl Chat {
         }
     }
 
-    fn message(&mut self, role: &str, text: String, from: Option<String>) {
+    fn message(&mut self, role: &str, text: String, from: Option<String>, at: Option<String>) {
         if role != "assistant" {
             match from {
                 Some(from) if from != "user" => self.items.push(Item::Inbox {
@@ -255,7 +287,11 @@ impl Chat {
                     text,
                     urgent: false,
                 }),
-                _ => self.items.push(Item::User { text }),
+                _ => self.items.push(Item::User {
+                    text,
+                    tag: None,
+                    at,
+                }),
             }
             return;
         }
@@ -264,6 +300,7 @@ impl Chat {
             Item::Assistant {
                 text: t,
                 streaming: s @ true,
+                ..
             } => Some((t, s)),
             _ => None,
         });
@@ -275,6 +312,7 @@ impl Chat {
             None => self.items.push(Item::Assistant {
                 text,
                 streaming: false,
+                at,
             }),
         }
     }
@@ -290,6 +328,28 @@ impl Chat {
     fn note(&mut self, text: String) {
         self.items.push(Item::Note { text });
     }
+}
+
+/// Which endpoint a session talks to, from its `session.opened` config:
+/// the profile when the node names one, the client kind and the host.
+pub fn endpoint(config: &Value) -> String {
+    let model = &config["model"];
+    let host = model["base_url"]
+        .as_str()
+        .map(|u| {
+            let u = u.split_once("://").map_or(u, |(_, rest)| rest);
+            u.split('/').next().unwrap_or(u).to_string()
+        })
+        .unwrap_or_default();
+    [
+        config["profile"].as_str().map(|p| format!("profile {p}")),
+        model["kind"].as_str().map(String::from),
+        Some(host).filter(|h| !h.is_empty()),
+    ]
+    .into_iter()
+    .flatten()
+    .collect::<Vec<_>>()
+    .join(" \u{b7} ")
 }
 
 #[cfg(test)]
@@ -335,7 +395,8 @@ mod tests {
             c.items,
             vec![Item::Assistant {
                 text: "Hello".into(),
-                streaming: true
+                streaming: true,
+                at: Some("19:30:01".into())
             }]
         );
         c.apply(ev(
@@ -350,7 +411,8 @@ mod tests {
             c.items,
             vec![Item::Assistant {
                 text: "Hello!".into(),
-                streaming: false
+                streaming: false,
+                at: Some("19:30:01".into())
             }]
         );
         c.apply(ev(
@@ -399,14 +461,20 @@ mod tests {
         assert_eq!(
             c.items,
             vec![
-                Item::User { text: "hi".into() },
+                Item::User {
+                    text: "hi".into(),
+                    tag: None,
+                    at: Some("19:30:01".into())
+                },
                 Item::Assistant {
                     text: "yo".into(),
-                    streaming: false
+                    streaming: false,
+                    at: Some("19:30:01".into())
                 },
                 Item::Assistant {
                     text: "again".into(),
-                    streaming: false
+                    streaming: false,
+                    at: Some("19:30:01".into())
                 },
             ]
         );
@@ -430,7 +498,8 @@ mod tests {
             c.items[0],
             Item::Assistant {
                 text: "let me look".into(),
-                streaming: false
+                streaming: false,
+                at: Some("19:30:01".into())
             }
         );
         c.apply(ev(
@@ -570,6 +639,51 @@ mod tests {
         assert_eq!(c.session, "zeta");
         assert!(c.items.is_empty() && c.connected);
         assert_eq!(c.sessions.len(), 1);
+    }
+
+    #[test]
+    fn the_users_words_are_theirs_and_steers_say_so() {
+        let mut c = Chat::new("main");
+        let said = |seq, urgent| {
+            ev(
+                seq,
+                EventKind::InboxReceived {
+                    from: "user".into(),
+                    text: "go".into(),
+                    urgent,
+                },
+            )
+        };
+        c.apply(said(1, false));
+        c.apply(ev(2, EventKind::TurnStarted {}));
+        c.apply(said(3, false));
+        c.apply(said(4, true));
+        let tags: Vec<_> = c
+            .items
+            .iter()
+            .map(|i| match i {
+                Item::User { tag, .. } => tag.clone(),
+                other => panic!("expected the user's words, got {other:?}"),
+            })
+            .collect();
+        assert_eq!(tags, [None, Some("steer".into()), Some("urgent".into())]);
+    }
+
+    #[test]
+    fn session_opened_names_the_endpoint() {
+        let mut c = Chat::new("main");
+        c.apply(ev(
+            1,
+            EventKind::SessionOpened {
+                cwd: "/".into(),
+                model: "gemma-4-e4b".into(),
+                prompt_hash: String::new(),
+                tools_hash: String::new(),
+                config: serde_json::json!({"model": {"kind": "openai", "base_url": "http://127.0.0.1:8080/v1"}}),
+                parent: None,
+            },
+        ));
+        assert_eq!(c.endpoint, "openai \u{b7} 127.0.0.1:8080");
     }
 
     #[test]

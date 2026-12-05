@@ -1,18 +1,26 @@
-//! Builds `target/OpposableThumbs.app` from the release `thumbs-mac` binary.
-//! Run it after `cargo build -p thumbs-mac --release`.
+//! Builds `target/OpposableThumbs.app` from the release `thumbs-mac` binary,
+//! with the release `thumbs` binary inside so the app can start its own node.
+//! Run it after `cargo build --release -p thumbs -p thumbs-mac`.
 
 use std::path::{Path, PathBuf};
+
+const USAGE: &str =
+    "usage: thumbs-mac-bundle [--binary PATH] [--thumbs PATH | --no-node] [--out DIR]";
 
 fn main() {
     let mut args = std::env::args().skip(1);
     let mut binary = None;
+    let mut thumbs = None;
+    let mut with_node = true;
     let mut out = None;
     while let Some(arg) = args.next() {
         match arg.as_str() {
             "--binary" => binary = args.next().map(PathBuf::from),
+            "--thumbs" => thumbs = args.next().map(PathBuf::from),
+            "--no-node" => with_node = false,
             "--out" => out = args.next().map(PathBuf::from),
             _ => {
-                eprintln!("usage: thumbs-mac-bundle [--binary PATH] [--out DIR]");
+                eprintln!("{USAGE}");
                 std::process::exit(2);
             }
         }
@@ -25,17 +33,33 @@ fn main() {
     let target = std::env::var_os("CARGO_TARGET_DIR")
         .map(PathBuf::from)
         .unwrap_or(workspace_target.clone());
-    // The bundler sits beside the binary it bundles when both come from one `cargo build`.
-    let beside = std::env::current_exe()
+    // The bundler sits beside the binaries it bundles when they come from one `cargo build`.
+    let here = std::env::current_exe()
         .ok()
-        .and_then(|e| Some(e.parent()?.join("thumbs-mac")));
-    let binary = binary
-        .or(beside.filter(|b| b.is_file()))
-        .unwrap_or_else(|| target.join("release/thumbs-mac"));
+        .and_then(|e| Some(e.parent()?.to_path_buf()));
+    let built = |name: &str| {
+        here.as_ref()
+            .map(|d| d.join(name))
+            .filter(|p| p.is_file())
+            .unwrap_or_else(|| target.join("release").join(name))
+    };
+    let binary = binary.unwrap_or_else(|| built("thumbs-mac"));
+    let mut extras = Vec::new();
+    if with_node {
+        let thumbs = thumbs.unwrap_or_else(|| built("thumbs"));
+        if thumbs.is_file() {
+            extras.push(thumbs);
+        } else {
+            eprintln!(
+                "thumbs-mac-bundle: no node binary at {}, so the app can only join a node that's already running.  Build it with `cargo build --release -p thumbs`, or pass --thumbs PATH.",
+                thumbs.display()
+            );
+        }
+    }
     let out = out.unwrap_or(workspace_target);
-    let built = thumbs_mac::bundle::bundle(&binary, &out)
+    let made = thumbs_mac::bundle::bundle(&binary, &extras, &out)
         .and_then(|app| thumbs_mac::bundle::sign(&app).map(|()| app));
-    match built {
+    match made {
         Ok(app) => println!("{}", app.canonicalize().unwrap_or(app).display()),
         Err(e) => {
             eprintln!("thumbs-mac-bundle: bundling {}: {e}", binary.display());

@@ -2,6 +2,8 @@
 //! over WebSocket and nothing else (README rule 3).
 
 pub mod app;
+pub mod clock;
+pub mod md;
 pub mod net;
 pub mod ui;
 
@@ -107,6 +109,9 @@ mod tests {
                 filter: None
             }
         );
+        let mut replay = canned();
+        let welcome = replay.remove(0);
+        send(&mut ws, [welcome]).await;
         assert_eq!(
             recv(&mut ws).await,
             ClientMsg::Attach {
@@ -114,7 +119,7 @@ mod tests {
                 from: 0
             }
         );
-        send(&mut ws, canned()).await;
+        send(&mut ws, replay).await;
 
         let mut app = App::new("main");
         until_live(&mut rx, &mut app).await;
@@ -149,6 +154,7 @@ mod tests {
                 filter: None
             }
         );
+        send(&mut ws, [welcome_at(9)]).await;
         assert_eq!(
             recv(&mut ws).await,
             ClientMsg::Attach {
@@ -192,6 +198,51 @@ mod tests {
             "the replayed seq 9 is dropped, seq 10 lands"
         );
         assert!(transcript_text(&app).contains("✉ client:mac: hello from the mac"));
+
+        // A node that comes back with fewer events restarted: start over.
+        drop(ws);
+        while app.live {
+            app.net(
+                timeout(Duration::from_secs(5), rx.recv())
+                    .await
+                    .unwrap()
+                    .unwrap(),
+            );
+        }
+        let mut ws = accept(&l).await;
+        recv(&mut ws).await;
+        send(&mut ws, [welcome_at(1)]).await;
+        assert_eq!(
+            recv(&mut ws).await,
+            ClientMsg::Attach {
+                session: "main".into(),
+                from: 0
+            }
+        );
+        send(
+            &mut ws,
+            [
+                ev(1, EventKind::TurnStarted {}),
+                ServerMsg::Live {
+                    session: "main".into(),
+                    seq: 1,
+                },
+            ],
+        )
+        .await;
+        until_live(&mut rx, &mut app).await;
+        assert!(app.entries.is_empty(), "{:?}", app.entries);
+        assert_eq!(app.state, thumbs_proto::SessionState::Working);
+    }
+
+    fn welcome_at(last_seq: u64) -> ServerMsg {
+        let mut info = crate::app::tests::info("main", thumbs_proto::SessionState::Idle);
+        info.last_seq = last_seq;
+        ServerMsg::Welcome {
+            node: "n".into(),
+            version: "0".into(),
+            sessions: vec![info],
+        }
     }
 
     #[tokio::test]
@@ -200,8 +251,8 @@ mod tests {
         let server = tokio::spawn(async move {
             let mut ws = accept(&l).await;
             recv(&mut ws).await;
-            recv(&mut ws).await;
             send(&mut ws, canned()).await;
+            recv(&mut ws).await;
             // Hold the socket open: print must stop at live, not at close.
             let _ = ws.next().await;
         });
@@ -220,6 +271,7 @@ mod tests {
         tokio::spawn(async move {
             let mut ws = accept(&l).await;
             recv(&mut ws).await;
+            send(&mut ws, [welcome_at(0)]).await;
             recv(&mut ws).await;
             send(
                 &mut ws,

@@ -357,13 +357,25 @@ mod tests {
 
     #[test]
     fn client_messages_round_trip() {
-        let m: ClientMsg =
-            serde_json::from_str(r#"{"type":"steer","session":"main","text":"stop","urgent":true}"#).unwrap();
+        let m: ClientMsg = serde_json::from_str(
+            r#"{"type":"steer","session":"main","text":"stop","urgent":true}"#,
+        )
+        .unwrap();
         assert_eq!(
             m,
-            ClientMsg::Steer { session: "main".into(), text: "stop".into(), urgent: true }
+            ClientMsg::Steer {
+                session: "main".into(),
+                text: "stop".into(),
+                urgent: true
+            }
         );
         let a: ClientMsg = serde_json::from_str(r#"{"type":"attach","session":"main"}"#).unwrap();
-        assert_eq!(a, ClientMsg::Attach { session: "main".into(), from: 0 });
+        assert_eq!(
+            a,
+            ClientMsg::Attach {
+                session: "main".into(),
+                from: 0
+            }
+        );
     }
 }

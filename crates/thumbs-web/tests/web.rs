@@ -284,14 +284,17 @@ async fn chat_page_frames_the_live_parts() {
     assert!(page.contains("src=\"/stream?session=a%20b\""));
     assert!(page.contains("src=\"/compose?session=a%20b\""));
     assert!(!page.to_lowercase().contains("<script"));
-    let compose = reqwest::get(format!("http://{addr}/compose"))
-        .await
-        .unwrap()
-        .text()
-        .await
-        .unwrap();
+    let compose = read_until(
+        format!("http://{addr}/compose"),
+        "button .send{display:inline}</style>",
+    )
+    .await;
     assert!(compose.contains("<form method=post action=\"/say\">"));
     assert!(compose.contains("value=\"main\""));
+    assert!(
+        compose.ends_with("button .send{display:inline}</style>\n"),
+        "idle: Send, no steer badge"
+    );
 }
 
 async fn post(addr: SocketAddr, path: &str, form: &str) -> reqwest::Response {

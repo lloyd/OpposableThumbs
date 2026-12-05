@@ -1,7 +1,24 @@
 [package]
 name = "thumbs"
+description = "The opposablethumbs binary: a node, headless runs, traces and tools"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
 
 [dependencies]
+thumbs-proto.workspace = true
+thumbs-core.workspace = true
+thumbs-model.workspace = true
+thumbs-tools.workspace = true
+thumbs-mcp.workspace = true
+thumbs-trace.workspace = true
+thumbs-web.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+tokio.workspace = true
+anyhow.workspace = true
+clap = { version = "4.6.9", features = ["derive", "env"] }
+toml = "1.2.3"
+tokio-tungstenite = "0.28.0"
+futures-util = { version = "0.3.34", features = ["sink"] }
+

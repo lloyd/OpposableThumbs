@@ -20,4 +20,4 @@ eframe = { version = "0.36.2", default-features = false, features = ["glow", "de
 tungstenite = "0.28.0"
 
 [dev-dependencies]
-egui_kittest = "0.36.2"
+egui_kittest = { version = "0.36.2", features = ["wgpu"] }

@@ -1,7 +1,7 @@
 use crossterm::event::{Event, EventStream, KeyEventKind};
 use futures_util::StreamExt;
 use ratatui::DefaultTerminal;
-use thumbs_proto::DEFAULT_SESSION;
+use thumbs_proto::{DEFAULT_SESSION, SessionState};
 use thumbs_tui::app::{Action, App};
 use thumbs_tui::{DEFAULT_URL, net, ui};
 use tokio::sync::mpsc::unbounded_channel;
@@ -72,10 +72,13 @@ async fn interactive(term: &mut DefaultTerminal, args: Args) -> anyhow::Result<(
         net_tx,
     ));
     let mut app = App::new(args.session);
+    app.offset = thumbs_tui::clock::local_offset();
     let mut keys = EventStream::new();
+    let mut spin = tokio::time::interval(std::time::Duration::from_millis(100));
     loop {
         term.draw(|f| ui::render(&app, f))?;
         tokio::select! {
+            _ = spin.tick(), if app.state == SessionState::Working => app.tick += 1,
             ev = net_rx.recv() => {
                 let Some(ev) = ev else { return Ok(()) };
                 app.net(ev);

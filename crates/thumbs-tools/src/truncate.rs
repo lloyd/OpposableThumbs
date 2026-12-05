@@ -3,6 +3,16 @@
 
 pub const MAX_LINES: usize = 2000;
 pub const MAX_BYTES: usize = 50 * 1024;
+/// Command output keeps its first lines, where compilers and test runners
+/// put the first error, and its last, where the summary is, and cuts the
+/// middle to a file.  Pi keeps 2000 lines of tail, but a model with a 32k
+/// window can't carry several test runs that size: each one rides along in
+/// every later request of the turn.  The bench's retry prompt clips test
+/// output the same way.
+pub const CMD_HEAD_LINES: usize = 60;
+pub const CMD_HEAD_BYTES: usize = 5 * 1024;
+pub const CMD_TAIL_LINES: usize = 40;
+pub const CMD_TAIL_BYTES: usize = 3 * 1024;
 /// Grep match lines longer than this are cut, so one minified file can't eat
 /// the whole byte budget.
 pub const MAX_LINE_CHARS: usize = 500;

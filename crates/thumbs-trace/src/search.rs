@@ -9,6 +9,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use thumbs_proto::{Event, EventKind, Seq};
 
+use crate::analyze::describe;
 use crate::read::{Trace, blob, blob_refs, clip, load, load_all};
 use crate::time::parse_ms;
 
@@ -101,10 +102,10 @@ pub fn search(dir: &Path, q: &TraceQuery) -> anyhow::Result<Vec<Hit>> {
             }
             let text = searchable(e);
             match &re {
-                None => hits.push(hit(t, e, clip(&text, 2 * CONTEXT), None)),
+                None => hits.push(hit(t, e, describe(&e.kind), None)),
                 Some(re) => {
                     if let Some(snip) = snippet(re, &text) {
-                        hits.push(hit(t, e, snip, None));
+                        hits.push(hit(t, e, shown(re, e, snip), None));
                     }
                     if q.in_payloads {
                         for (field, r) in blob_refs(&e.kind) {
@@ -123,6 +124,18 @@ pub fn search(dir: &Path, q: &TraceQuery) -> anyhow::Result<Vec<Hit>> {
         }
     }
     Ok(hits)
+}
+
+/// What a hit shows: the event's one-line description, which reads the
+/// same as `trace show`, plus the matching text when the line doesn't
+/// already show it.
+fn shown(re: &Regex, e: &Event, snip: String) -> String {
+    let d = describe(&e.kind);
+    if re.is_match(&d) {
+        d
+    } else {
+        format!("{}  [match: {snip}]", clip(&d, 90))
+    }
 }
 
 fn hit(t: &Trace, e: &Event, snippet: String, field: Option<String>) -> Hit {
@@ -147,6 +160,20 @@ fn about_tool(kind: &EventKind, name: &str) -> bool {
     }
 }
 
+/// Fields that are ids and hashes rather than anything a person reads, so
+/// a search for `bash` doesn't hit a blob ref that happens to contain it.
+const OPAQUE: [&str; 9] = [
+    "kind",
+    "call_id",
+    "input",
+    "output",
+    "req",
+    "resp",
+    "prompt_hash",
+    "tools_hash",
+    "version",
+];
+
 /// The event's kind and every string and number in it, space separated, so
 /// a search matches what a person reads rather than JSON escapes.
 fn searchable(e: &Event) -> String {
@@ -164,7 +191,7 @@ fn searchable(e: &Event) -> String {
             Value::Array(a) => a.iter().for_each(|v| walk(v, out)),
             Value::Object(o) => o
                 .iter()
-                .filter(|(k, _)| *k != "kind")
+                .filter(|(k, _)| !OPAQUE.contains(&k.as_str()))
                 .for_each(|(_, v)| walk(v, out)),
             _ => {}
         }

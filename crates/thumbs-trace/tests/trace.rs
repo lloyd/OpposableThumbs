@@ -148,7 +148,10 @@ fn show_tree_and_at() {
     let d = sample();
     let t = load(d.path(), SAMPLE).unwrap();
     let tree = render_tree(&t);
-    assert_eq!(tree.lines().count(), t.events.len());
+    assert_eq!(
+        tree.lines().filter(|l| !l.is_empty()).count(),
+        t.events.len()
+    );
     assert!(
         tree.lines()
             .next()
@@ -156,9 +159,10 @@ fn show_tree_and_at() {
             .starts_with("#1 session opened")
     );
     assert!(
-        tree.contains("\n    #"),
-        "children are indented under parents"
+        tree.contains("├ #") && tree.contains("└ #"),
+        "forks are drawn with guides"
     );
+
     let c3 = calls(&t).into_iter().find(|c| c.call_id == "c3").unwrap();
     let at = render_at(&t, c3.seq, 2).unwrap();
     assert!(at.contains(&format!("> #{}", c3.seq)));
@@ -193,6 +197,10 @@ fn calls_pair_results() {
     assert_eq!(cs[2].ms, 4200);
     assert!(cs.iter().all(|c| c.returned_seq.is_some()));
     assert!(render_calls(&cs).contains("FAIL"));
+    assert!(
+        render_calls(&cs).contains("bash@1 {\"command\":\"cargo test parse\"}  -> "),
+        "a failure carries its error"
+    );
 }
 
 #[test]
@@ -484,7 +492,7 @@ async fn run(dir: &Path, name: &str, input: Value) -> ToolResult {
     let cx = ToolCx {
         session: SAMPLE.into(),
         cwd: dir.to_path_buf(),
-        call_seq: 1,
+        call_seq: 10_000,
         host: Arc::new(FakeHost(dir.to_path_buf())),
         cancel: tokio_util::sync::CancellationToken::new(),
     };
@@ -523,16 +531,64 @@ async fn tools_read_the_hosts_traces() {
     assert!(r.ok && r.content.contains("fix-parser #"), "{}", r.content);
 
     let r = run(d.path(), "trace_search", json!({"query": "zzzz-nothing"})).await;
-    assert_eq!(r.content, "nothing found");
+    assert!(r.content.starts_with("nothing found."), "{}", r.content);
+    let r = run(
+        d.path(),
+        "trace_search",
+        json!({"query": "*", "kind": "tool.called"}),
+    )
+    .await;
+    assert!(r.content.contains("call bash@1"), "* means every event");
 
     let r = run(d.path(), "trace_show", json!({})).await;
     assert!(
-        r.ok && r.content.starts_with("#1 session opened"),
-        "defaults to the calling session"
+        r.ok && r.content.starts_with(&format!("session {SAMPLE} ")),
+        "defaults to a summary of the calling session: {}",
+        r.content
     );
+    assert!(r.content.contains("FAIL: "), "{}", r.content);
+    assert!(r.content.contains("\nturn 2 "), "{}", r.content);
+
+    let r = run(d.path(), "trace_show", json!({"tree": true})).await;
+    assert!(r.ok && r.content.starts_with("#1 session opened"));
+
+    let r = run(
+        d.path(),
+        "trace_search",
+        json!({"query": "cargo test", "session": "all"}),
+    )
+    .await;
+    assert!(
+        r.content
+            .starts_with(&format!("(you are session {SAMPLE})"))
+    );
+    assert!(!r.content.contains("blob:"), "{}", r.content);
+    let r = run(d.path(), "trace_search", json!({"query": "Smoke task"})).await;
+    assert!(
+        r.content.starts_with("nothing found."),
+        "own session only by default"
+    );
+
+    let r = run(d.path(), "trace_why", json!({"tool": "bash"})).await;
+    assert!(
+        r.ok && r.content.starts_with("bash was called 2 times"),
+        "{}",
+        r.content
+    );
+    assert!(r.content.contains("result: FAILED"), "{}", r.content);
+    assert!(
+        r.content.contains("earlier calls this turn:"),
+        "{}",
+        r.content
+    );
+    let r = run(d.path(), "trace_why", json!({"tool": "nope"})).await;
+    assert!(r.ok && r.content.contains("never called nope"));
 
     let r = run(d.path(), "trace_show", json!({"at": 5, "around": 1})).await;
     assert!(r.ok && r.content.contains("> #5"));
+    let c = calls(&load(d.path(), SAMPLE).unwrap())[2].clone();
+    let r = run(d.path(), "trace_show", json!({"at": c.returned_seq})).await;
+    assert!(r.content.contains("full output:"), "{}", r.content);
 
     let r = run(
         d.path(),
@@ -551,7 +607,7 @@ async fn tools_read_the_hosts_traces() {
         .seq;
     let r = run(d.path(), "trace_why", json!({"seq": seq})).await;
     assert!(
-        r.ok && r.content.starts_with('#') && r.content.contains("inbox from user"),
+        r.ok && r.content.starts_with("event: #") && r.content.contains("inbox from user"),
         "{}",
         r.content
     );
@@ -560,8 +616,315 @@ async fn tools_read_the_hosts_traces() {
     assert!(!r.ok);
 
     let r = run(d.path(), "trace_stats", json!({})).await;
-    assert!(r.ok && r.content.starts_with("sessions 6"));
+    assert!(
+        r.ok && r
+            .content
+            .starts_with(&format!("session {SAMPLE}\nsessions 1")),
+        "{}",
+        r.content
+    );
+    let r = run(d.path(), "trace_stats", json!({"session": "self"})).await;
+    assert!(r.content.starts_with(&format!("session {SAMPLE}\n")));
+    let r = run(d.path(), "trace_stats", json!({"session": "all"})).await;
+    assert!(r.ok && r.content.starts_with("all sessions\nsessions 6"));
 
     let r = run(d.path(), "trace_stats", json!({"session": "nope"})).await;
     assert!(!r.ok);
+}
+
+/// A session shaped the way thumbs-core really writes one: `turn.ended`
+/// parented on the turn's last step, an urgent message as a new root in
+/// the middle of the turn with an interrupted model call, and a call made
+/// through `tool_call` as a child of that call.
+fn real_shape(dir: &Path) {
+    let mut w = Writer::new(dir, "real", "2026-12-04T10:00:00.000Z");
+    w.emit(
+        None,
+        EventKind::SessionOpened {
+            cwd: "/tmp/x".into(),
+            model: "gemma-4-e4b".into(),
+            prompt_hash: "p".into(),
+            tools_hash: "t".into(),
+            config: json!({"tools": {"start": "search"}}),
+            parent: None,
+        },
+    );
+    let ask = w.emit(
+        None,
+        EventKind::InboxReceived {
+            from: "user".into(),
+            text: "find gamma".into(),
+            urgent: false,
+        },
+    );
+    let turn = w.emit(Some(ask), EventKind::TurnStarted {});
+    let m = w.model(turn, 500, 0, 80, 2000, "tool_calls", "");
+    let s = w.called(m, "s1", "tool_search", r#"{"looking_for":"grep"}"#);
+    w.emit(
+        Some(s),
+        EventKind::ToolSearched {
+            looking_for: "grep".into(),
+            goal: String::new(),
+            domains: vec![],
+            searcher: "lexical".into(),
+            found: vec!["grep".into(), "find".into()],
+        },
+    );
+    let sr = w.returned(s, "s1", "tool_search", true, 1, "found grep, find");
+    let cut = w.model(sr, 0, 0, 0, 0, "interrupted", "");
+    let steer = w.emit(
+        None,
+        EventKind::InboxReceived {
+            from: "user".into(),
+            text: "only look in b.txt".into(),
+            urgent: true,
+        },
+    );
+    let m = w.model(steer, 900, 500, 60, 1500, "tool_calls", "");
+    let tc = w.called(m, "c1", "tool_call", r#"{"name":"grep","input":{}}"#);
+    let g = w.called(tc, "c1.call", "grep", r#"{"pattern":"gamma"}"#);
+    w.returned(g, "c1.call", "grep", false, 3, "no such file b.txt");
+    let tr = w.returned(tc, "c1", "tool_call", false, 4, "no such file b.txt");
+    let m = w.model(tr, 1000, 900, 20, 800, "stop", "no gamma");
+    let said = w.emit(
+        Some(m),
+        EventKind::Message {
+            role: "assistant".into(),
+            text: "b.txt doesn't exist".into(),
+            from: None,
+        },
+    );
+    w.emit(
+        Some(said),
+        EventKind::TurnEnded {
+            reason: "done".into(),
+            ms: 4400,
+            steps: 3,
+            tokens_in: 2400,
+            tokens_out: 160,
+            cached: 1400,
+        },
+    );
+    let _ = cut;
+    w.finish();
+}
+
+#[test]
+fn turns_follow_trace_order_not_parents() {
+    let d = TempDir::new();
+    real_shape(d.path());
+    let t = load(d.path(), "real").unwrap();
+    let tus = turns(&t);
+    assert_eq!(tus.len(), 1);
+    let tu = &tus[0];
+    assert_eq!(tu.reason.as_deref(), Some("done"));
+    assert_eq!(
+        (tu.opener.as_str(), tu.opener_from.as_str()),
+        ("find gamma", "user")
+    );
+    assert_eq!(
+        (tu.model_calls, tu.calls, tu.failed, tu.steers),
+        (4, 3, 2, 1)
+    );
+    assert_eq!(tu.answer, "b.txt doesn't exist");
+    assert_eq!(
+        tu.tool_ms,
+        1 + 4,
+        "a nested call's time is inside its caller's"
+    );
+    let last = t.events.last().unwrap().seq;
+    assert!(tu.contains(&t, last));
+}
+
+#[test]
+fn nested_calls_know_their_caller() {
+    let d = TempDir::new();
+    real_shape(d.path());
+    let t = load(d.path(), "real").unwrap();
+    let cs = calls(&t);
+    let grep = cs.iter().find(|c| c.tool == "grep").unwrap();
+    let tc = cs.iter().find(|c| c.tool == "tool_call").unwrap();
+    assert_eq!(grep.via.as_deref(), Some("tool_call"));
+    assert_eq!(grep.caller, Some(tc.seq));
+    let steps: Vec<String> = model_steps(&cs).iter().map(|c| c.tool.clone()).collect();
+    assert_eq!(
+        steps,
+        ["tool_search", "grep"],
+        "tool_call counts as what it ran"
+    );
+    let st = stats(std::slice::from_ref(&t));
+    assert_eq!((st.searches, st.search_hits), (1, 1));
+    assert_eq!(st.retries.len(), 0, "the failure was the last step");
+}
+
+#[test]
+fn summary_and_explain_read_like_answers() {
+    let d = TempDir::new();
+    real_shape(d.path());
+    let t = load(d.path(), "real").unwrap();
+    let s = render_summary(&t);
+    assert!(s.starts_with("session real  model gemma-4-e4b"), "{s}");
+    assert!(
+        s.contains("1 turn, 4 model calls, 3 tool calls (2 failed)"),
+        "{s}"
+    );
+    assert!(s.contains("call grep (via tool_call)"), "{s}");
+    assert!(s.contains("FAIL: no such file b.txt"), "{s}");
+    assert!(
+        s.contains("search \"grep\" found 2 tools (grep, find), used: grep"),
+        "{s}"
+    );
+    assert!(
+        s.contains("urgent message from user: only look in b.txt"),
+        "{s}"
+    );
+    assert!(s.contains("model call interrupted"), "{s}");
+    assert!(s.contains("answer: b.txt doesn't exist"), "{s}");
+
+    let grep = calls(&t).into_iter().find(|c| c.tool == "grep").unwrap();
+    let e = explain(&t, grep.seq).unwrap();
+    assert!(
+        e.starts_with(&format!("event: #{} call grep@1", grep.seq)),
+        "{e}"
+    );
+    assert!(e.contains("because of: #"), "{e}");
+    assert!(e.contains("URGENT from user: only look in b.txt"), "{e}");
+    assert!(
+        e.contains("result: FAILED after 3ms: no such file b.txt"),
+        "{e}"
+    );
+    assert!(e.contains("called through: tool_call"), "{e}");
+    assert!(
+        e.contains("earlier calls this turn: tool_search, tool_call"),
+        "{e}"
+    );
+
+    let tree = render_tree(&t);
+    assert!(
+        tree.contains("\n#3 turn started\n#4 model"),
+        "a run of single children stays in one column: {tree}"
+    );
+    assert!(
+        tree.contains("\n\n#"),
+        "the urgent message starts its own tree: {tree}"
+    );
+}
+
+#[test]
+fn long_why_chains_fold_the_middle() {
+    let d = TempDir::new();
+    let mut w = Writer::new(d.path(), "long", "2026-12-04T10:00:00.000Z");
+    let ask = w.emit(
+        None,
+        EventKind::InboxReceived {
+            from: "user".into(),
+            text: "go".into(),
+            urgent: false,
+        },
+    );
+    let mut cur = w.emit(Some(ask), EventKind::TurnStarted {});
+    for i in 0..6 {
+        let m = w.model(cur, 100, 0, 10, 100, "tool_calls", "");
+        let id = format!("c{i}");
+        let c = w.called(m, &id, "bash", "{}");
+        cur = w.returned(c, &id, "bash", i % 2 == 0, 5, "out");
+    }
+    w.finish();
+    let t = load(d.path(), "long").unwrap();
+    let chain = why(&t, cur).unwrap();
+    assert_eq!(chain.len(), 2 + 18);
+    let text = render_why(&chain);
+    assert_eq!(text.lines().count(), 2 + 1 + 5, "{text}");
+    assert!(
+        text.contains("… 13 steps: 5 model calls, 4 tool calls (bash, bash FAIL, bash, bash FAIL)"),
+        "{text}"
+    );
+}
+
+#[test]
+fn session_page_draws_the_real_shape() {
+    let d = TempDir::new();
+    real_shape(d.path());
+    let html = render_session_html(d.path(), "real").unwrap();
+    for want in [
+        "Turns</h2>",
+        "Where the time went",
+        "until first token",
+        "urgent message",
+        "interrupted",
+        "→ grep",
+        "calls it made",
+        "<span class=\"used\">",
+        "class=\"g\">├ </span>",
+        "prefers-color-scheme:dark",
+        "✓ done",
+    ] {
+        assert!(html.contains(want), "session page lacks {want}");
+    }
+    assert!(
+        !html.contains("running"),
+        "a finished turn never reads as running"
+    );
+    assert!(!html.to_lowercase().contains("<script"));
+    assert!(
+        !html.contains("fill=\"#"),
+        "marks take their colors from CSS variables"
+    );
+}
+
+#[test]
+fn index_folds_empty_sessions_and_nests_subagents() {
+    let d = sample();
+    let mut w = Writer::new(d.path(), "idle", "2026-12-04T09:00:00.000Z");
+    w.emit(
+        None,
+        EventKind::SessionOpened {
+            cwd: "/".into(),
+            model: "m".into(),
+            prompt_hash: "p".into(),
+            tools_hash: "t".into(),
+            config: Value::Null,
+            parent: None,
+        },
+    );
+    w.finish();
+    let html = render_index_html(d.path()).unwrap();
+    assert!(html.contains("opened but never ran a turn: <a href=\"idle.html\">idle</a>"));
+    assert!(
+        html.contains("class=\"sub\""),
+        "the bench subagent sits under its parent"
+    );
+    for want in [
+        "How turns ended",
+        "Tokens per session",
+        "Tool search",
+        "class=\"rib\"",
+    ] {
+        assert!(html.contains(want), "index lacks {want}");
+    }
+}
+
+#[test]
+fn index_names_sessions_without_the_run_prefix() {
+    let d = TempDir::new();
+    for task in ["python-dominoes", "rust-grep"] {
+        let mut w = Writer::new(
+            d.path(),
+            &format!("ot-20261204-221859-{task}"),
+            "2026-12-04T10:00:00.000Z",
+        );
+        let ask = w.emit(
+            None,
+            EventKind::InboxReceived {
+                from: "user".into(),
+                text: task.into(),
+                urgent: false,
+            },
+        );
+        w.emit(Some(ask), EventKind::TurnStarted {});
+        w.finish();
+    }
+    let html = render_index_html(d.path()).unwrap();
+    assert!(html.contains("every id starts <b class=\"mono\">ot-20261204-221859-</b>"));
+    assert!(html.contains("href=\"ot-20261204-221859-rust-grep.html\">rust-grep</a>"));
 }

@@ -1,4 +1,4 @@
-"""Recording proxy between an agent and an OpenAI-compatible server.
+"""Recording proxy between an agent and an OpenAI-compatible or Anthropic server.
 
 Usage:
     python3 bench/proxy.py --listen 127.0.0.1:8090 \
@@ -13,7 +13,10 @@ tool count.
 
 Token counts come from the response's `usage` when the server sends it and
 from llama-server's `timings` otherwise, so an agent that doesn't ask for
-streamed usage is measured the same way as one that does.  `--dump` also
+streamed usage is measured the same way as one that does.  Anthropic usage
+(/v1/messages) is read too, with prompt tokens counted as input plus cache
+reads and writes, the way OpenAI's prompt_tokens counts them.  Request
+headers, which carry API keys, are forwarded and never logged.  `--dump` also
 writes each request and response body to DIR, for debugging an adapter.
 """
 
@@ -82,12 +85,24 @@ class Meter:
     def take(self, event):
         if not isinstance(event, dict):
             return
-        if event.get("usage"):
-            self.usage = event["usage"]
+        # Anthropic sends input usage in message_start and output usage in
+        # message_delta, so usage is merged rather than replaced.
+        message = event.get("message") if isinstance(event.get("message"), dict) else {}
+        for usage in (message.get("usage"), event.get("usage")):
+            if usage:
+                self.usage = {**(self.usage or {}), **usage}
         if event.get("timings"):
             self.timings = event["timings"]
 
     def tokens(self):
+        if self.usage and "input_tokens" in self.usage:
+            read = self.usage.get("cache_read_input_tokens") or 0
+            made = self.usage.get("cache_creation_input_tokens") or 0
+            return (
+                (self.usage.get("input_tokens") or 0) + read + made,
+                self.usage.get("output_tokens"),
+                read,
+            )
         if self.usage:
             details = self.usage.get("prompt_tokens_details") or {}
             return (
@@ -106,6 +121,8 @@ class Meter:
 
 
 def has_output(event):
+    if event.get("type") == "content_block_delta":
+        return True
     for choice in event.get("choices") or []:
         delta = choice.get("delta") or {}
         if delta.get("content") or delta.get("reasoning_content") or delta.get("tool_calls"):

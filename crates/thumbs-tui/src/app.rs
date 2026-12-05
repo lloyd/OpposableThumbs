@@ -22,6 +22,9 @@ pub enum NetEvent {
     Connecting,
     Connected,
     Disconnected(String),
+    /// The node no longer has the events we saw (it restarted), so the
+    /// transcript starts over from its replay.
+    Reset,
     Msg(ServerMsg),
 }
 
@@ -34,9 +37,13 @@ pub struct ToolOutcome {
 
 #[derive(Clone, Debug, PartialEq)]
 pub enum Entry {
+    /// What a person typed.  `tag` says how it reached the session
+    /// (`steer`, `urgent`), `at` is local wall-clock time.
     User {
         from: Option<String>,
         text: String,
+        tag: Option<String>,
+        at: Option<String>,
     },
     Assistant {
         text: String,
@@ -63,6 +70,7 @@ pub enum Entry {
         tokens_in: u64,
         tokens_out: u64,
         cached: u64,
+        at: Option<String>,
     },
     Note {
         text: String,
@@ -87,6 +95,8 @@ pub enum Action {
 pub struct App {
     pub session: String,
     pub model: String,
+    /// Where the model runs, from the session's config: profile, client kind, host.
+    pub endpoint: String,
     pub state: SessionState,
     pub conn: Conn,
     /// True once the node said the replay caught up.
@@ -100,6 +110,10 @@ pub struct App {
     pub scroll: u16,
     pub expanded: bool,
     pub picker: Option<Picker>,
+    /// Seconds east of UTC, for the times beside messages.
+    pub offset: i64,
+    /// Advances while the session works, to animate the spinner.
+    pub tick: u64,
     last_seq: Option<Seq>,
 }
 
@@ -108,6 +122,7 @@ impl App {
         App {
             session: session.into(),
             model: String::new(),
+            endpoint: String::new(),
             state: SessionState::Idle,
             conn: Conn::Connecting,
             live: false,
@@ -119,6 +134,8 @@ impl App {
             scroll: 0,
             expanded: false,
             picker: None,
+            offset: 0,
+            tick: 0,
             last_seq: None,
         }
     }
@@ -135,6 +152,14 @@ impl App {
             NetEvent::Disconnected(why) => {
                 self.conn = Conn::Disconnected(why);
                 self.live = false;
+            }
+            NetEvent::Reset => {
+                let fresh = App::new(self.session.clone());
+                let old = std::mem::replace(self, fresh);
+                self.conn = old.conn;
+                self.input = old.input;
+                self.expanded = old.expanded;
+                self.offset = old.offset;
             }
             NetEvent::Msg(msg) => self.apply(msg),
         }
@@ -166,7 +191,8 @@ impl App {
                     }
                     self.last_seq = Some(e.seq);
                 }
-                self.event(e.kind);
+                let at = crate::clock::clock(&e.at, self.offset);
+                self.event(e.kind, at);
             }
             ServerMsg::Event(_) => {}
         }
@@ -183,9 +209,12 @@ impl App {
         }
     }
 
-    fn event(&mut self, kind: EventKind) {
+    fn event(&mut self, kind: EventKind, at: Option<String>) {
         match kind {
-            EventKind::SessionOpened { model, .. } => self.model = model,
+            EventKind::SessionOpened { model, config, .. } => {
+                self.model = model;
+                self.endpoint = endpoint(&config);
+            }
             EventKind::TurnStarted {} => self.state = SessionState::Working,
             EventKind::TurnEnded {
                 reason,
@@ -204,6 +233,7 @@ impl App {
                     tokens_in,
                     tokens_out,
                     cached,
+                    at,
                 });
             }
             EventKind::ModelCalled {
@@ -241,10 +271,18 @@ impl App {
                     .entries
                     .iter()
                     .rev()
-                    .take_while(|e| !matches!(e, Entry::User { .. }))
-                    .any(|e| matches!(e, Entry::Inbox { text: t, .. } if *t == text));
+                    .take_while(|e| !matches!(e, Entry::Assistant { .. }))
+                    .any(|e| {
+                        matches!(e, Entry::Inbox { text: t, .. } | Entry::User { text: t, .. } if *t == text)
+                    });
                 if !echoed {
-                    self.entries.push(Entry::User { from, text });
+                    let from = from.filter(|f| f != "user");
+                    self.entries.push(Entry::User {
+                        from,
+                        text,
+                        tag: None,
+                        at,
+                    });
                 }
             }
             EventKind::Ask { text } => self.entries.push(Entry::Ask { text }),
@@ -310,6 +348,23 @@ impl App {
                 version,
                 change,
             } => self.note(format!("tool {name}@{version} {change}"), false),
+            // The node files everything a person types as an inbox message
+            // from "user"; it reads as their side of the conversation.
+            EventKind::InboxReceived { from, text, urgent } if from == "user" => {
+                let tag = if urgent {
+                    Some("urgent".into())
+                } else if self.state == SessionState::Working {
+                    Some("steer".into())
+                } else {
+                    None
+                };
+                self.entries.push(Entry::User {
+                    from: None,
+                    text,
+                    tag,
+                    at,
+                });
+            }
             EventKind::InboxReceived { from, text, urgent } => {
                 self.entries.push(Entry::Inbox { from, text, urgent })
             }
@@ -370,6 +425,7 @@ impl App {
         self.conn = old.conn;
         self.input = old.input;
         self.expanded = old.expanded;
+        self.offset = old.offset;
         vec![
             Action::Send(ClientMsg::Detach {
                 session: old.session,
@@ -467,6 +523,28 @@ impl App {
     }
 }
 
+/// Which endpoint a session talks to, from its `session.opened` config:
+/// the profile when the node names one, the client kind and the host.
+pub fn endpoint(config: &serde_json::Value) -> String {
+    let model = &config["model"];
+    let host = model["base_url"]
+        .as_str()
+        .map(|u| {
+            let u = u.split_once("://").map_or(u, |(_, rest)| rest);
+            u.split('/').next().unwrap_or(u).to_string()
+        })
+        .unwrap_or_default();
+    [
+        config["profile"].as_str().map(|p| format!("profile {p}")),
+        model["kind"].as_str().map(String::from),
+        Some(host).filter(|h| !h.is_empty()),
+    ]
+    .into_iter()
+    .flatten()
+    .collect::<Vec<_>>()
+    .join(" · ")
+}
+
 /// The interesting part of a tool's arguments, such as the command for bash
 /// or the path for read, on one line.
 pub fn args_summary(args: &str) -> String {
@@ -521,10 +599,16 @@ pub fn transcript_text(app: &App) -> String {
     let mut out = String::new();
     for e in &app.entries {
         let block = match e {
-            Entry::User { from, text } => match from {
-                Some(f) => format!("> [{f}] {text}"),
-                None => format!("> {text}"),
-            },
+            Entry::User {
+                from, text, tag, ..
+            } => {
+                let who = [from.as_deref(), tag.as_deref()]
+                    .into_iter()
+                    .flatten()
+                    .map(|w| format!("[{w}] "))
+                    .collect::<String>();
+                format!("> {who}{text}")
+            }
             Entry::Assistant { text, .. } => text.trim_end().to_string(),
             Entry::Tool {
                 tool,
@@ -568,13 +652,16 @@ pub fn stats_line(e: &Entry) -> String {
         tokens_in,
         tokens_out,
         cached,
+        at,
     } = e
     else {
         return String::new();
     };
     let pct = (cached * 100).checked_div(*tokens_in).unwrap_or(0);
+    let at = at.as_deref().map(|t| format!(" · {t}")).unwrap_or_default();
     format!(
-        "── {reason} · {steps} steps · {} · {} in / {} out · {pct}% cached ──",
+        "── {reason} · {steps} step{} · {} · {} in / {} out · {pct}% cached{at} ──",
+        if *steps == 1 { "" } else { "s" },
         seconds(*ms),
         compact(*tokens_in),
         compact(*tokens_out),
@@ -900,6 +987,46 @@ pub(crate) mod tests {
         assert!(text.contains("▸ bash  cargo test  ok 1.2s"));
         assert!(text.contains("✉ agent:helper: done on my side"));
         assert!(text.contains("── done · 2 steps"));
+    }
+
+    #[test]
+    fn what_the_user_types_is_theirs_and_steers_say_so() {
+        let mut app = App::new("main");
+        let said = |seq, urgent| {
+            ev(
+                seq,
+                EventKind::InboxReceived {
+                    from: "user".into(),
+                    text: format!("m{seq}"),
+                    urgent,
+                },
+            )
+        };
+        app.apply(said(1, false));
+        app.apply(ev(2, EventKind::TurnStarted {}));
+        app.apply(said(3, false));
+        app.apply(said(4, true));
+        let tags: Vec<_> = app
+            .entries
+            .iter()
+            .map(|e| match e {
+                Entry::User { from, tag, at, .. } => {
+                    assert!(from.is_none() && at.is_some());
+                    tag.clone()
+                }
+                other => panic!("expected the user's words, got {other:?}"),
+            })
+            .collect();
+        assert_eq!(tags, [None, Some("steer".into()), Some("urgent".into())]);
+        assert!(transcript_text(&app).contains("> [steer] m3"));
+    }
+
+    #[test]
+    fn the_status_names_the_endpoint() {
+        let config = serde_json::json!({"model": {"kind": "openai", "base_url": "http://127.0.0.1:8080/v1"}});
+        assert_eq!(endpoint(&config), "openai · 127.0.0.1:8080");
+        let config = serde_json::json!({"profile": "haiku", "model": {"kind": "anthropic"}});
+        assert_eq!(endpoint(&config), "profile haiku · anthropic");
     }
 
     #[test]

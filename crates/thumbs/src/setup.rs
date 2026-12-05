@@ -1,0 +1,116 @@
+//! Wires the crates into a node: the model clients behind core's factory
+//! hook, the tools a preset asks for, MCP servers from the config and the
+//! `tools.put` hook.
+
+use std::path::PathBuf;
+use std::sync::Arc;
+
+use anyhow::Context;
+use thumbs_core::sources::{prompt_tool, text_schema};
+use thumbs_core::{ModelConfig, ModelFactory, Node, NodeOptions, Tool};
+use thumbs_model::ModelSettings;
+use thumbs_proto::ToolSource;
+
+use crate::config::{Preset, Settings};
+
+/// Core's model config to the model crate's settings.  They share field
+/// names, and fields core doesn't know ride along in `extra`, so a JSON
+/// round trip carries everything.
+pub fn model_settings(cfg: &ModelConfig) -> anyhow::Result<ModelSettings> {
+    serde_json::from_value(serde_json::to_value(cfg)?).context("bad [model] config")
+}
+
+pub fn model_factory() -> ModelFactory {
+    Arc::new(|cfg: &ModelConfig| thumbs_model::from_settings(&model_settings(cfg)?))
+}
+
+/// Builds a node with every tool registered.  `main` is opened after the
+/// tools, when asked for, so its tool list has them (rule 11).
+pub async fn node(s: &Settings, cwd: PathBuf, main: bool) -> anyhow::Result<Arc<Node>> {
+    let factory = model_factory();
+    let node = Node::try_new(NodeOptions {
+        trace_dir: s.trace_dir.clone(),
+        defaults: s.session.clone(),
+        cwd,
+        model_factory: factory.clone(),
+        main_session: false,
+    })?;
+    for t in tools(s).await {
+        node.register(t);
+    }
+    let model = s.session.model.clone();
+    node.set_put_hook(Arc::new(move |mut spec, source| {
+        let tool: Arc<dyn Tool> = match source {
+            ToolSource::Command { command } => {
+                if spec.source.is_empty() {
+                    spec.source = "script".into();
+                }
+                Arc::new(thumbs_tools::CommandTool::new(spec, command))
+            }
+            ToolSource::Prompt { prompt } => {
+                if spec.source.is_empty() {
+                    spec.source = "prompt".into();
+                }
+                if spec.input_schema.is_null() {
+                    spec.input_schema = text_schema();
+                }
+                prompt_tool(spec, prompt, factory(&model)?)
+            }
+        };
+        Ok(tool)
+    }));
+    if main {
+        node.open_main()?;
+    }
+    Ok(node)
+}
+
+/// The tools a preset registers.  Pi's baseline gets Pi's four and nothing
+/// else, so E1 compares harnesses and not toolsets.  The rest get every
+/// built-in, the trace tools and each configured MCP server's tools; a server
+/// that won't start is reported and skipped, so one bad entry doesn't stop
+/// the node.
+pub async fn tools(s: &Settings) -> Vec<Arc<dyn Tool>> {
+    let builtins = &s.session.builtins;
+    if s.preset == Some(Preset::Pi) {
+        return thumbs_tools::pi_tools_with(builtins);
+    }
+    let mut tools = thumbs_tools::all_with(builtins);
+    tools.extend(thumbs_trace::tools());
+    let servers = s.mcp.iter().map(|cfg| async move {
+        let r = thumbs_mcp::connect(cfg).await;
+        (cfg.name.clone(), r)
+    });
+    for (name, r) in futures_util::future::join_all(servers).await {
+        match r {
+            Ok(server) => tools.extend(server.tools()),
+            Err(e) => eprintln!("thumbs: MCP server {name} is skipped: {e:#}"),
+        }
+    }
+    tools
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+    use thumbs_core::SessionConfig;
+
+    #[test]
+    fn model_settings_carry_fields_core_does_not_know() {
+        let over = json!({"model": {
+            "kind": "anthropic-bearer",
+            "api_key_cmd": "printf not-a-key",
+            "proxy": "http://127.0.0.1:3128",
+            "max_tokens": 512
+        }});
+        let cfg = SessionConfig::default().merged(Some(&over)).unwrap().model;
+        let s = model_settings(&cfg).unwrap();
+        assert_eq!(s.kind, "anthropic-bearer");
+        assert_eq!(s.model, cfg.model);
+        assert_eq!(s.base_url, cfg.base_url);
+        assert_eq!(s.max_tokens, Some(512));
+        assert_eq!(s.api_key_cmd.as_deref(), Some("printf not-a-key"));
+        assert_eq!(s.proxy.as_deref(), Some("http://127.0.0.1:3128"));
+    }
+}

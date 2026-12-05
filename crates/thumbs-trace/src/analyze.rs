@@ -106,12 +106,20 @@ pub fn line(e: &Event) -> String {
 /// steps stays on screen.
 const MAX_INDENT: usize = 16;
 
-/// The session as a tree, each event under its parent, children in order.
+/// The session as a tree, each event under its parent.  A run of events
+/// that each have one child (a turn's steps, mostly) stays at one depth;
+/// only a branch indents, drawn with `├` and `└`, so a 200-step session
+/// reads as a list with the forks showing instead of a staircase.  A
+/// blank line separates trees with different roots, such as an urgent
+/// message that arrived mid-turn, so a root never reads as a step.
 pub fn render_tree(t: &Trace) -> String {
     let mut out = String::new();
     let mut seen = HashSet::new();
     for root in t.roots() {
-        tree_lines(t, root.seq, 0, &mut seen, &mut out);
+        if !out.is_empty() && !seen.contains(&root.seq) {
+            out.push('\n');
+        }
+        tree_lines(t, root.seq, "", "", &mut seen, &mut out);
     }
     if t.skipped > 0 {
         let _ = writeln!(out, "({} unreadable lines skipped)", t.skipped);
@@ -119,15 +127,46 @@ pub fn render_tree(t: &Trace) -> String {
     out
 }
 
-fn tree_lines(t: &Trace, seq: Seq, depth: usize, seen: &mut HashSet<Seq>, out: &mut String) {
-    let Some(e) = t.get(seq) else { return };
-    if !seen.insert(seq) {
-        return;
-    }
-    let pad = "  ".repeat(depth.min(MAX_INDENT));
-    let _ = writeln!(out, "{pad}{}", line(e));
-    for &c in t.children(seq) {
-        tree_lines(t, c, depth + 1, seen, out);
+fn tree_lines(
+    t: &Trace,
+    seq: Seq,
+    first: &str,
+    rest: &str,
+    seen: &mut HashSet<Seq>,
+    out: &mut String,
+) {
+    let mut cur = seq;
+    let mut pad = first;
+    loop {
+        let Some(e) = t.get(cur) else { return };
+        if !seen.insert(cur) {
+            return;
+        }
+        let _ = writeln!(out, "{pad}{}", line(e));
+        pad = rest;
+        let kids: Vec<Seq> = t
+            .children(cur)
+            .iter()
+            .copied()
+            .filter(|k| !seen.contains(k))
+            .collect();
+        match kids.as_slice() {
+            [] => return,
+            [only] => cur = *only,
+            many => {
+                let deep = rest.chars().count() / 2 >= MAX_INDENT;
+                for (i, &k) in many.iter().enumerate() {
+                    let last = i + 1 == many.len();
+                    let (f, r) = match (deep, last) {
+                        (true, _) => (rest.to_string(), rest.to_string()),
+                        (false, true) => (format!("{rest}└ "), format!("{rest}  ")),
+                        (false, false) => (format!("{rest}├ "), format!("{rest}│ ")),
+                    };
+                    tree_lines(t, k, &f, &r, seen, out);
+                }
+                return;
+            }
+        }
     }
 }
 
@@ -161,7 +200,10 @@ pub fn render_at(t: &Trace, at: Seq, around: usize) -> anyhow::Result<String> {
     }
     let fields = serde_json::to_value(&e.kind).unwrap_or_default();
     if let Some(obj) = fields.as_object() {
-        for (k, v) in obj.iter().filter(|(k, _)| *k != "kind") {
+        for (k, v) in obj
+            .iter()
+            .filter(|(k, _)| !matches!(k.as_str(), "kind" | "call_id"))
+        {
             let v = match v {
                 serde_json::Value::String(s) => s.clone(),
                 other => other.to_string(),
@@ -194,17 +236,139 @@ pub fn why(t: &Trace, seq: Seq) -> anyhow::Result<Vec<&Event>> {
     Ok(chain)
 }
 
+/// Steps kept from each end of a long causal chain; the middle becomes one
+/// summary line, so a small model reads the cause, not the whole session.
+const WHY_HEAD: usize = 2;
+const WHY_TAIL: usize = 5;
+
+/// The chain as lines, root first.  A long chain keeps its first and last
+/// few steps and folds the middle into one line counting what happened.
 pub fn render_why(chain: &[&Event]) -> String {
     let mut out = String::new();
+    let fold = chain.len() > WHY_HEAD + WHY_TAIL + 1;
     for (i, e) in chain.iter().enumerate() {
-        let arrow = if i == 0 {
-            String::new()
-        } else {
-            format!("{}└ ", "  ".repeat(i - 1))
-        };
-        let _ = writeln!(out, "{arrow}{}", line(e));
+        if fold && i == WHY_HEAD {
+            let mid = &chain[WHY_HEAD..chain.len() - WHY_TAIL];
+            let _ = writeln!(out, "  … {}", fold_summary(mid));
+        }
+        if fold && i >= WHY_HEAD && i < chain.len() - WHY_TAIL {
+            continue;
+        }
+        let mark = if i == 0 { "" } else { "└ " };
+        let _ = writeln!(out, "{}{mark}{}", if i == 0 { "" } else { "  " }, line(e));
     }
     out
+}
+
+/// "14 steps: 6 model calls, 5 tool calls (bash FAIL, read, edit, write, bash)".
+fn fold_summary(mid: &[&Event]) -> String {
+    let models = mid
+        .iter()
+        .filter(|e| matches!(e.kind, EventKind::ModelCalled { .. }))
+        .count();
+    let mut tools = Vec::new();
+    let mut failed: HashSet<&str> = HashSet::new();
+    for e in mid {
+        if let EventKind::ToolReturned {
+            call_id, ok: false, ..
+        } = &e.kind
+        {
+            failed.insert(call_id);
+        }
+    }
+    for e in mid {
+        if let EventKind::ToolCalled { call_id, tool, .. } = &e.kind {
+            tools.push(if failed.contains(call_id.as_str()) {
+                format!("{tool} FAIL")
+            } else {
+                tool.clone()
+            });
+        }
+    }
+    let mut s = format!("{} steps: {models} model calls", mid.len());
+    if !tools.is_empty() {
+        let shown = tools.len().min(12);
+        let more = if tools.len() > shown {
+            format!(", +{}", tools.len() - shown)
+        } else {
+            String::new()
+        };
+        let _ = write!(
+            s,
+            ", {} tool calls ({}{more})",
+            tools.len(),
+            tools[..shown].join(", ")
+        );
+    }
+    s
+}
+
+/// Why `seq` happened, in words a small model can repeat: what the event
+/// was, the message and turn behind it, the step that led to it, what came
+/// before it in the turn, and, for a tool call, how it came out.
+pub fn explain(t: &Trace, seq: Seq) -> anyhow::Result<String> {
+    let chain = why(t, seq)?;
+    let e = *chain.last().expect("why returns at least the event");
+    let mut out = String::new();
+    let _ = writeln!(out, "event: {}", line(e));
+    let turns = turns(t);
+    let turn = turns.iter().find(|tu| tu.contains(t, seq));
+    if let Some(root) = chain.iter().find(|c| {
+        matches!(
+            c.kind,
+            EventKind::InboxReceived { .. } | EventKind::Message { .. }
+        )
+    }) {
+        let _ = writeln!(out, "because of: {}", line(root));
+    }
+    if let Some(tu) = turn {
+        let _ = writeln!(
+            out,
+            "in turn {} (started by: {})",
+            tu.n,
+            clip(&tu.opener, 120)
+        );
+    }
+    if let Some(p) = e.parent.and_then(|p| t.get(p)) {
+        let _ = writeln!(out, "right after: {}", line(p));
+    }
+    if let EventKind::ToolCalled { call_id, .. } = &e.kind {
+        let cs = calls(t);
+        if let Some(tu) = turn {
+            let before: Vec<String> = cs
+                .iter()
+                .filter(|c| c.seq < seq && tu.contains(t, c.seq))
+                .map(Call::short)
+                .collect();
+            let _ = writeln!(
+                out,
+                "earlier calls this turn: {}",
+                if before.is_empty() {
+                    "none, it was the first".to_string()
+                } else {
+                    before.join(", ")
+                }
+            );
+        }
+        if let Some(c) = cs.iter().find(|c| &c.call_id == call_id && c.seq == seq) {
+            let res = match c.ok {
+                Some(true) => format!("ok in {}: {}", human_ms(c.ms), clip(&c.preview, 160)),
+                Some(false) => {
+                    format!("FAILED after {}: {}", human_ms(c.ms), clip(&c.preview, 200))
+                }
+                None => "no result yet".into(),
+            };
+            let _ = writeln!(out, "result: {res}");
+            if let Some(via) = &c.via {
+                let _ = writeln!(out, "called through: {via}");
+            }
+        }
+    }
+    let _ = writeln!(out, "cause chain:");
+    for l in render_why(&chain).lines() {
+        let _ = writeln!(out, "  {l}");
+    }
+    Ok(out)
 }
 
 /// One tool call, joined with its result.
@@ -221,6 +385,26 @@ pub struct Call {
     pub ms: u64,
     pub preview: String,
     pub returned_seq: Option<Seq>,
+    /// The tool whose call made this one, for calls made through
+    /// `tool_call` or by another tool (rule 7).
+    pub via: Option<String>,
+    /// The seq of that tool's `tool.called`.
+    pub caller: Option<Seq>,
+}
+
+impl Call {
+    /// `bash`, or `bash FAIL`, for lists of calls.
+    pub fn short(&self) -> String {
+        match self.ok {
+            Some(false) => format!("{} FAIL", self.tool),
+            _ => self.tool.clone(),
+        }
+    }
+
+    /// A call made by another tool rather than by the model.
+    pub fn nested(&self) -> bool {
+        self.via.is_some()
+    }
 }
 
 pub fn calls(t: &Trace) -> Vec<Call> {
@@ -236,6 +420,14 @@ pub fn calls(t: &Trace) -> Vec<Call> {
                 ..
             } => {
                 open.insert(call_id, out.len());
+                let (via, caller) = match e.parent.and_then(|p| t.get(p)) {
+                    Some(Event {
+                        seq,
+                        kind: EventKind::ToolCalled { tool, .. },
+                        ..
+                    }) => (Some(tool.clone()), Some(*seq)),
+                    _ => (None, None),
+                };
                 out.push(Call {
                     seq: e.seq,
                     call_id: call_id.clone(),
@@ -247,6 +439,8 @@ pub fn calls(t: &Trace) -> Vec<Call> {
                     ms: 0,
                     preview: String::new(),
                     returned_seq: None,
+                    via,
+                    caller,
                 });
             }
             EventKind::ToolReturned {
@@ -278,9 +472,16 @@ pub fn render_calls(calls: &[Call]) -> String {
             Some(false) => "FAIL",
             None => "... ",
         };
+        // A failure carries its error on the same line, because "why did
+        // it fail" is the next question and the answer is usually there.
+        let why = if c.ok == Some(false) {
+            format!("  -> {}", clip(&c.preview, 120))
+        } else {
+            String::new()
+        };
         let _ = writeln!(
             out,
-            "#{:<5} {status} {:>7}  {}@{} {}",
+            "#{:<5} {status} {:>7}  {}@{} {}{why}",
             c.seq,
             human_ms(c.ms),
             c.tool,
@@ -410,14 +611,15 @@ pub fn stats(traces: &[Trace]) -> Stats {
                 s.errors += 1;
             }
         }
-        for w in cs.windows(2) {
+        let steps = model_steps(&cs);
+        for w in steps.windows(2) {
             if w[0].ok == Some(false) {
                 *retries
                     .entry((w[0].tool.clone(), w[1].tool.clone()))
                     .or_default() += 1;
             }
         }
-        for turn in calls_by_turn(t, &cs) {
+        for turn in calls_by_turn(t, &steps) {
             for n in 2..=3 {
                 for w in turn.windows(n) {
                     *grams.entry(w.to_vec()).or_default() += 1;
@@ -470,6 +672,23 @@ pub fn stats(traces: &[Trace]) -> Stats {
         .map(|(name, count)| Count { name, count })
         .collect();
     s
+}
+
+/// The calls the model made itself, in order, each named for the tool that
+/// did the work: a `tool_call` that ran `grep` counts as `grep`, so
+/// sequences read the same whether a tool was loaded or found by search.
+pub fn model_steps(cs: &[Call]) -> Vec<Call> {
+    cs.iter()
+        .filter(|c| !c.nested())
+        .map(|c| {
+            let mut c = c.clone();
+            if let Some(inner) = cs.iter().find(|n| n.caller == Some(c.seq)) {
+                c.tool = inner.tool.clone();
+                c.ok = inner.ok.or(c.ok);
+            }
+            c
+        })
+        .collect()
 }
 
 /// The tool names called in each turn, in order.  Calls before the first
@@ -587,6 +806,274 @@ pub fn render_list(list: &[crate::SessionSummary]) -> String {
             human_ms(s.wall_ms),
             s.title
         );
+    }
+    o
+}
+
+/// One turn: from its `turn.started` to its `turn.ended`, in trace order.
+/// Turns are found by position rather than by parent, because the node
+/// parents `turn.ended` on the turn's last step, and an urgent message
+/// starts a new branch of the tree in the middle of a turn.
+#[derive(Clone, Debug, Default, Serialize, PartialEq)]
+pub struct Turn {
+    /// 1-based.
+    pub n: usize,
+    pub started: Seq,
+    pub ended: Option<Seq>,
+    /// Positions in [`Trace::events`] of `turn.started` and of
+    /// `turn.ended`, or of the last event while the turn runs.
+    pub first: usize,
+    pub last: usize,
+    /// What started it, usually the user's message.
+    pub opener: String,
+    pub opener_from: String,
+    /// `None` while it runs.
+    pub reason: Option<String>,
+    pub ms: u64,
+    pub steps: u64,
+    pub model_calls: u64,
+    pub tokens_in: u64,
+    pub tokens_out: u64,
+    pub cached: u64,
+    pub model_ms: u64,
+    /// Time inside calls the model made; calls those calls made are inside it.
+    pub tool_ms: u64,
+    pub calls: u64,
+    pub failed: u64,
+    /// Messages that arrived during the turn, urgent or not.
+    pub steers: u64,
+    /// The last thing the assistant said.
+    pub answer: String,
+}
+
+impl Turn {
+    pub fn contains(&self, t: &Trace, seq: Seq) -> bool {
+        t.index_of(seq)
+            .is_some_and(|i| i >= self.first && i <= self.last)
+    }
+}
+
+pub fn turns(t: &Trace) -> Vec<Turn> {
+    let mut out: Vec<Turn> = Vec::new();
+    let mut open = false;
+    let mut last_msg: Option<(String, String)> = None;
+    for (i, e) in t.events.iter().enumerate() {
+        if let EventKind::TurnStarted {} = e.kind {
+            let (from, text) = match e.parent.and_then(|p| t.get(p)).map(|p| &p.kind) {
+                Some(EventKind::InboxReceived { from, text, .. }) => (from.clone(), text.clone()),
+                Some(EventKind::Message { role, text, from }) => {
+                    (from.clone().unwrap_or_else(|| role.clone()), text.clone())
+                }
+                _ => last_msg.clone().unwrap_or_default(),
+            };
+            out.push(Turn {
+                n: out.len() + 1,
+                started: e.seq,
+                first: i,
+                last: i,
+                opener: text,
+                opener_from: from,
+                ..Default::default()
+            });
+            open = true;
+            continue;
+        }
+        if !open {
+            if let EventKind::InboxReceived { from, text, .. } = &e.kind {
+                last_msg = Some((from.clone(), text.clone()));
+            }
+            continue;
+        }
+        let tu = out.last_mut().expect("open implies a turn");
+        tu.last = i;
+        match &e.kind {
+            EventKind::ModelCalled {
+                tokens_in,
+                tokens_out,
+                cached,
+                ms,
+                ..
+            } => {
+                tu.model_calls += 1;
+                tu.tokens_in += tokens_in;
+                tu.tokens_out += tokens_out;
+                tu.cached += cached;
+                tu.model_ms += ms;
+            }
+            EventKind::ToolCalled { .. } => tu.calls += 1,
+            EventKind::ToolReturned { ok, ms, .. } => {
+                if !ok {
+                    tu.failed += 1;
+                }
+                let nested = e
+                    .parent
+                    .and_then(|p| t.get(p))
+                    .and_then(|c| c.parent)
+                    .and_then(|gp| t.get(gp))
+                    .is_some_and(|gp| matches!(gp.kind, EventKind::ToolCalled { .. }));
+                if !nested {
+                    tu.tool_ms += ms;
+                }
+            }
+            EventKind::InboxReceived { .. } => tu.steers += 1,
+            EventKind::Message { role, text, .. } if role == "assistant" => {
+                tu.answer = text.clone()
+            }
+            EventKind::TurnEnded {
+                reason, ms, steps, ..
+            } => {
+                tu.ended = Some(e.seq);
+                tu.reason = Some(reason.clone());
+                tu.ms = *ms;
+                tu.steps = u64::from(*steps);
+                open = false;
+            }
+            _ => {}
+        }
+    }
+    for tu in &mut out {
+        if tu.ended.is_none() {
+            tu.steps = tu.model_calls;
+            if let (Some(a), Some(b)) = (
+                crate::time::parse_ms(&t.events[tu.first].at),
+                crate::time::parse_ms(&t.events[tu.last].at),
+            ) {
+                tu.ms = (b - a).max(0) as u64;
+            }
+        }
+    }
+    out
+}
+
+/// Calls listed per turn in the summary before the rest are counted.
+const SUMMARY_CALLS: usize = 40;
+
+/// A session told as a short story: the totals, then each turn with what
+/// started it, every call (failures with their error), searches, steers
+/// and the answer.  This is what an agent reads to answer questions about
+/// what it did, so every line is one fact with the seq to look closer.
+pub fn render_summary(t: &Trace) -> String {
+    let sum = crate::read::summarize(t);
+    let cs = calls(t);
+    let failed = cs.iter().filter(|c| c.ok == Some(false)).count();
+    let mut o = String::new();
+    let _ = writeln!(
+        o,
+        "session {}  model {}  cwd {}",
+        t.session,
+        if sum.model.is_empty() {
+            "?"
+        } else {
+            &sum.model
+        },
+        sum.cwd
+    );
+    if let Some(p) = &sum.parent {
+        let _ = writeln!(o, "subagent of session {p}");
+    }
+    let _ = writeln!(
+        o,
+        "{}, {} model calls, {} tool calls ({} failed), tokens in {} ({} cached), out {}, {}",
+        if sum.turns == 1 {
+            "1 turn".to_string()
+        } else {
+            format!("{} turns", sum.turns)
+        },
+        sum.model_calls,
+        cs.len(),
+        failed,
+        sum.tokens_in,
+        pct(ratio(sum.cached, sum.tokens_in)),
+        sum.tokens_out,
+        human_ms(sum.wall_ms)
+    );
+    let mut by_id: HashMap<&str, &Call> = HashMap::new();
+    for c in &cs {
+        by_id.insert(c.call_id.as_str(), c);
+    }
+    for tu in turns(t) {
+        let _ = writeln!(
+            o,
+            "\nturn {}  {}  {} steps  {}",
+            tu.n,
+            tu.reason.as_deref().unwrap_or("not ended"),
+            tu.steps,
+            human_ms(tu.ms)
+        );
+        if !tu.opener.is_empty() {
+            let _ = writeln!(o, "  {}: {}", tu.opener_from, clip(&tu.opener, 200));
+        }
+        let mut shown = 0;
+        let mut hidden = 0;
+        for e in &t.events[tu.first..=tu.last] {
+            let text = match &e.kind {
+                EventKind::ToolCalled { call_id, .. } => {
+                    let Some(c) = by_id.get(call_id.as_str()) else {
+                        continue;
+                    };
+                    if shown >= SUMMARY_CALLS {
+                        hidden += 1;
+                        continue;
+                    }
+                    shown += 1;
+                    let status = match c.ok {
+                        Some(true) => "ok".to_string(),
+                        Some(false) => format!("FAIL: {}", clip(&c.preview, 140)),
+                        None => "running".into(),
+                    };
+                    let via = c
+                        .via
+                        .as_deref()
+                        .map(|v| format!(" (via {v})"))
+                        .unwrap_or_default();
+                    format!("call {}{via} {}  {status}", c.tool, clip(&c.args, 90))
+                }
+                EventKind::ToolSearched {
+                    looking_for, found, ..
+                } => {
+                    let used: Vec<&str> = found
+                        .iter()
+                        .filter(|f| cs.iter().any(|c| c.seq > e.seq && &c.tool == *f))
+                        .map(String::as_str)
+                        .collect();
+                    format!(
+                        "search \"{}\" found {} tools ({}), used: {}",
+                        clip(looking_for, 60),
+                        found.len(),
+                        clip(&found.join(", "), 80),
+                        if used.is_empty() {
+                            "none".into()
+                        } else {
+                            used.join(", ")
+                        }
+                    )
+                }
+                EventKind::InboxReceived { from, text, urgent } => format!(
+                    "{} from {from}: {}",
+                    if *urgent { "urgent message" } else { "message" },
+                    clip(text, 140)
+                ),
+                EventKind::ModelCalled { finish, .. } if finish == "interrupted" => {
+                    "model call interrupted".into()
+                }
+                EventKind::AgentSpawned { name, session } => {
+                    format!("spawned subagent {name} (session {session})")
+                }
+                EventKind::Ask { text } => format!("asked the user: {}", clip(text, 140)),
+                EventKind::Error { message } => format!("ERROR {}", clip(message, 160)),
+                _ => continue,
+            };
+            let _ = writeln!(o, "  #{} {text}", e.seq);
+        }
+        if hidden > 0 {
+            let _ = writeln!(
+                o,
+                "  ... {hidden} more calls (trace_show calls=true lists them all)"
+            );
+        }
+        if !tu.answer.is_empty() {
+            let _ = writeln!(o, "  answer: {}", clip(&tu.answer, 240));
+        }
     }
     o
 }

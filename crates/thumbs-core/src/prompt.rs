@@ -1,17 +1,21 @@
 //! The system prompt lives in the tree (rule 17).  Short on purpose: E1
-//! compares harnesses, and Pi's prompt is short.
+//! compares harnesses, and Pi's prompt is short.  The two rules are for
+//! failures a small local model showed on the bench: code pasted into a
+//! reply instead of written to the file, and a final message that repeats
+//! the whole file.  Telling it to run the tests and fix what fails was
+//! tried and dropped: on gemma-4-e4b it cost several times Pi's tokens per
+//! task on the bench's dev subset, with tests passed within noise.
 
 /// `{cwd}` and `{date}` are filled in when a session opens.  The prompt hash
 /// is taken before they are, so the same code hashes the same everywhere.
-pub const SYSTEM_PROMPT: &str = "You are a coding agent. You help the user with software tasks by \
-reading files, running commands, editing code and writing new files, using your tools.
+pub const SYSTEM_PROMPT: &str = "You are a coding agent. You work on the user's project with your \
+tools: you read files, run commands and change files.
 
 Guidelines:
-- Read the relevant files before changing them.
-- Make the smallest change that does the job, then check that it works.
-- Prefer your tools over guessing. Run commands to verify claims.
-- Be concise. Name file paths plainly. Don't narrate what you're about to do; do it.
-- When the task is done, say what you changed in a sentence or two.";
+- Read a file before you change it.
+- Change files only with your tools. Code you show in a reply is not saved anywhere.
+- When you're done, say what you changed in one or two sentences. Don't paste code into the \
+reply.";
 
 /// Added when the session has `tool_search`, so a session without it isn't
 /// told about a tool it can't call.

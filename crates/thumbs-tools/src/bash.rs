@@ -1,16 +1,16 @@
 //! `bash`: one command through `bash -c` in the session's directory, with
-//! stdout and stderr together in the order they came, and the tail kept when
-//! there's too much of it, as in Pi.
+//! stdout and stderr together in the order they came.  Too much of it keeps
+//! its head and tail, or Pi's tail alone (`builtins.bash_output`).
 
 use std::time::Duration;
 
 use async_trait::async_trait;
 use serde_json::{Value, json};
-use thumbs_core::{Tool, ToolCx, ToolResult};
+use thumbs_core::{BashOutput, Tool, ToolCx, ToolResult};
 use thumbs_proto::ToolSpec;
 
 use crate::shell::{self, Ending, Spec};
-use crate::truncate::{MAX_BYTES, MAX_LINES};
+use crate::truncate::{CMD_HEAD_LINES, CMD_TAIL_LINES, MAX_BYTES, MAX_LINES};
 use crate::{Args, builtin};
 
 /// `default_timeout` applies when the model gives none.  Pi has no default,
@@ -18,19 +18,25 @@ use crate::{Args, builtin};
 #[derive(Default)]
 pub struct Bash {
     pub default_timeout: Option<Duration>,
+    pub output: BashOutput,
 }
 
 #[async_trait]
 impl Tool for Bash {
     fn spec(&self) -> ToolSpec {
+        let kept = match self.output {
+            BashOutput::HeadTail => {
+                format!("its first {CMD_HEAD_LINES} and last {CMD_TAIL_LINES} lines")
+            }
+            BashOutput::Tail => format!("its last {MAX_LINES} lines or {}KB", MAX_BYTES / 1024),
+        };
         builtin(
             "bash",
             &format!(
                 "Run a bash command in the working directory and return its output, stdout and \
-                 stderr together. Output past {MAX_LINES} lines or {}KB keeps only the end, and \
-                 the full output is saved to a file. A non-zero exit code is reported as an \
-                 error. Give timeout in seconds for commands that might hang.",
-                MAX_BYTES / 1024
+                 stderr together. Long output keeps {kept}, and the full output is saved to a \
+                 file. A non-zero exit code is reported as an error. Give timeout in seconds for \
+                 commands that might hang."
             ),
             json!({
                 "type": "object",
@@ -70,6 +76,7 @@ impl Bash {
             merge_stderr: true,
             timeout,
             env: vec![("THUMBS_SESSION", cx.session.clone())],
+            output: self.output,
         };
         let run = shell::run(spec, &cx.cancel).await?;
         let rendered = run.out.render();
@@ -155,6 +162,7 @@ mod tests {
         let d = tempfile::tempdir().unwrap();
         let bash = Bash {
             default_timeout: Some(Duration::from_millis(300)),
+            ..Default::default()
         };
         let r = bash
             .call(cx(d.path()), json!({"command": "sleep 10"}))
@@ -187,26 +195,80 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn long_output_keeps_the_tail() {
+    async fn long_output_keeps_the_head_and_the_tail() {
         let d = tempfile::tempdir().unwrap();
         let r = Bash::default()
             .call(cx(d.path()), json!({"command": "seq 1 3000"}))
             .await;
         assert!(r.ok);
-        assert!(r.content.starts_with("1001\n"), "{}", &r.content[..20]);
-        assert!(
-            r.content
-                .contains("3000\n\n[Showing lines 1001-3000 of 3000. Full output: "),
-            "{}",
-            r.content
+        let (head, rest) = r.content.split_once("\n\n[").unwrap();
+        let (note, tail) = rest.split_once("]\n\n").unwrap();
+        assert_eq!(head.lines().count(), CMD_HEAD_LINES);
+        assert!(head.starts_with("1\n2\n"), "{head}");
+        assert_eq!(tail.lines().count(), CMD_TAIL_LINES);
+        assert!(tail.ends_with("\n3000"), "{tail}");
+        assert!(note.starts_with("2900 lines cut, of 3000"), "{note}");
+        let path = note.rsplit("Full output: ").next().unwrap();
+        let full = std::fs::read_to_string(path).unwrap();
+        assert!(full.ends_with("2999\n3000\n"));
+        std::fs::remove_file(path).unwrap();
+    }
+
+    #[tokio::test]
+    async fn tail_mode_keeps_pis_last_lines_and_says_so_as_pi_does() {
+        let d = tempfile::tempdir().unwrap();
+        let bash = Bash {
+            output: BashOutput::Tail,
+            ..Default::default()
+        };
+        assert!(bash.spec().description.contains("last 2000 lines or 50KB"));
+        let r = bash
+            .call(cx(d.path()), json!({"command": "seq 1 300"}))
+            .await;
+        assert_eq!(
+            r.content.lines().count(),
+            300,
+            "under Pi's caps, nothing is cut"
         );
-        let path = r
-            .content
+        let r = bash
+            .call(cx(d.path()), json!({"command": "seq 1 3000"}))
+            .await;
+        let (body, note) = r.content.rsplit_once("\n\n").unwrap();
+        assert_eq!(body.lines().count(), MAX_LINES);
+        assert!(
+            body.starts_with("1001\n") && body.ends_with("\n3000"),
+            "{body}"
+        );
+        assert!(
+            note.starts_with("[Showing lines 1001-3000 of 3000. Full output: "),
+            "{note}"
+        );
+        let path = note
+            .trim_end_matches(']')
             .rsplit("Full output: ")
             .next()
-            .unwrap()
-            .trim_end_matches(']');
+            .unwrap();
+        assert!(
+            std::fs::read_to_string(path)
+                .unwrap()
+                .ends_with("2999\n3000\n")
+        );
         std::fs::remove_file(path).unwrap();
+        let r = bash
+            .call(
+                cx(d.path()),
+                json!({"command": "seq -f %050g 1 3000; exit 1"}),
+            )
+            .await;
+        assert!(!r.ok);
+        assert!(
+            r.content.contains("of 3000 (50.0KB limit). Full output: ")
+                && r.content.ends_with("]\n\nCommand exited with code 1"),
+            "{}",
+            &r.content[r.content.len() - 200..]
+        );
+        let path = r.content.rsplit("Full output: ").next().unwrap();
+        std::fs::remove_file(path.split(']').next().unwrap()).unwrap();
     }
 
     #[tokio::test]

@@ -1,8 +1,16 @@
 //! The Anthropic Messages API, streaming, so OT can point at a gateway in front
 //! of it.  Responses are folded into the same `ChatResponse` the OpenAI client
 //! returns, with OpenAI's finish vocabulary, so the loop sees one shape.
+//!
+//! Newer Claude models think before they answer, and want each assistant turn
+//! sent back with its thinking blocks, signatures and all, in the order they
+//! came.  The loop's `ChatMessage` has no room for them, so the client keeps
+//! every response's blocks by its place in the conversation and puts them
+//! back when that turn is sent again.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
+use std::sync::Mutex;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Instant;
 
 use anyhow::bail;
@@ -15,8 +23,17 @@ use thumbs_core::{ChatMessage, ChatRequest, ChatResponse, Model, Role, ToolCall,
 use crate::{ModelSettings, api_key, http};
 
 const VERSION: &str = "2023-06-01";
-/// The API requires `max_tokens`, and this is enough for a long tool call.
-const DEFAULT_MAX_TOKENS: u32 = 8192;
+/// The API requires `max_tokens`, and thinking spends from the same budget
+/// as the answer, so this leaves room to think and then write a whole file.
+/// Every Claude model from the 4 family on takes at least this much.
+const DEFAULT_MAX_TOKENS: u32 = 32000;
+
+/// One assistant turn as the API sent it, kept so it can go back verbatim.
+struct Turn {
+    text: String,
+    ids: Vec<String>,
+    content: Vec<Value>,
+}
 
 pub struct AnthropicModel {
     client: Client,
@@ -25,7 +42,14 @@ pub struct AnthropicModel {
     model: String,
     temperature: Option<f32>,
     max_tokens: u32,
+    effort: Option<String>,
     headers: HeaderMap,
+    /// Turns that carried thinking, by their index in the conversation.  A
+    /// session's history only grows (rule 11), so an index names one turn.
+    turns: Mutex<HashMap<usize, Turn>>,
+    /// Cleared after the server refuses replayed thinking once, so a session
+    /// whose history it won't accept doesn't pay for the refusal every step.
+    replay: AtomicBool,
 }
 
 impl AnthropicModel {
@@ -50,31 +74,52 @@ impl AnthropicModel {
         }
         headers.extend(http::headers(&s.headers)?);
         Ok(AnthropicModel {
-            client: http::client()?,
+            client: http::client(s.proxy.as_deref())?,
             url,
             base_url,
             model: s.model.clone(),
             temperature: s.temperature,
             max_tokens: s.max_tokens.unwrap_or(DEFAULT_MAX_TOKENS),
+            effort: s.effort.clone().filter(|e| !e.trim().is_empty()),
             headers,
+            turns: Mutex::new(HashMap::new()),
+            replay: AtomicBool::new(true),
         })
     }
 
-    fn body(&self, req: &ChatRequest) -> Value {
+    /// The request body.  With `replay`, assistant turns this client saw go
+    /// back with their thinking blocks.  Returns whether any did.
+    fn body(&self, req: &ChatRequest, replay: bool) -> (Value, bool) {
         let system: Vec<&str> = req
             .messages
             .iter()
             .filter(|m| m.role == Role::System)
             .map(|m| m.content.as_str())
             .collect();
+        let turns = self.turns.lock().unwrap_or_else(|e| e.into_inner());
+        let mut replayed = false;
+        let stored = |i: usize, m: &ChatMessage| -> Option<Vec<Value>> {
+            let t = turns.get(&i).filter(|_| replay)?;
+            let same = t.text == m.content
+                && t.ids.len() == m.tool_calls.len()
+                && t.ids.iter().zip(&m.tool_calls).all(|(a, b)| *a == b.id);
+            same.then(|| t.content.clone())
+        };
+        let msgs = messages(&req.messages, &mut |i, m| {
+            let c = stored(i, m);
+            replayed |= c.is_some();
+            c
+        });
+        drop(turns);
         let mut body = json!({
             "model": self.model,
             "max_tokens": self.max_tokens,
             "stream": true,
-            "messages": messages(&req.messages),
+            "messages": msgs,
         });
         // Breakpoints on the system prompt and the newest message cache the
-        // fixed prefix and the conversation so far (rule 11).
+        // fixed prefix and the conversation so far (rule 11).  The tools come
+        // before the system prompt, so the first breakpoint covers them too.
         if !system.is_empty() {
             body["system"] = json!([{"type": "text", "text": system.join("\n\n"), "cache_control": {"type": "ephemeral"}}]);
         }
@@ -83,6 +128,8 @@ impl AnthropicModel {
             .and_then(|m| m.last_mut())
             .and_then(|m| m["content"].as_array_mut())
             .and_then(|c| c.last_mut())
+            // A thinking block can't carry a breakpoint.
+            .filter(|b| !matches!(b["type"].as_str(), Some("thinking" | "redacted_thinking")))
         {
             block["cache_control"] = json!({"type": "ephemeral"});
         }
@@ -96,16 +143,74 @@ impl AnthropicModel {
         if let Some(t) = self.temperature {
             body["temperature"] = json!(t);
         }
-        body
+        if let Some(e) = &self.effort {
+            body["output_config"] = json!({"effort": e});
+        }
+        (body, replayed)
     }
+
+    /// Keeps a response's blocks when it thought, so the next request can
+    /// send them back.  `index` is where the turn lands in the conversation.
+    fn remember(&self, index: usize, s: &Stream) {
+        if !s.thought() {
+            return;
+        }
+        let turn = Turn {
+            text: s.text.clone(),
+            ids: s.tool_calls().into_iter().map(|c| c.id).collect(),
+            content: s.content(),
+        };
+        self.turns
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(index, turn);
+    }
+
+    async fn stream(
+        &self,
+        body: &Value,
+        on_delta: &mut (dyn for<'a> FnMut(&'a str) + Send),
+    ) -> anyhow::Result<(Stream, u64)> {
+        let started = Instant::now();
+        let resp = http::post(&self.client, &self.url, &self.headers, body, &self.base_url).await?;
+        let mut ttft = None;
+        let mut s = Stream::default();
+        http::read_sse(resp, &self.url, |ev| {
+            if s.feed(&ev.data, on_delta)? && ttft.is_none() {
+                ttft = Some(started.elapsed().as_millis() as u64);
+            }
+            Ok(s.done)
+        })
+        .await?;
+        if !s.done && s.finish.is_empty() {
+            bail!(
+                "the stream from {} ended before the model finished: the server may have dropped the connection",
+                self.url
+            );
+        }
+        Ok((s, ttft.unwrap_or(0)))
+    }
+}
+
+/// Whether a refusal is about replayed thinking: a signature bound to another
+/// conversation, model or account.  The answer then is the same request
+/// without the blocks, which the API always accepts.
+fn refused_thinking(e: &anyhow::Error) -> bool {
+    e.downcast_ref::<http::Status>().is_some_and(|s| {
+        s.code == 400 && (s.body.contains("thinking") || s.body.contains("signature"))
+    })
 }
 
 /// Maps the conversation to content blocks.  The API wants user and assistant
 /// turns to alternate, and tool results ride in a user turn, so consecutive
-/// messages that land on the same side are merged.
-fn messages(msgs: &[ChatMessage]) -> Vec<Value> {
+/// messages that land on the same side are merged.  `stored` returns an
+/// assistant turn's blocks as the API sent them, when the client has them.
+fn messages(
+    msgs: &[ChatMessage],
+    stored: &mut dyn FnMut(usize, &ChatMessage) -> Option<Vec<Value>>,
+) -> Vec<Value> {
     let mut out: Vec<Value> = Vec::new();
-    for m in msgs {
+    for (i, m) in msgs.iter().enumerate() {
         let (role, blocks) = match m.role {
             Role::System => continue,
             Role::User => (
@@ -120,17 +225,16 @@ fn messages(msgs: &[ChatMessage]) -> Vec<Value> {
                     "content": m.content,
                 })],
             ),
-            Role::Assistant => {
-                let mut b: Vec<Value> = text_block(&m.content).into_iter().collect();
-                b.extend(m.tool_calls.iter().map(|c| {
-                    let input = serde_json::from_str::<Value>(&c.arguments)
-                        .ok()
-                        .filter(Value::is_object)
-                        .unwrap_or_else(|| json!({}));
-                    json!({"type": "tool_use", "id": c.id, "name": c.name, "input": input})
-                }));
-                ("assistant", b)
-            }
+            Role::Assistant => match stored(i, m) {
+                Some(content) => ("assistant", content),
+                None => {
+                    let mut b: Vec<Value> = text_block(&m.content).into_iter().collect();
+                    b.extend(m.tool_calls.iter().map(|c| {
+                        json!({"type": "tool_use", "id": c.id, "name": c.name, "input": tool_input(&c.arguments)})
+                    }));
+                    ("assistant", b)
+                }
+            },
         };
         if blocks.is_empty() {
             continue;
@@ -147,13 +251,28 @@ fn messages(msgs: &[ChatMessage]) -> Vec<Value> {
     out
 }
 
+/// The API wants an object, and a model can emit broken JSON.  The tool
+/// already got the raw text and said what was wrong with it.
+fn tool_input(arguments: &str) -> Value {
+    serde_json::from_str::<Value>(arguments)
+        .ok()
+        .filter(Value::is_object)
+        .unwrap_or_else(|| json!({}))
+}
+
 fn text_block(text: &str) -> Option<Value> {
     (!text.is_empty()).then(|| json!({"type": "text", "text": text}))
 }
 
 enum Block {
-    Text,
-    Thinking,
+    Text(String),
+    /// Thinking text is often empty (the API omits it by default) while the
+    /// signature still carries the reasoning, so the block is kept regardless.
+    Thinking {
+        thinking: String,
+        signature: String,
+    },
+    Redacted(String),
     ToolUse {
         id: String,
         name: String,
@@ -195,8 +314,12 @@ impl Stream {
                 let cb = &v["content_block"];
                 let s = |k: &str| cb.get(k).and_then(Value::as_str).unwrap_or("").to_string();
                 let block = match cb.get("type").and_then(Value::as_str) {
-                    Some("text") => Block::Text,
-                    Some("thinking") | Some("redacted_thinking") => Block::Thinking,
+                    Some("text") => Block::Text(s("text")),
+                    Some("thinking") => Block::Thinking {
+                        thinking: s("thinking"),
+                        signature: s("signature"),
+                    },
+                    Some("redacted_thinking") => Block::Redacted(s("data")),
                     Some("tool_use") => Block::ToolUse {
                         id: s("id"),
                         name: s("name"),
@@ -210,18 +333,27 @@ impl Stream {
                 let d = &v["delta"];
                 let s = |k: &str| d.get(k).and_then(Value::as_str).unwrap_or("");
                 match (s("type"), self.blocks.get_mut(&index)) {
-                    ("text_delta", _) if !s("text").is_empty() => {
+                    ("text_delta", block) if !s("text").is_empty() => {
                         on_delta(s("text"));
                         self.text.push_str(s("text"));
+                        if let Some(Block::Text(t)) = block {
+                            t.push_str(s("text"));
+                        }
                         return Ok(true);
                     }
                     ("input_json_delta", Some(Block::ToolUse { json, .. })) => {
                         json.push_str(s("partial_json"));
                         return Ok(true);
                     }
-                    ("thinking_delta", _) => {
+                    ("thinking_delta", block) => {
                         self.reasoning_chars += s("thinking").len();
+                        if let Some(Block::Thinking { thinking, .. }) = block {
+                            thinking.push_str(s("thinking"));
+                        }
                         return Ok(true);
+                    }
+                    ("signature_delta", Some(Block::Thinking { signature, .. })) => {
+                        signature.push_str(s("signature"));
                     }
                     _ => {}
                 }
@@ -262,6 +394,35 @@ impl Stream {
         }
     }
 
+    fn thought(&self) -> bool {
+        self.blocks
+            .values()
+            .any(|b| matches!(b, Block::Thinking { .. } | Block::Redacted(_)))
+    }
+
+    /// The response's content blocks in order, as the next request should
+    /// send them back.  Empty text blocks are dropped (the API refuses them),
+    /// and empty thinking blocks are not (their signature is the reasoning).
+    fn content(&self) -> Vec<Value> {
+        self.blocks
+            .values()
+            .filter_map(|b| match b {
+                Block::Text(t) => text_block(t),
+                Block::Thinking {
+                    thinking,
+                    signature,
+                } => {
+                    Some(json!({"type": "thinking", "thinking": thinking, "signature": signature}))
+                }
+                Block::Redacted(data) => Some(json!({"type": "redacted_thinking", "data": data})),
+                Block::ToolUse { id, name, json } => Some(
+                    json!({"type": "tool_use", "id": id, "name": name, "input": tool_input(json)}),
+                ),
+                Block::Other => None,
+            })
+            .collect()
+    }
+
     pub fn tool_calls(&self) -> Vec<ToolCall> {
         self.blocks
             .values()
@@ -275,7 +436,7 @@ impl Stream {
                         json.clone()
                     },
                 }),
-                Block::Text | Block::Thinking | Block::Other => None,
+                _ => None,
             })
             .collect()
     }
@@ -312,32 +473,16 @@ impl Model for AnthropicModel {
         req: &ChatRequest,
         on_delta: &mut (dyn for<'a> FnMut(&'a str) + Send),
     ) -> anyhow::Result<ChatResponse> {
-        let body = self.body(req);
-        let started = Instant::now();
-        let resp = http::post(
-            &self.client,
-            &self.url,
-            &self.headers,
-            &body,
-            &self.base_url,
-        )
-        .await?;
-        let mut ttft = None;
-        let mut s = Stream::default();
-        http::read_sse(resp, &self.url, |ev| {
-            if s.feed(&ev.data, on_delta)? && ttft.is_none() {
-                ttft = Some(started.elapsed().as_millis() as u64);
+        let (body, replayed) = self.body(req, self.replay.load(Ordering::Relaxed));
+        let (s, ttft) = match self.stream(&body, on_delta).await {
+            Err(e) if replayed && refused_thinking(&e) => {
+                self.replay.store(false, Ordering::Relaxed);
+                self.stream(&self.body(req, false).0, on_delta).await?
             }
-            Ok(s.done)
-        })
-        .await?;
-        if !s.done && s.finish.is_empty() {
-            bail!(
-                "the stream from {} ended before the model finished: the server may have dropped the connection",
-                self.url
-            );
-        }
-        Ok(s.into_response(ttft.unwrap_or(0)))
+            r => r?,
+        };
+        self.remember(req.messages.len(), &s);
+        Ok(s.into_response(ttft))
     }
 }
 
@@ -451,7 +596,8 @@ mod tests {
                 chest: None,
             }],
         };
-        let b = m.body(&req);
+        let (b, replayed) = m.body(&req, true);
+        assert!(!replayed);
         assert_eq!(b["system"][0]["text"], "sys");
         let msgs = b["messages"].as_array().unwrap();
         assert_eq!(msgs.len(), 3);
@@ -463,5 +609,143 @@ mod tests {
         assert_eq!(msgs[2]["content"][1]["cache_control"]["type"], "ephemeral");
         assert_eq!(b["tools"][0]["input_schema"], json!({"type": "object"}));
         assert_eq!(b["max_tokens"], DEFAULT_MAX_TOKENS);
+        assert!(b.get("output_config").is_none());
+    }
+
+    fn feed_all(s: &mut Stream, events: &[&str]) {
+        let mut on = |_: &str| {};
+        for e in events {
+            s.feed(e, &mut on).unwrap();
+        }
+    }
+
+    /// Thinking, a progress note, more thinking, then a tool call: what a
+    /// Claude 5.5 model sends with its thinking text omitted.
+    const THOUGHT_THEN_TOOL: &[&str] = &[
+        r#"{"type":"message_start","message":{"usage":{"input_tokens":10}}}"#,
+        r#"{"type":"content_block_start","index":0,"content_block":{"type":"thinking","thinking":"","signature":""}}"#,
+        r#"{"type":"content_block_delta","index":0,"delta":{"type":"signature_delta","signature":"sig-"}}"#,
+        r#"{"type":"content_block_delta","index":0,"delta":{"type":"signature_delta","signature":"one"}}"#,
+        r#"{"type":"content_block_start","index":1,"content_block":{"type":"text","text":""}}"#,
+        r#"{"type":"content_block_delta","index":1,"delta":{"type":"text_delta","text":"Looking."}}"#,
+        r#"{"type":"content_block_start","index":2,"content_block":{"type":"redacted_thinking","data":"opaque"}}"#,
+        r#"{"type":"content_block_start","index":3,"content_block":{"type":"tool_use","id":"tu9","name":"read","input":{}}}"#,
+        r#"{"type":"content_block_delta","index":3,"delta":{"type":"input_json_delta","partial_json":"{\"path\":\"a\"}"}}"#,
+        r#"{"type":"message_delta","delta":{"stop_reason":"tool_use"},"usage":{"output_tokens":5}}"#,
+        r#"{"type":"message_stop"}"#,
+    ];
+
+    #[test]
+    fn content_keeps_empty_thinking_with_its_signature_in_order() {
+        let mut s = Stream::default();
+        feed_all(&mut s, THOUGHT_THEN_TOOL);
+        assert!(s.thought());
+        assert_eq!(
+            s.content(),
+            vec![
+                json!({"type": "thinking", "thinking": "", "signature": "sig-one"}),
+                json!({"type": "text", "text": "Looking."}),
+                json!({"type": "redacted_thinking", "data": "opaque"}),
+                json!({"type": "tool_use", "id": "tu9", "name": "read", "input": {"path": "a"}}),
+            ]
+        );
+    }
+
+    fn haiku() -> AnthropicModel {
+        AnthropicModel::new(
+            &ModelSettings {
+                kind: "anthropic".into(),
+                base_url: "https://gw.example".into(),
+                effort: Some("low".into()),
+                ..Default::default()
+            },
+            false,
+        )
+        .unwrap()
+    }
+
+    fn after_tool(text: &str, id: &str) -> ChatRequest {
+        ChatRequest {
+            messages: vec![
+                ChatMessage::new(Role::System, "sys"),
+                ChatMessage::new(Role::User, "go"),
+                ChatMessage {
+                    tool_calls: vec![ToolCall {
+                        id: id.into(),
+                        name: "read".into(),
+                        arguments: r#"{"path":"a"}"#.into(),
+                    }],
+                    ..ChatMessage::new(Role::Assistant, text)
+                },
+                ChatMessage {
+                    tool_call_id: Some(id.into()),
+                    ..ChatMessage::new(Role::Tool, "a body")
+                },
+            ],
+            tools: vec![],
+        }
+    }
+
+    #[test]
+    fn a_turn_that_thought_goes_back_verbatim_and_only_where_it_was() {
+        let m = haiku();
+        let mut s = Stream::default();
+        feed_all(&mut s, THOUGHT_THEN_TOOL);
+        m.remember(2, &s);
+
+        let (b, replayed) = m.body(&after_tool("Looking.", "tu9"), true);
+        assert!(replayed);
+        assert_eq!(b["output_config"]["effort"], "low");
+        let turn = &b["messages"][1];
+        assert_eq!(turn["role"], "assistant");
+        assert_eq!(turn["content"].as_array().unwrap().len(), 4);
+        assert_eq!(turn["content"][0]["signature"], "sig-one");
+        assert_eq!(
+            b["messages"][2]["content"][0]["cache_control"]["type"],
+            "ephemeral"
+        );
+
+        let (b, replayed) = m.body(&after_tool("Looking.", "tu9"), false);
+        assert!(!replayed);
+        assert_eq!(b["messages"][1]["content"][0]["type"], "text");
+
+        // A different turn at the same place is someone else's history.
+        let (b, replayed) = m.body(&after_tool("Looking.", "other"), true);
+        assert!(!replayed);
+        assert_eq!(b["messages"][1]["content"].as_array().unwrap().len(), 2);
+    }
+
+    #[test]
+    fn a_turn_without_thinking_is_not_kept() {
+        let m = haiku();
+        let mut s = Stream::default();
+        feed_all(
+            &mut s,
+            &[
+                r#"{"type":"content_block_start","index":0,"content_block":{"type":"text","text":""}}"#,
+                r#"{"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":"hi"}}"#,
+                r#"{"type":"message_stop"}"#,
+            ],
+        );
+        m.remember(2, &s);
+        assert!(m.turns.lock().unwrap().is_empty());
+    }
+
+    #[test]
+    fn only_a_400_about_thinking_drops_the_replay() {
+        let status = |code, body: &str| {
+            anyhow::Error::new(http::Status {
+                code,
+                body: body.into(),
+                message: String::new(),
+            })
+        };
+        assert!(refused_thinking(&status(
+            400,
+            "messages.1.content.0: Invalid `signature` in `thinking` block"
+        )));
+        assert!(!refused_thinking(&status(400, "max_tokens is too large")));
+        assert!(!refused_thinking(&status(500, "thinking went wrong")));
+        assert!(!refused_thinking(&anyhow::anyhow!("thinking")));
     }
 }

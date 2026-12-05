@@ -29,6 +29,12 @@ impl Writer {
         }
     }
 
+    /// The seq of the newest event, which is what the node parents
+    /// `turn.ended` on.
+    pub fn last(&self) -> Seq {
+        self.seq
+    }
+
     /// Moves the clock forward.
     pub fn wait(&mut self, ms: u64) -> &mut Self {
         self.now += ms as i64;
@@ -76,7 +82,10 @@ impl Writer {
     ) -> Seq {
         self.wait(ms);
         let req = self.blob(&format!("{{\"messages\":\"...{tin} tokens...\"}}"));
-        let resp = self.blob(&json!({"content": said, "finish": finish}).to_string());
+        let resp = self.blob(
+            &json!({"text": said, "tool_calls": [], "usage": {"prompt": tin, "completion": tout, "cached": cached}, "finish": finish})
+                .to_string(),
+        );
         self.emit(
             Some(parent),
             EventKind::ModelCalled {
@@ -289,7 +298,7 @@ pub fn write_sample(dir: &Path) -> Vec<String> {
     );
     w.wait(5);
     w.emit(
-        Some(turn),
+        Some(w.last()),
         EventKind::TurnEnded {
             reason: "done".into(),
             ms: 24_600,
@@ -415,7 +424,7 @@ pub fn write_sample(dir: &Path) -> Vec<String> {
         },
     );
     w.emit(
-        Some(turn),
+        Some(w.last()),
         EventKind::TurnEnded {
             reason: "done".into(),
             ms: 40_100,
@@ -458,7 +467,7 @@ pub fn write_sample(dir: &Path) -> Vec<String> {
         },
     );
     b.emit(
-        Some(turn),
+        Some(b.last()),
         EventKind::TurnEnded {
             reason: "done".into(),
             ms: 28_600,
@@ -573,7 +582,7 @@ pub fn write_sample(dir: &Path) -> Vec<String> {
             },
         );
         t.emit(
-            Some(turn),
+            Some(t.last()),
             EventKind::TurnEnded {
                 reason: "done".into(),
                 ms: 9000,

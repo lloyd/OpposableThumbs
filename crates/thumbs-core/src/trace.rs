@@ -84,6 +84,18 @@ impl TraceFile {
         }
     }
 
+    /// Opens an existing trace to add to, for a resumed session.
+    pub fn append(trace_dir: &Path, session: &str) -> anyhow::Result<TraceFile> {
+        let path = trace_dir.join(format!("{session}.jsonl"));
+        let file = OpenOptions::new()
+            .append(true)
+            .open(&path)
+            .map_err(|e| anyhow::anyhow!("can't reopen trace {}: {e}", path.display()))?;
+        Ok(TraceFile {
+            file: Mutex::new(Some(file)),
+        })
+    }
+
     pub fn write(&self, event: &Event) {
         let mut guard = self.file.lock().unwrap();
         if let Some(f) = guard.as_mut() {

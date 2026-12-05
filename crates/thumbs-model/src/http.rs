@@ -15,14 +15,20 @@ const RETRIES: u32 = 3;
 const BACKOFF: Duration = Duration::from_millis(500);
 const MAX_WAIT: Duration = Duration::from_secs(30);
 
-pub(crate) fn client() -> anyhow::Result<Client> {
-    Client::builder()
+/// `proxy`, when set, carries every request, whatever the env's proxy vars
+/// say.
+pub(crate) fn client(proxy: Option<&str>) -> anyhow::Result<Client> {
+    let mut b = Client::builder()
         .connect_timeout(Duration::from_secs(10))
         // A local model can think for minutes over a long prompt before its
         // first byte, so only a truly silent server times out.
-        .read_timeout(Duration::from_secs(600))
-        .build()
-        .context("building the HTTP client")
+        .read_timeout(Duration::from_secs(600));
+    if let Some(p) = proxy.filter(|p| !p.trim().is_empty()) {
+        let p = reqwest::Proxy::all(p.trim())
+            .with_context(|| format!("model proxy {p:?} is not a valid proxy URL"))?;
+        b = b.proxy(p);
+    }
+    b.build().context("building the HTTP client")
 }
 
 pub(crate) fn headers(extra: &BTreeMap<String, String>) -> anyhow::Result<HeaderMap> {
@@ -74,8 +80,9 @@ pub(crate) async fn post(
             }
             Err(e) if e.is_connect() || e.is_timeout() => {
                 bail!(
-                    "could not reach {url} after {} tries ({e}): is the server running at {server}?",
-                    RETRIES + 1
+                    "could not reach {url} after {} tries ({e}): {}",
+                    RETRIES + 1,
+                    unreachable_hint(server)
                 )
             }
             Err(e) => bail!("request to {url} failed: {e}"),
@@ -89,8 +96,49 @@ pub(crate) async fn post(
             tokio::time::sleep(retry_after(&resp).unwrap_or(wait).min(MAX_WAIT)).await;
             continue;
         }
-        let text = resp.text().await.unwrap_or_default();
-        bail!("{}", explain(status, url, server, &text));
+        let body = resp.text().await.unwrap_or_default();
+        return Err(Status {
+            code: status.as_u16(),
+            message: explain(status, url, server, &body),
+            body,
+        }
+        .into());
+    }
+}
+
+/// A non-2xx answer, kept typed so a client can recover from one it
+/// understands (a stale thinking signature) and report the rest as they are.
+#[derive(Debug)]
+pub(crate) struct Status {
+    pub code: u16,
+    pub body: String,
+    pub message: String,
+}
+
+impl std::fmt::Display for Status {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.message)
+    }
+}
+
+impl std::error::Error for Status {}
+
+/// A local server that doesn't answer is down.  A remote one may only be
+/// reachable through a forward proxy, which the shell may not export.
+fn unreachable_hint(server: &str) -> String {
+    let host = server
+        .split("://")
+        .nth(1)
+        .unwrap_or(server)
+        .split(['/', ':'])
+        .next()
+        .unwrap_or("");
+    if matches!(host, "127.0.0.1" | "localhost" | "[" | "") {
+        format!("is the server running at {server}?")
+    } else {
+        format!(
+            "is {server} up, and does it need a proxy?  Set proxy in the model config, or HTTPS_PROXY"
+        )
     }
 }
 
@@ -113,8 +161,20 @@ fn retry_after(resp: &Response) -> Option<Duration> {
 fn explain(status: StatusCode, url: &str, server: &str, body: &str) -> String {
     let detail: String = body.chars().take(600).collect();
     let hint = match status.as_u16() {
-        401 | 403 => "check the API key (api_key_env) and auth headers in the model config",
+        401 | 403 => {
+            "check the API key (api_key_env or api_key_cmd) and auth headers in the model config"
+        }
+        // The Messages API says 404 for a model it doesn't serve, and the URL
+        // is fine then, so the base_url hint would send people the wrong way.
+        404 if body.contains("not_found_error") && body.contains("model") => {
+            "the server doesn't serve this model: check the model name"
+        }
         404 => "check base_url: it should be the API root, such as http://127.0.0.1:8080/v1",
+        // Newer Claude models refuse any temperature, and a profile inherits
+        // one from the base [model] table unless the base leaves it out.
+        400 if body.contains("temperature") => {
+            "this model refuses a temperature: drop temperature from the model config"
+        }
         400 | 422 => {
             "the server rejected the request: check the model name and that it supports tools"
         }
@@ -177,6 +237,36 @@ mod tests {
             "{m}"
         );
         assert!(explain(StatusCode::NOT_FOUND, "u", "s", "").contains("base_url"));
+        let m = explain(
+            StatusCode::NOT_FOUND,
+            "u",
+            "s",
+            r#"{"type":"error","error":{"type":"not_found_error","message":"model: claude-nope"}}"#,
+        );
+        assert!(m.contains("model name") && !m.contains("base_url"), "{m}");
+        let m = explain(
+            StatusCode::BAD_REQUEST,
+            "u",
+            "s",
+            r#"{"error":{"message":"`temperature` is deprecated for this model."}}"#,
+        );
+        assert!(m.contains("drop temperature"), "{m}");
+    }
+
+    #[test]
+    fn unreachable_remote_servers_mention_the_proxy() {
+        assert!(unreachable_hint("http://127.0.0.1:8080/v1").contains("running at"));
+        assert!(unreachable_hint("http://localhost:8080/v1").contains("running at"));
+        assert!(unreachable_hint("https://gw.example").contains("proxy"));
+    }
+
+    #[test]
+    fn proxy_must_be_a_url() {
+        assert!(client(Some("http://127.0.0.1:3128")).is_ok());
+        assert!(client(Some("")).is_ok());
+        assert!(client(None).is_ok());
+        let e = client(Some("not a url at all")).unwrap_err();
+        assert!(format!("{e:#}").contains("proxy"), "{e:#}");
     }
 
     #[test]
