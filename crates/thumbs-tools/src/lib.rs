@@ -18,6 +18,7 @@ pub mod design;
 mod edit;
 mod edit_anchor;
 mod edit_lines;
+mod edit_whole;
 mod files;
 mod numbered;
 mod patch;

@@ -174,6 +174,7 @@ bash_output = "tail"        # Pi's last 2000 lines or 50KB, or "head_tail" for t
 edit_applied = false        # an edit already in the file (newText of two or more whole lines) succeeds, saying where
 edit_aliases = false        # lenient edit mixes key names freely and adds input_file, file_path, search, output_text and the like
 edit_context = false        # edit errors show the file with line numbers, or the lines around each match
+edit_whole = false          # lenient edit with one newText and no oldText replaces the whole file, inferring a missing path when one file fits
 text = "pi"                 # read, write, edit (strict) and bash answer in Pi's exact bytes, as do calls with bad JSON or no such tool
 ```
 
