@@ -76,6 +76,12 @@ HOP_HEADERS = {
 WORKDIR = re.compile(r"ot-polyglot-[A-Za-z0-9_]+")
 
 
+# Test runners print how long they took ("1 error in 0.09s", "finished in
+# 1.23s"), so a request after a test run differs from the last run's by a few
+# digits nobody acts on.  The key reads any such duration as one placeholder.
+DURATION = re.compile(r"\b\d+\.\d+s\b")
+
+
 def workdir_of(body):
     m = WORKDIR.search(body.decode("utf-8", "replace") if isinstance(body, bytes) else body)
     return m.group(0) if m else None
@@ -258,7 +264,8 @@ def cache_key(path, req):
         {"path": urllib.parse.urlsplit(path).path, "body": req},
         sort_keys=True, separators=(",", ":"), ensure_ascii=False,
     )
-    return hashlib.sha256(WORKDIR.sub("ot-polyglot-W", canon).encode()).hexdigest()
+    canon = DURATION.sub("N.Ns", WORKDIR.sub("ot-polyglot-W", canon))
+    return hashlib.sha256(canon.encode()).hexdigest()
 
 
 class Cache:
