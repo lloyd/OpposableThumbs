@@ -141,12 +141,16 @@ impl Host for NullHost {
 pub fn recorded_tools(config: &Value) -> HashMap<String, Arc<dyn Tool>> {
     let mode: EditMode =
         serde_json::from_value(config["builtins"]["edit"].clone()).unwrap_or(EditMode::Lenient);
+    // Pi's edit leaves a loose match's lines in their loose form, so a
+    // session that ran it is rebuilt with it.
+    let text = serde_json::from_value(config["builtins"]["text"].clone()).unwrap_or_default();
     let b = thumbs_core::Builtins {
         edit: if mode == EditMode::Strict {
             mode
         } else {
             EditMode::Lenient
         },
+        text,
         ..Default::default()
     };
     let mut tools = thumbs_tools::pi_tools_with(&b);
@@ -404,5 +408,30 @@ mod tests {
         let mut v = json!({"path": "a.py"});
         Local::new("", d.path()).fix(&mut v);
         assert_eq!(v, json!({"path": "a.py"}), "no cwd moves nothing");
+    }
+
+    #[tokio::test]
+    async fn a_session_that_ran_pis_words_is_rebuilt_with_them() {
+        let d = tempfile::tempdir().unwrap();
+        let local = &Local::new("/w", d.path());
+        let words = |config: Value| async move {
+            let tools = recorded_tools(&config);
+            let edit = local.apply(&tools["edit"], "edit", r#"{"path": "a.py"}"#);
+            let write = local.apply(
+                &tools["write"],
+                "write",
+                r#"{"path": "a.py", "content": ""}"#,
+            );
+            (edit.await.content, write.await.content)
+        };
+        let (edit, write) = words(json!({"builtins": {"edit": "strict", "text": "pi"}})).await;
+        assert!(edit.contains("\n  - edits: missing\n"), "{edit}");
+        assert_eq!(write, "Successfully wrote to a.py");
+        let (edit, write) = words(json!({"builtins": {"edit": "strict"}})).await;
+        assert!(!edit.contains(": missing"), "{edit}");
+        assert_ne!(
+            write, "Successfully wrote to a.py",
+            "an older session is thumbs'"
+        );
     }
 }

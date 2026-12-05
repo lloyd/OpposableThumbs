@@ -19,7 +19,7 @@ use thumbs_proto::{
 use tokio::sync::mpsc::{self, UnboundedReceiver, UnboundedSender};
 use tokio_util::sync::CancellationToken;
 
-use crate::config::{Loading, ModelConfig, Scope, SessionConfig, StartMode, ToolStart};
+use crate::config::{Loading, ModelConfig, Scope, SessionConfig, StartMode, ToolStart, ToolWords};
 use crate::model::{ChatMessage, Model};
 use crate::prompt;
 use crate::registry::Registry;
@@ -642,7 +642,24 @@ impl Node {
         check: Check,
         cancel: CancellationToken,
     ) -> ToolResult {
-        let input: Value = if args.trim().is_empty() {
+        // Pi looks the tool up before it reads the arguments, and has no
+        // tool_call, so its words only fit a session without one.
+        let pi = check == Check::Loaded
+            && self.opts.defaults.builtins.text == ToolWords::Pi
+            && !s.has_tool_call();
+        if pi && ((tool.is_none() && !is_builtin(name)) || !s.can_call_directly(name)) {
+            return ToolResult::err(format!("Tool {name} not found"));
+        }
+        let input: Value = if pi {
+            match pi_arguments(args) {
+                Ok(v) => v,
+                Err(e) => {
+                    return ToolResult::err(format!(
+                        "Invalid arguments for tool \"{name}\": {e}\n\nReceived arguments:\n{args}"
+                    ));
+                }
+            }
+        } else if args.trim().is_empty() {
             json!({})
         } else {
             match serde_json::from_str(args) {
@@ -849,6 +866,76 @@ fn not_loaded(s: &Session, name: &str) -> String {
             names.join(", ")
         )
     }
+}
+
+/// A call's arguments as Pi reads them, for `builtins.text = "pi"`: a parse
+/// that fails is tried again with raw control characters and stray
+/// backslashes inside strings escaped, so a call Pi would run runs here
+/// too.  Anything but an object is refused.  A parse that still fails gives
+/// serde_json's reason where Pi gives JavaScriptCore's.
+fn pi_arguments(args: &str) -> Result<Value, String> {
+    if args.trim().is_empty() {
+        return Ok(json!({}));
+    }
+    let v: Value = serde_json::from_str(args)
+        .or_else(|e| {
+            let fixed = repair_json(args);
+            if fixed == args {
+                Err(e)
+            } else {
+                serde_json::from_str(&fixed)
+            }
+        })
+        .map_err(|e| e.to_string())?;
+    if v.is_object() {
+        Ok(v)
+    } else {
+        Err("Tool arguments must be a JSON object".into())
+    }
+}
+
+/// Pi's `repairJson`.
+fn repair_json(json: &str) -> String {
+    let mut out = String::with_capacity(json.len());
+    let mut in_string = false;
+    let mut chars = json.chars().peekable();
+    while let Some(c) = chars.next() {
+        if c == '"' {
+            in_string = !in_string;
+        }
+        if !in_string || c == '"' {
+            out.push(c);
+            continue;
+        }
+        match c {
+            '\\' => match chars.peek().copied() {
+                Some('u') => {
+                    let hex: String = chars.clone().skip(1).take(4).collect();
+                    if hex.len() == 4 && hex.chars().all(|h| h.is_ascii_hexdigit()) {
+                        out.push_str("\\u");
+                        out.push_str(&hex);
+                        chars.nth(4);
+                    } else {
+                        out.push_str("\\\\");
+                    }
+                }
+                Some(n) if "\"\\/bfnrt".contains(n) => {
+                    out.push('\\');
+                    out.push(n);
+                    chars.next();
+                }
+                _ => out.push_str("\\\\"),
+            },
+            '\u{8}' => out.push_str("\\b"),
+            '\u{c}' => out.push_str("\\f"),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            '\t' => out.push_str("\\t"),
+            c if (c as u32) < 0x20 => out.push_str(&format!("\\u{:04x}", c as u32)),
+            c => out.push(c),
+        }
+    }
+    out
 }
 
 /// Ids name trace files, so they stay filename-safe.

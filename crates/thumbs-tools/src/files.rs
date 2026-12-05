@@ -43,6 +43,13 @@ impl Tool for Read {
 
 const IMAGE_EXTENSIONS: [&str; 6] = ["png", "jpg", "jpeg", "gif", "webp", "bmp"];
 
+pub(crate) fn image_error(shown: &str, len: usize) -> String {
+    format!(
+        "{shown} is an image ({}). This harness reads text only.",
+        truncate::size(len)
+    )
+}
+
 async fn read(cx: &ToolCx, input: Value) -> Result<String, String> {
     let args = Args::new(input)?;
     let shown = args.str("path")?;
@@ -66,10 +73,7 @@ async fn read(cx: &ToolCx, input: Value) -> Result<String, String> {
         .unwrap_or("")
         .to_ascii_lowercase();
     if IMAGE_EXTENSIONS.contains(&ext.as_str()) {
-        return Err(format!(
-            "{shown} is an image ({}). This harness reads text only.",
-            truncate::size(meta.len() as usize)
-        ));
+        return Err(image_error(shown, meta.len() as usize));
     }
     let bytes = tokio::fs::read(&path)
         .await

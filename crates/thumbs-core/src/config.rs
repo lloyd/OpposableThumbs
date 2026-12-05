@@ -214,6 +214,9 @@ pub struct Builtins {
     /// the nearest region when oldText isn't found, and the lines around
     /// each place when it matches more than one.
     pub edit_context: bool,
+    /// Whose words the tools answer in.  The node reads it at dispatch too,
+    /// for Pi's wording of calls that never reach a tool.
+    pub text: ToolWords,
 }
 
 impl Default for Builtins {
@@ -224,8 +227,22 @@ impl Default for Builtins {
             edit_applied: true,
             edit_aliases: true,
             edit_context: true,
+            text: ToolWords::default(),
         }
     }
+}
+
+/// Whose words read, write, edit and bash answer in.  The same outcome put
+/// another way is a different prompt to a small model, so matching Pi has
+/// to go down to the byte before a comparison with it says anything.
+#[derive(Serialize, Deserialize, Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum ToolWords {
+    #[default]
+    Thumbs,
+    /// Pi's exact result text, and Pi's argument checks, coercions and edit
+    /// matching behind it.  The edit part needs `edit = "strict"`.
+    Pi,
 }
 
 #[derive(Serialize, Deserialize, Clone, Copy, Debug, Default, PartialEq, Eq)]
