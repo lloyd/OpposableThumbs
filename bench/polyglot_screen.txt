@@ -1,0 +1,18 @@
+# Screen subset for the hill climb (wip/20261205-hill-climb.md): the 12 tasks of
+# polyglot_subset.txt where gemma-4-e4b runs disagreed, between harnesses or between runs of
+# one harness, in every gemma run up to 2026-12-05 02:00.  A task both harnesses always
+# score the same on (all zeros, or word-count's 0.71) can't tell two configs apart on
+# partial credit, so it only costs time here.  Picked from the same runs it will be compared
+# against, so the screen ranks configs and the full subset measures them (gate G2 checks it).
+python/affine-cipher
+python/dominoes
+python/grade-school
+python/hangman
+python/paasio
+python/poker
+python/proverb
+python/transpose
+python/two-bucket
+rust/grep
+rust/pig-latin
+rust/simple-cipher
