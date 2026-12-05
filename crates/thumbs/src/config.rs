@@ -354,6 +354,7 @@ bash_output = "tail"
 edit_applied = false
 edit_aliases = false
 edit_context = false
+text = "pi"
 "#;
         let path = d.join("ablation.toml");
         std::fs::write(&path, toml).unwrap();
@@ -387,6 +388,7 @@ edit_context = false
         assert!(g.exit_code_streak);
         let b = &s.builtins;
         assert!(!b.edit_applied && !b.edit_aliases && !b.edit_context);
+        assert_eq!(b.text, thumbs_core::ToolWords::Pi);
         let missing = settings(
             "system_prompt_file = \"nope.txt\"",
             None,

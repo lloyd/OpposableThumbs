@@ -8,7 +8,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use serde_json::Value;
-use thumbs_core::{Builtins, Tool, ToolResult};
+use thumbs_core::{Builtins, EditMode, Tool, ToolResult, ToolWords};
 use thumbs_proto::ToolSpec;
 
 mod agent;
@@ -21,6 +21,7 @@ mod edit_lines;
 mod files;
 mod numbered;
 mod patch;
+mod pi;
 mod search;
 mod shell;
 pub mod truncate;
@@ -37,6 +38,7 @@ pub use edit_lines::EditLines;
 pub use files::{Read, Write};
 pub use numbered::{LineStyle, NumberedRead};
 pub use patch::{ApplyPatch, patch_paths};
+pub use pi::{PiEdit, PiRead, PiWrite};
 pub use search::{Find, Grep, Ls};
 
 /// Pi's four: read, write, edit and bash.  The E1 baseline.
@@ -45,14 +47,33 @@ pub fn pi_tools() -> Vec<Arc<dyn Tool>> {
 }
 
 /// Pi's four, edit and bash behaving as `b` says, and the edit design's
-/// own read and edit tools in place of Pi's when it has them.
+/// own read and edit tools in place of Pi's when it has them.  With Pi's
+/// words, strict edit is Pi's edit; the other edit modes are designs of
+/// ours, so they keep their own words.
 pub fn pi_tools_with(b: &Builtins) -> Vec<Arc<dyn Tool>> {
+    let pi = b.text == ToolWords::Pi;
+    let read: Arc<dyn Tool> = match design::read_for(b.edit) {
+        Some(r) => r,
+        None if pi => Arc::new(PiRead),
+        None => Arc::new(Read),
+    };
+    let write: Arc<dyn Tool> = if pi {
+        Arc::new(PiWrite)
+    } else {
+        Arc::new(Write)
+    };
+    let edit: Arc<dyn Tool> = match design::edit_for(b.edit) {
+        Some(e) => e,
+        None if pi && b.edit == EditMode::Strict => Arc::new(PiEdit),
+        None => Arc::new(Edit::new(b)),
+    };
     vec![
-        design::read_for(b.edit).unwrap_or_else(|| Arc::new(Read)),
-        Arc::new(Write),
-        design::edit_for(b.edit).unwrap_or_else(|| Arc::new(Edit::new(b))),
+        read,
+        write,
+        edit,
         Arc::new(Bash {
             output: b.bash_output,
+            text: b.text,
             ..Default::default()
         }),
     ]
@@ -211,6 +232,53 @@ mod tests {
             ["agent_spawn", "agent_list", "agent_send", "tool_put"]
         );
         assert_eq!(all().len(), 11);
+    }
+
+    #[test]
+    fn pi_words_change_results_not_what_the_model_reads() {
+        let specs = |b: &Builtins| {
+            pi_tools_with(b)
+                .iter()
+                .map(|t| t.spec())
+                .collect::<Vec<_>>()
+        };
+        for edit in [EditMode::Strict, EditMode::Lenient, EditMode::Lines] {
+            let thumbs = Builtins {
+                edit,
+                ..Default::default()
+            };
+            let pi = Builtins {
+                text: ToolWords::Pi,
+                ..thumbs.clone()
+            };
+            assert_eq!(specs(&thumbs), specs(&pi), "{edit:?}");
+        }
+    }
+
+    #[tokio::test]
+    async fn pi_words_pick_pis_tools_except_for_our_edit_designs() {
+        let d = tempfile::tempdir().unwrap();
+        let pi_says = |edit: EditMode| {
+            let b = Builtins {
+                edit,
+                text: ToolWords::Pi,
+                ..Default::default()
+            };
+            let tools = pi_tools_with(&b);
+            let cx = testing::cx(d.path());
+            async move {
+                let mut said = Vec::new();
+                for t in tools {
+                    let r = t.call(cx.clone(), json!({})).await;
+                    // Only Pi's validator words it this way.
+                    said.push(r.content.contains(": missing\n"));
+                }
+                said
+            }
+        };
+        assert_eq!(pi_says(EditMode::Strict).await, [true; 4]);
+        assert_eq!(pi_says(EditMode::Lenient).await, [true, true, false, true]);
+        assert_eq!(pi_says(EditMode::Lines).await, [false, true, false, true]);
     }
 
     #[test]

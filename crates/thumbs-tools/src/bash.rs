@@ -6,7 +6,7 @@ use std::time::Duration;
 
 use async_trait::async_trait;
 use serde_json::{Value, json};
-use thumbs_core::{BashOutput, Effect, Tool, ToolCx, ToolResult};
+use thumbs_core::{BashOutput, Effect, Tool, ToolCx, ToolResult, ToolWords};
 use thumbs_proto::ToolSpec;
 
 use crate::shell::{self, Ending, Spec};
@@ -19,6 +19,7 @@ use crate::{Args, builtin};
 pub struct Bash {
     pub default_timeout: Option<Duration>,
     pub output: BashOutput,
+    pub text: ToolWords,
 }
 
 #[async_trait]
@@ -50,7 +51,11 @@ impl Tool for Bash {
     }
 
     async fn call(&self, cx: ToolCx, input: Value) -> ToolResult {
-        match self.run(&cx, input).await {
+        let r = match self.text {
+            ToolWords::Thumbs => self.run(&cx, input).await,
+            ToolWords::Pi => self.run_pi(&cx, input).await,
+        };
+        match r {
             Ok(r) => r,
             Err(e) => ToolResult::err(e),
         }
@@ -77,6 +82,7 @@ impl Bash {
             timeout,
             env: vec![("THUMBS_SESSION", cx.session.clone())],
             output: self.output,
+            pi: false,
         };
         let run = shell::run(spec, &cx.cancel).await?;
         let rendered = run.out.render();
@@ -100,6 +106,70 @@ impl Bash {
             Ending::TimedOut => ToolResult::err(with(format!(
                 "Command timed out after {} seconds",
                 timeout.map_or(0.0, |t| t.as_secs_f64())
+            ))),
+            Ending::Cancelled => return Ok(ToolResult::err(with("Command aborted".into()))),
+        }
+        .with(Effect::Ran))
+    }
+
+    /// Pi's bash: its argument checks, and the output as it came, trailing
+    /// newlines and all, with any status after a blank line.  A failed
+    /// command with no output still says "(no output)" first, as Pi's does.
+    async fn run_pi(&self, cx: &ToolCx, input: Value) -> Result<ToolResult, String> {
+        let v = crate::pi::validate("bash", &crate::pi::BASH_ARGS, input)?;
+        let command = v["command"].as_str().unwrap_or_default();
+        let secs = v.get("timeout").and_then(Value::as_f64);
+        let timeout = match secs {
+            None => self.default_timeout,
+            Some(t) if !t.is_finite() || t <= 0.0 => {
+                return Err("Invalid timeout: must be a finite number of seconds".into());
+            }
+            Some(t) if t * 1000.0 > 2_147_483_647.0 => {
+                return Err("Invalid timeout: maximum is 2147483.647 seconds".into());
+            }
+            Some(t) => Some(Duration::from_secs_f64(t)),
+        };
+        if cx.cancel.is_cancelled() {
+            return Err("Command aborted".into());
+        }
+        if !cx.cwd.exists() {
+            return Err(format!(
+                "Working directory does not exist: {}\nCannot execute bash commands.",
+                cx.cwd.display()
+            ));
+        }
+        let spec = Spec {
+            command,
+            cwd: &cx.cwd,
+            stdin: None,
+            merge_stderr: true,
+            timeout,
+            env: vec![("THUMBS_SESSION", cx.session.clone())],
+            output: self.output,
+            pi: true,
+        };
+        let run = shell::run(spec, &cx.cancel).await?;
+        let text = run.out.render();
+        let with = |status: String| {
+            if text.is_empty() {
+                status
+            } else {
+                format!("{text}\n\n{status}")
+            }
+        };
+        let shown = if text.is_empty() {
+            "(no output)"
+        } else {
+            text.as_str()
+        };
+        Ok(match run.ending {
+            Ending::Exited(0) => ToolResult::ok(shown.to_string()),
+            Ending::Exited(code) => {
+                ToolResult::err(format!("{shown}\n\nCommand exited with code {code}"))
+            }
+            Ending::TimedOut => ToolResult::err(with(format!(
+                "Command timed out after {} seconds",
+                crate::pi::js_num(secs.or(timeout.map(|t| t.as_secs_f64())).unwrap_or(0.0))
             ))),
             Ending::Cancelled => return Ok(ToolResult::err(with("Command aborted".into()))),
         }
@@ -276,6 +346,68 @@ mod tests {
         );
         let path = r.content.rsplit("Full output: ").next().unwrap();
         std::fs::remove_file(path.split(']').next().unwrap()).unwrap();
+    }
+
+    fn pi() -> Bash {
+        Bash {
+            output: BashOutput::Tail,
+            text: ToolWords::Pi,
+            ..Default::default()
+        }
+    }
+
+    #[tokio::test]
+    async fn pi_words_keep_trailing_newlines_and_say_no_output() {
+        let d = tempfile::tempdir().unwrap();
+        std::fs::write(d.path().join("a"), "").unwrap();
+        let r = pi().call(cx(d.path()), json!({"command": "ls"})).await;
+        assert_eq!((r.ok, r.content.as_str()), (true, "a\n"));
+        let r = pi()
+            .call(cx(d.path()), json!({"command": "printf 'x\\n\\n'; exit 1"}))
+            .await;
+        assert_eq!(r.content, "x\n\n\n\nCommand exited with code 1");
+        let r = pi().call(cx(d.path()), json!({"command": "exit 2"})).await;
+        assert_eq!(r.content, "(no output)\n\nCommand exited with code 2");
+        assert_eq!(r.effect, Effect::Ran);
+        let r = pi().call(cx(d.path()), json!({"command": "true"})).await;
+        assert_eq!((r.ok, r.content.as_str()), (true, "(no output)"));
+        let r = pi()
+            .call(
+                cx(d.path()),
+                json!({"command": "echo a; sleep 5", "timeout": "0.3"}),
+            )
+            .await;
+        assert_eq!(r.content, "a\n\n\nCommand timed out after 0.3 seconds");
+    }
+
+    #[tokio::test]
+    async fn pi_words_check_arguments_as_pi_does() {
+        let d = tempfile::tempdir().unwrap();
+        let r = pi().call(cx(d.path()), json!({"timeout": 1})).await;
+        assert_eq!(
+            r.content,
+            "Validation failed for tool \"bash\":\n  - command: missing\n\nReceived arguments:\n{\n  \"timeout\": 1\n}"
+        );
+        assert_eq!(r.effect, Effect::None);
+        let r = pi()
+            .call(cx(d.path()), json!({"command": "true", "timeout": 0}))
+            .await;
+        assert_eq!(
+            r.content,
+            "Invalid timeout: must be a finite number of seconds"
+        );
+        let r = pi()
+            .call(cx(d.path()), json!({"command": "true", "timeout": 3e6}))
+            .await;
+        assert_eq!(r.content, "Invalid timeout: maximum is 2147483.647 seconds");
+        let r = pi()
+            .call(cx(&d.path().join("gone")), json!({"command": "true"}))
+            .await;
+        assert!(
+            r.content.ends_with("gone\nCannot execute bash commands."),
+            "{}",
+            r.content
+        );
     }
 
     #[tokio::test]

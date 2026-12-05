@@ -9,7 +9,7 @@ use async_trait::async_trait;
 use serde_json::{Value, json};
 use thumbs_core::{
     ChatRequest, ChatResponse, Effect, Model, ModelFactory, Node, NodeOptions, Role, SessionConfig,
-    Tool, ToolCall, ToolCx, ToolResult, Usage,
+    Tool, ToolCall, ToolCx, ToolResult, ToolWords, Usage,
 };
 use thumbs_proto::{ClientMsg, Event, EventKind, ServerMsg, ToolSource, ToolSpec};
 
@@ -195,6 +195,15 @@ fn node_with(
     models: Vec<Arc<FakeModel>>,
     tools: Vec<Arc<dyn Tool>>,
 ) -> (Arc<Node>, PathBuf) {
+    node_configured(name, models, tools, |_| {})
+}
+
+fn node_configured(
+    name: &str,
+    models: Vec<Arc<FakeModel>>,
+    tools: Vec<Arc<dyn Tool>>,
+    configure: impl FnOnce(&mut SessionConfig),
+) -> (Arc<Node>, PathBuf) {
     let trace_dir = temp_dir(name);
     let by_name: HashMap<String, Arc<FakeModel>> =
         models.iter().map(|m| (m.name.clone(), m.clone())).collect();
@@ -206,6 +215,7 @@ fn node_with(
     });
     let mut defaults = SessionConfig::default();
     defaults.model.model = models[0].name.clone();
+    configure(&mut defaults);
     let cwd = temp_dir("cwd");
     std::fs::create_dir_all(&cwd).unwrap();
     let node = Node::new(NodeOptions {
@@ -250,6 +260,45 @@ fn tool_messages(req: &ChatRequest) -> Vec<String> {
         .filter(|m| m.role == Role::Tool)
         .map(|m| m.content.clone())
         .collect()
+}
+
+#[tokio::test]
+async fn pi_words_reach_calls_that_never_get_to_a_tool() {
+    let model = FakeModel::new(
+        "fake",
+        vec![
+            Reply::Calls(vec![
+                ("echo", "{\"text\":\"a\nb\\q\"}".into()),
+                ("echo", "[1]".into()),
+                ("echo", "{nope".into()),
+                ("grep", "{nope".into()),
+            ]),
+            Reply::Text("done"),
+        ],
+    );
+    let (node, _) = node_configured("piwords", vec![model.clone()], vec![], |c| {
+        c.builtins.text = ToolWords::Pi;
+        c.error_prefix = false;
+    });
+    node.register(echo("echo", "echoes"));
+    let s = node.open_session(Some("p1".into()), None, None).unwrap();
+    node.run_turn(&s, "go").await.unwrap();
+    let results = tool_messages(&model.requests()[1]);
+    assert_eq!(results[0], r#"echo {"text":"a\nb\\q"}"#, "repaired and run");
+    assert_eq!(
+        results[1],
+        "Invalid arguments for tool \"echo\": Tool arguments must be a JSON object\n\nReceived arguments:\n[1]"
+    );
+    assert!(
+        results[2].starts_with("Invalid arguments for tool \"echo\": ")
+            && results[2].ends_with("\n\nReceived arguments:\n{nope"),
+        "{}",
+        results[2]
+    );
+    assert_eq!(
+        results[3], "Tool grep not found",
+        "looked up before parsing"
+    );
 }
 
 #[tokio::test]

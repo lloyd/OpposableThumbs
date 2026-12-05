@@ -36,24 +36,31 @@ pub enum Ending {
 /// start and the last few caps' worth, with everything also in a file.
 pub struct Output {
     mode: BashOutput,
+    /// `builtins.text = "pi"`: Pi's words and temp file names in the note.
+    pi: bool,
     head: Vec<u8>,
     kept: Vec<u8>,
     total: usize,
     newlines: usize,
     last: Option<u8>,
+    /// Bytes since the last newline, over the whole stream, not just what
+    /// `kept` still holds: Pi sizes a cut last line by all of it.
+    open_line: usize,
     file: Option<(PathBuf, File)>,
     spill_error: Option<String>,
 }
 
 impl Output {
-    fn new(mode: BashOutput) -> Self {
+    fn new(mode: BashOutput, pi: bool) -> Self {
         Output {
             mode,
+            pi,
             head: Vec::new(),
             kept: Vec::new(),
             total: 0,
             newlines: 0,
             last: None,
+            open_line: 0,
             file: None,
             spill_error: None,
         }
@@ -69,8 +76,12 @@ impl Output {
         self.total += chunk.len();
         self.newlines += chunk.iter().filter(|&&b| b == b'\n').count();
         self.last = chunk.last().copied();
+        self.open_line = match chunk.iter().rposition(|&b| b == b'\n') {
+            Some(i) => chunk.len() - i - 1,
+            None => self.open_line + chunk.len(),
+        };
         if self.total > self.shown_at_most() && self.file.is_none() && self.spill_error.is_none() {
-            match spill_file() {
+            match spill_file(self.pi) {
                 Ok((path, mut f)) => match f.write_all(&self.kept) {
                     Ok(()) => self.file = Some((path, f)),
                     Err(e) => self.spill_error = Some(e.to_string()),
@@ -113,7 +124,8 @@ impl Output {
             (None, Some(e)) => format!("Could not save the full output: {e}"),
             // Cut while still small, so `kept` is all of it.
             (None, None) => {
-                match spill_file().and_then(|(p, mut f)| f.write_all(&self.kept).map(|()| p)) {
+                match spill_file(self.pi).and_then(|(p, mut f)| f.write_all(&self.kept).map(|()| p))
+                {
                     Ok(p) => format!("Full output: {}", p.display()),
                     Err(e) => format!("Could not save the full output: {e}"),
                 }
@@ -179,39 +191,54 @@ impl Output {
         let rest = self.rest();
         let total = self.total_lines();
         let start = total + 1 - t.output_lines.min(total);
+        let size = if self.pi {
+            crate::pi::size
+        } else {
+            truncate::size
+        };
         let note = if t.last_line_partial {
-            let line = text
-                .trim_end_matches('\n')
-                .rsplit('\n')
-                .next()
-                .unwrap_or("");
+            // Pi sizes the line still open when output stopped, which is
+            // nothing at all when the output ends in a newline.
+            let line = if self.pi {
+                self.open_line
+            } else {
+                text.trim_end_matches('\n')
+                    .rsplit('\n')
+                    .next()
+                    .unwrap_or("")
+                    .len()
+            };
             format!(
                 "[Showing last {} of line {start} (line is {}). {rest}]",
-                truncate::size(t.output_bytes),
-                truncate::size(line.len())
+                size(t.output_bytes),
+                size(line)
             )
         } else if t.by == Some(By::Lines) {
             format!("[Showing lines {start}-{total} of {total}. {rest}]")
         } else {
             format!(
                 "[Showing lines {start}-{total} of {total} ({} limit). {rest}]",
-                truncate::size(MAX_BYTES)
+                size(MAX_BYTES)
             )
         };
         format!("{}\n\n{note}", t.content)
     }
 }
 
-fn spill_file() -> std::io::Result<(PathBuf, File)> {
+/// A new file for the whole output.  Pi names its own `pi-bash-` and 16
+/// hex digits, which a pi-equiv session copies so its notes read the same.
+fn spill_file(pi: bool) -> std::io::Result<(PathBuf, File)> {
     static N: AtomicU64 = AtomicU64::new(0);
     let nanos = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map_or(0, |d| d.as_nanos());
-    let name = format!(
-        "thumbs-bash-{}-{nanos}-{}.log",
-        std::process::id(),
-        N.fetch_add(1, Ordering::Relaxed)
-    );
+    let n = N.fetch_add(1, Ordering::Relaxed);
+    let name = if pi {
+        let mixed = (nanos as u64) ^ (u64::from(std::process::id()) << 40) ^ n.rotate_left(20);
+        format!("pi-bash-{mixed:016x}.log")
+    } else {
+        format!("thumbs-bash-{}-{nanos}-{n}.log", std::process::id())
+    };
     let path = std::env::temp_dir().join(name);
     let f = File::create(&path)?;
     Ok((path, f))
@@ -233,6 +260,8 @@ pub struct Spec<'a> {
     pub timeout: Option<Duration>,
     pub env: Vec<(&'static str, String)>,
     pub output: BashOutput,
+    /// `builtins.text = "pi"`.
+    pub pi: bool,
 }
 
 async fn read_some<R: AsyncRead + Unpin>(
@@ -289,8 +318,8 @@ pub async fn run(spec: Spec<'_>, cancel: &CancellationToken) -> Result<Run, Stri
     }
     let mut stdout = child.stdout.take();
     let mut stderr = child.stderr.take();
-    let mut out = Output::new(spec.output);
-    let mut err = Output::new(spec.output);
+    let mut out = Output::new(spec.output, spec.pi);
+    let mut err = Output::new(spec.output, spec.pi);
     let (mut b1, mut b2) = (vec![0u8; 16 * 1024], vec![0u8; 16 * 1024]);
     let deadline = spec.timeout.map(|t| Instant::now() + t);
     let mut exited: Option<(i32, Instant)> = None;
@@ -349,6 +378,7 @@ mod tests {
             timeout: None,
             env: Vec::new(),
             output: BashOutput::HeadTail,
+            pi: false,
         }
     }
 
@@ -425,6 +455,48 @@ mod tests {
             .next()
             .unwrap();
         std::fs::remove_file(path).unwrap();
+    }
+
+    /// The note after a Pi-worded cut, with the file it names removed.
+    async fn pi_note(command: &str) -> String {
+        let d = tempfile::tempdir().unwrap();
+        let mut s = spec(command, d.path());
+        s.output = BashOutput::Tail;
+        s.pi = true;
+        let text = run(s, &CancellationToken::new())
+            .await
+            .unwrap()
+            .out
+            .render();
+        let note = text.rsplit("\n\n").next().unwrap().to_string();
+        let path = note
+            .split("Full output: ")
+            .nth(1)
+            .unwrap()
+            .trim_end_matches(']');
+        std::fs::remove_file(path).unwrap();
+        note
+    }
+
+    #[tokio::test]
+    async fn pi_notes_size_the_whole_open_line_and_name_the_file_as_pi_does() {
+        let a = |n: usize| format!("head -c {n} /dev/zero | tr '\\0' a");
+        let note = pi_note(&a(60_000)).await;
+        assert!(
+            note.starts_with("[Showing last 50.0KB of line 1 (line is 58.6KB). Full output: "),
+            "{note}"
+        );
+        let name = note.rsplit('/').next().unwrap();
+        assert_eq!(name.len(), "pi-bash-.log]".len() + 16, "{name}");
+        assert!(
+            name.starts_with("pi-bash-") && name.ends_with(".log]"),
+            "{name}"
+        );
+        // Longer than thumbs keeps in memory, so only a running count has it.
+        let note = pi_note(&a(300_000)).await;
+        assert!(note.contains("(line is 293.0KB)"), "{note}");
+        let note = pi_note(&format!("{}; echo", a(60_000))).await;
+        assert!(note.contains("of line 1 (line is 0B)"), "{note}");
     }
 
     #[tokio::test]

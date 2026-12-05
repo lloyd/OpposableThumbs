@@ -17,7 +17,7 @@ pub mod trace;
 
 pub use config::{
     BashOutput, Builtins, EditMode, Guards, Loading, ModelConfig, OnLength, Reasoning, Scope,
-    SessionConfig, StartMode, ToolStart, ToolText, ToolsConfig,
+    SessionConfig, StartMode, ToolStart, ToolText, ToolWords, ToolsConfig,
 };
 pub use model::{ChatMessage, ChatRequest, ChatResponse, Model, Role, ToolCall, Usage};
 pub use node::{ModelFactory, Node, NodeOptions, PutHook, TurnSummary};
