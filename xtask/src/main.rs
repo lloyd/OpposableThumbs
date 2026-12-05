@@ -120,9 +120,9 @@ fn check(out: &mut dyn Write, quick: bool, message: Option<&str>) -> bool {
     );
     g.report(
         1,
-        "no code in other languages outside bench/",
+        "no code in other languages outside bench/, and Lua only in adapters/",
         &scan.foreign,
-        "port it to Rust in the workspace, or move a benchmark adapter into bench/",
+        "port it to Rust in the workspace, move a benchmark adapter into bench/, or an extension into adapters/",
     );
     g.report(
         21,

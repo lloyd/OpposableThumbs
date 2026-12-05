@@ -2,9 +2,9 @@
 
 ## Purpose
 
-Opposable thumbs is a tiny tool harness, in Rust, for finding out how far tool search can go.  The engine is a node that runs agent sessions, and every UI is a client of that node.  One node can drive a Mac app, a TUI, a web view, a voice loop, a watch-sized screen or nothing at all, and several of them at once.
+Opposable thumbs is an efficient, ultralight agent harness in Rust with sophisticated tool support, including extensions authored in Lua.  It exists to find out how far tool search can go.  The engine is a node that runs agent sessions, and every UI is a client of that node.  One node can drive a Mac app, a TUI, a web view, a voice loop, a watch-sized screen or nothing at all, and several of them at once.
 
-It exists because the interesting questions about agents and tools are now about scale and shape.  What happens with 30,000 tools?  With tools behind other agents?  With tools written the moment they're needed?  The harnesses we'd ask with are big, closed or built around one UI.  A harness small enough to read in an afternoon, that logs everything it does, lets us change one thing and measure what happened.
+We built it because the interesting questions about agents and tools are now about scale and shape.  What happens with 30,000 tools?  With tools behind other agents?  With tools written the moment they're needed?  The harnesses we'd ask with are big, closed or built around one UI.  A harness small enough to read in an afternoon, that logs everything it does, lets us change one thing and measure what happened.
 
 Before any experiment counts, the harness has to be good at the boring job.  With the same small local model, it should do as well as [Pi](https://github.com/badlogic/pi-mono) on a smoke set, and from there compete with Pi, Claude Code and Codex on Terminal-Bench 2.0 and Aider Polyglot.
 
@@ -15,11 +15,12 @@ These are where we're headed, not what's true today: How it works says what is.
 1. **As good as Pi at the basics.**  Same local model, same smoke tasks, a pass rate at least as good as Pi's.  This gates everything below, because an experiment on a weak harness measures the harness.
 2. **Competitive on real benches:** Terminal-Bench 2.0 and Aider Polyglot, against Pi, Claude Code and Codex.
 3. **Any UI, several at once:** headless first, then a TUI, a Mac app, a web view, a voice loop and drastically small UIs, attached to the same node at the same time when you want.
-4. **Tools from anywhere:** built in, MCP servers, WASM components, text tools and scripts, all behind one interface and editable while sessions run.
-5. **Tool search that says why,** so a searcher can find, route to or build the tool the agent needs.
-6. **Subagents** the harness can spawn, list and talk to.
-7. **Live steering:** the user and other agents talk to a session while it works, and it answers without dropping what it's doing.
-8. **Traces you can read:** step forward and back through any session, and see the patterns in its tool calls across a whole bench run.
+4. **Tools from anywhere:** built in, MCP servers, WASM components, text tools and Lua, all behind one interface and editable while sessions run.
+5. **Extensions in Lua.**  An adapter for a site or API, and the tools built on it, are Lua that a person or an agent can write, on a small set of host functions the harness owns.  The engine behind them is swappable, and no script or caller notices.
+6. **Tool search that says why,** so a searcher can find, route to or build the tool the agent needs.
+7. **Subagents** the harness can spawn, list and talk to.
+8. **Live steering:** the user and other agents talk to a session while it works, and it answers without dropping what it's doing.
+9. **Traces you can read:** step forward and back through any session, and see the patterns in its tool calls across a whole bench run.
 
 ### Experiments
 
@@ -42,7 +43,7 @@ Each rule must always hold.  Changing one is an amendment, and Lloyd rules on am
 
 ### Shape
 
-1. **The harness is Rust only.**  Engine, tools, UIs and the gate are Rust, in one Cargo workspace.  Two things can be in other languages, and neither is ever part of the harness.  A benchmark adapter in the benchmark's own language (Terminal-Bench's harness is Python) lives in `bench/`, outside the workspace, and drives `thumbs` through the CLI.  A UI in another language (a Swift shell for the Mac app) lives outside this repo and speaks the protocol.  Why: one language to build, test and read, and test glue never leaks into the core.
+1. **The harness is Rust; extensions are Lua.**  Engine, tools, UIs and the gate are Rust, in one Cargo workspace.  Three things can be in other languages, and none is ever part of the harness.  Extensions (adapters and the tools built on them) are Lua, live in `adapters/` and run only inside the script engine (rules 27 to 29).  A benchmark adapter in the benchmark's own language (Terminal-Bench's harness is Python) lives in `bench/`, outside the workspace, and drives `thumbs` through the CLI.  A UI in another language (a Swift shell for the Mac app) lives outside this repo and speaks the protocol.  Why: one language to build, test and read, and test glue never leaks into the core.
 2. **Tiny.**  The engine crate, `thumbs-core`, stays under 5,000 lines with tests excluded.  A feature that doesn't fit goes in a crate of its own, or nowhere.  Why: we can only trust an experiment on a harness we can read.
 3. **The engine never knows who's watching.**  No engine crate depends on a UI, and a UI depends on `thumbs-proto` and nothing else from the engine.  An in-process UI sends the same messages over a channel.  Why: to the node, a Mac app, a voice loop and a bench runner are the same kind of thing.
 4. **One protocol, many clients.**  Any number of clients can attach to a session at once.  They all see the same events in the same order, and any of them can send input.  A client can ask for a filtered stream, such as only messages and questions for a voice loop or a watch.  Why: a session today has a user on a laptop, the same user on a phone and an agent watching, all at once.
@@ -79,7 +80,13 @@ Each rule must always hold.  Changing one is an amendment, and Lloyd rules on am
 23. **Commit messages are in Lloyd's voice.**  `[area] lowercase imperative` titles (`[SOW <id>]` counts as the area), no em dashes, no agent attribution.  Why: one voice for everything someone reads.
 24. **Numbers come with the command that made them,** in this README, SOWs and commits.  Why: a claim about a harness is a measurement.
 25. **A new dependency says in its commit why it's worth carrying.**  Why: rule 2 is easier to keep one crate at a time.
-26. **The gate runs before every commit.**  `cargo xtask check` runs format, clippy with warnings as errors, tests, the line budget (rule 2), non-Rust code outside `bench/` (rule 1), stray docs (rule 20), TODOs (rule 21) and the commit title (rule 23).  A Claude Code hook in `.claude/settings.json` runs it, so no session can skip it.  Why: a rule an agent can break without noticing is a wish.
+26. **The gate runs before every commit.**  `cargo xtask check` runs format, clippy with warnings as errors, tests, the line budget (rule 2), non-Rust code outside `bench/` and non-Lua code in `adapters/` (rule 1), stray docs (rule 20), TODOs (rule 21) and the commit title (rule 23).  A Claude Code hook in `.claude/settings.json` runs it, so no session can skip it.  Why: a rule an agent can break without noticing is a wish.
+
+### Extensions
+
+27. **Async all the way down.**  Nothing in the harness or in a script waits by holding a thread.  A script reads as straight-line code, and every host function that does I/O yields its coroutine while the harness drives the I/O, so one node runs many scripts at once and a cancel stops any of them between two steps.  Work that outlives a call is a job (rule 12): a poll, a subscription, a long-running export.  The harness owns its timer or connection, and the extension supplies handlers.  Each tick or delivery runs as a fresh, budgeted script, and what it finds arrives in the session's inbox as a message.  Why: an agent's tools wait on networks, people and other agents, and a harness that blocks on any of them can't answer while it waits.
+28. **Scripts never hold a secret.**  The harness owns the network, credentials and policy.  It adds auth to a request the way the adapter's manifest says, sends requests only to hosts the manifest names, and strips credentials from everything a script, a trace or a fixture can see.  Why: a script is code an agent may have just written.
+29. **Every script runs on a budget, and its trace says what it did.**  Instructions, wall time, memory and requests are capped, and running out ends the run with a typed error.  Each request, store write and log line a script makes is an event under the call that ran it (rules 7 and 14).  Big bodies go to the blob store.  Why: a script is a loop the model wrote, and "what did it do?" should be as easy to answer as for any other tool.
 
 ## How it works
 

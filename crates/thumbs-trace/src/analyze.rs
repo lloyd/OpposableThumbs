@@ -1,5 +1,5 @@
 //! What a trace says: the tree, why a step happened, the calls it made, and
-//! the patterns across many sessions (rules 14 and 15, goal 8).
+//! the patterns across many sessions (rules 14 and 15, goal 9).
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fmt::Write as _;
