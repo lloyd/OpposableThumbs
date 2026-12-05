@@ -246,6 +246,16 @@ pub enum EventKind {
     AgentSpawned { name: String, session: SessionId },
     #[serde(rename = "error")]
     Error { message: String },
+    /// One thing a Lua extension's script did: an HTTP exchange, a denied
+    /// request, a store read or write, a log line, or the run's end with what
+    /// it spent (rule 29).  `what` says which; bodies go to `body`.
+    #[serde(rename = "script.step")]
+    ScriptStep {
+        what: String,
+        text: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        body: Option<BlobRef>,
+    },
     /// The harness's own test run (`[verify]`).  Not a tool call: the model
     /// never asked for it or sees it, so it stays out of every count of the
     /// model's calls.
@@ -298,6 +308,7 @@ impl EventKind {
             EventKind::JobFinished { .. } => "job.finished",
             EventKind::AgentSpawned { .. } => "agent.spawned",
             EventKind::Error { .. } => "error",
+            EventKind::ScriptStep { .. } => "script.step",
             EventKind::VerifyRan { .. } => "verify.ran",
             EventKind::FilesRestored { .. } => "files.restored",
         }
@@ -338,6 +349,9 @@ pub enum ToolSource {
     Command { command: String },
     /// A text tool answered by the session's model with this prompt.
     Prompt { prompt: String },
+    /// A Lua script run against a loaded adapter's host functions, with the
+    /// input as `args`.
+    Script { adapter: String, source: String },
 }
 
 /// Encodes one message as a single line with no trailing newline.

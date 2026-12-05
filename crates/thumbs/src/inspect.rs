@@ -179,11 +179,9 @@ pub struct ToolsArgs {
 /// Every tool a node with this config registers.
 pub async fn tools(cf: &ConfigFlags, a: ToolsArgs) -> anyhow::Result<()> {
     let settings = config::load(cf, &a.model)?;
-    let specs: Vec<_> = setup::tools(&settings)
-        .await
-        .iter()
-        .map(|t| t.spec())
-        .collect();
+    let mut tools = setup::tools(&settings).await;
+    tools.extend(thumbs_script::tool::tools(setup::adapters(&settings).await));
+    let specs: Vec<_> = tools.iter().map(|t| t.spec()).collect();
     if a.json {
         println!("{}", serde_json::to_string_pretty(&specs)?);
         return Ok(());

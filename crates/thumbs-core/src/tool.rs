@@ -6,7 +6,7 @@ use std::sync::Arc;
 
 use async_trait::async_trait;
 use serde_json::Value;
-use thumbs_proto::{EventKind, Seq, SessionId, SessionInfo, ToolSource, ToolSpec};
+use thumbs_proto::{BlobRef, EventKind, Seq, SessionId, SessionInfo, ToolSource, ToolSpec};
 use tokio_util::sync::CancellationToken;
 
 /// What a tool hands back to the model: text, and whether it worked.
@@ -108,4 +108,9 @@ pub trait Host: Send + Sync {
     async fn put_tool(&self, spec: ToolSpec, source: ToolSource) -> anyhow::Result<u32>;
     /// Where traces live, for tools that read them.
     fn trace_dir(&self) -> PathBuf;
+    /// Stores a big payload beside the trace (rule 14), for an event to name.
+    fn put_blob(&self, bytes: &[u8]) -> BlobRef {
+        let _ = bytes;
+        BlobRef::new()
+    }
 }

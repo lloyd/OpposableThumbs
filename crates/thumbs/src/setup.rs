@@ -38,6 +38,10 @@ pub async fn node(s: &Settings, cwd: PathBuf, main: bool) -> anyhow::Result<Arc<
     for t in tools(s).await {
         node.register(t);
     }
+    let adapters = adapters(s).await;
+    for t in thumbs_script::tool::tools(adapters.clone()) {
+        node.register(t);
+    }
     let model = s.session.model.clone();
     node.set_put_hook(Arc::new(move |mut spec, source| {
         let tool: Arc<dyn Tool> = match source {
@@ -56,6 +60,10 @@ pub async fn node(s: &Settings, cwd: PathBuf, main: bool) -> anyhow::Result<Arc<
                 }
                 prompt_tool(spec, prompt, factory(&model)?)
             }
+            ToolSource::Script { adapter, source } => {
+                thumbs_script::tool::saved(&adapters, spec, &adapter, source)
+                    .map_err(|e| anyhow::anyhow!(e))?
+            }
         };
         Ok(tool)
     }));
@@ -63,6 +71,44 @@ pub async fn node(s: &Settings, cwd: PathBuf, main: bool) -> anyhow::Result<Arc<
         node.open_main()?;
     }
     Ok(node)
+}
+
+/// Every adapter under the configured dirs, none for Pi's baseline.  One that won't load is
+/// reported and skipped, like a bad MCP server.  A name seen twice keeps
+/// the first.
+pub async fn adapters(s: &Settings) -> thumbs_script::tool::Adapters {
+    let mut out = std::collections::BTreeMap::new();
+    if s.preset == Some(Preset::Pi) {
+        return Arc::new(out);
+    }
+    let net: Arc<dyn thumbs_script::connect::Net> = match thumbs_script::net::RealNet::new() {
+        Ok(n) => Arc::new(n),
+        Err(e) => {
+            eprintln!("thumbs: no adapters: {e}");
+            return Arc::new(out);
+        }
+    };
+    for dir in &s.adapters {
+        let Ok(entries) = std::fs::read_dir(dir) else {
+            continue;
+        };
+        let mut dirs: Vec<PathBuf> = entries
+            .flatten()
+            .map(|e| e.path())
+            .filter(|p| p.join("adapter.lua").is_file())
+            .collect();
+        dirs.sort();
+        for d in dirs {
+            match thumbs_script::adapter::Adapter::load(&d, net.clone()).await {
+                Ok(a) => {
+                    out.entry(a.spec.name.clone())
+                        .or_insert_with(|| Arc::new(a));
+                }
+                Err(e) => eprintln!("thumbs: skipping adapter {e}"),
+            }
+        }
+    }
+    Arc::new(out)
 }
 
 /// The tools a preset registers.  Pi's baseline gets Pi's four and nothing
