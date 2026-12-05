@@ -87,6 +87,9 @@ PER_PROCESS = [
     (re.compile(r"\b0x[0-9a-f]{6,}\b"), "0xADDR"),
     (re.compile(r"id='\d+'"), "id='N'"),
     (re.compile(r"thumbs-[A-Za-z0-9_]{6,}"), "thumbs-T"),
+    # Cargo waiting on another task's cargo; whether it appears is timing.  The
+    # pattern eats the escaped newline after it, as the line sits in JSON text.
+    (re.compile(r" *Blocking waiting for file lock on [a-z ]+(\\n)?"), ""),
 ]
 
 

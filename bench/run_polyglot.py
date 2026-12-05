@@ -228,6 +228,9 @@ class Exercise:
         # macOS temp dirs show up under /private too, depending on who prints them.
         for path in sorted({os.path.realpath(workdir), workdir}, key=len, reverse=True):
             out = out.replace(path + "/", "").replace(path, ".")
+        # Cargo prints this while another task's cargo holds the shared package cache,
+        # so whether it shows up depends on which tasks happen to run together.
+        out = "\n".join(l for l in out.splitlines() if "Blocking waiting for file lock" not in l)
         clipped = clip(out)
         return ok, clipped, time.monotonic() - started, result
 
