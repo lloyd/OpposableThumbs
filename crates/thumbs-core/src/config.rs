@@ -238,6 +238,14 @@ pub enum EditMode {
     /// Pi's behaviour: the call must fit the schema, matching is exact or
     /// Pi's fuzzy match, and errors are Pi's.
     Strict,
+    /// `edit_lines` replaces a numbered line range, and `read` numbers
+    /// lines, so the model never quotes the text it changes.
+    Lines,
+    /// `edit_anchor` replaces lines named by number and a short hash of
+    /// their text, which `read` shows, so a stale view is caught.
+    Anchor,
+    /// `apply_patch` takes a unified diff and matches its context loosely.
+    Patch,
 }
 
 #[derive(Serialize, Deserialize, Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -373,6 +381,14 @@ mod tests {
             d.merged(Some(&json!({"builtins": {"edit": "loose"}})))
                 .is_err()
         );
+        for (name, mode) in [
+            ("lines", EditMode::Lines),
+            ("anchor", EditMode::Anchor),
+            ("patch", EditMode::Patch),
+        ] {
+            let c = d.merged(Some(&json!({"builtins": {"edit": name}})));
+            assert_eq!(c.unwrap().builtins.edit, mode);
+        }
     }
 
     #[test]
