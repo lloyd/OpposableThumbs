@@ -1,0 +1,18 @@
+# The thumbs config for the Polyglot races in the README ("Where it stands against Pi").
+# Everything not set here is thumbs' default.  --base-url and the model name on the
+# bench's command line win over [model].
+
+# Stop rules from the step oracle: a whole-file write ends the turn with no summary
+# call, and in the retry turn two failed file-changing calls in a row end it.  Both
+# are off by default because they suit one-shot benchmark tasks, not a person at the
+# keyboard.
+end_after_write = true
+
+[model]
+kind = "openai"
+base_url = "http://127.0.0.1:8080/v1"
+model = "gemma-4-e4b"
+max_tokens = 8192
+
+[guards]
+retry_fail_stop = 2

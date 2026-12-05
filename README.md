@@ -217,25 +217,25 @@ The history before a point stays as recorded, earlier tool calls included, so a 
 
 ### Where it stands against Pi
 
-gemma-4-e4b (Q4_K_M) on llama-server, the 25-task Aider Polyglot subset in `bench/polyglot_subset.txt`, two attempts per task, two runs of each harness side by side at 4 tasks each, default sampling.  thumbs runs with its defaults and `max_tokens = 8192`; Pi 1.8.0 with its own.
+gemma-4-e4b (Q4_K_M) on llama-server, the 25-task Aider Polyglot subset in `bench/polyglot_subset.txt`, two attempts per task, two runs of each harness side by side at 3 tasks each, default sampling.  thumbs runs with `bench/polyglot.toml`: its defaults plus the two stop rules that are off by default (`end_after_write`, `guards.retry_fail_stop = 2`) and `max_tokens = 8192`.  Pi 1.8.0 runs with its own.
 
 | | Pi | thumbs |
 |---|---|---|
-| mean share of tests passed | 0.098 | **0.277** |
-| total tokens | 2.63M | **2.34M** |
-| median CPU seconds per task | 12.1 | **0.25** |
-| peak RSS | 234 MB | **150 MB** |
-| total output tokens | **360k** | 384k |
-| median requests per task | **6** | 7.5 |
-| total wall time | **12,371 s** | 13,362 s |
+| mean share of tests passed | 0.149 | **0.240** |
+| total output tokens | 375k | **356k** |
+| total tokens | 2.68M | **1.64M** |
+| median requests per task | 6.5 | **5.5** |
+| total wall time | 12,448 s | **11,708 s** |
+| median CPU seconds per task | 11.6 | **0.21** |
+| peak RSS | 229 MB | **120 MB** |
 
-thumbs passes almost three times as many tests and loses on requests, output tokens and wall time by 7 to 17%.  Its extra requests are mostly work Pi doesn't do: 78 successful edits to Pi's 29 and 38 writes to 6, while Pi ends a turn after most of its 106 failed edits.  Neither harness fully solves a task on this model.
+thumbs comes out ahead on all seven in this race.  The share of tests passed (paired 90% interval +0.003 to +0.180) and total tokens (-39%) are clear.  Output tokens, requests and wall time are ahead too, but their intervals include zero, and the race hasn't been repeated yet.  Peak RSS counts the agent's child processes; thumbs itself sits near 9 MB per run.  Neither harness fully solves a task on this model.
 
 ```sh
 llama-server -m gemma-4-e4b-it-q4_k_m.gguf --jinja --special -c 262144 -np 8 --port 8080 --alias gemma-4-e4b
-python3 bench/run_polyglot.py run --agent pi --pi-bin <pi> --subset bench/polyglot_subset.txt --repeat 2 --jobs 4
-python3 bench/run_polyglot.py run --agent ot --thumbs-bin target/release/thumbs --thumbs-config <file with [model] max_tokens = 8192> \
-  --subset bench/polyglot_subset.txt --repeat 2 --jobs 4
+python3 bench/run_polyglot.py run --agent pi --pi-bin <pi> --subset bench/polyglot_subset.txt --repeat 2 --jobs 3
+python3 bench/run_polyglot.py run --agent ot --thumbs-bin target/release/thumbs --thumbs-config bench/polyglot.toml \
+  --subset bench/polyglot_subset.txt --repeat 2 --jobs 3
 python3 bench/run_polyglot.py compare <pi run dir> <thumbs run dir>
 ```
 
