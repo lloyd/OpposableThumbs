@@ -85,7 +85,9 @@ pub struct Picker {
     pub selected: usize,
 }
 
+/// Lives for one keypress, so its size doesn't matter.
 #[derive(Clone, Debug, PartialEq)]
+#[allow(clippy::large_enum_variant)]
 pub enum Action {
     Send(ClientMsg),
     Quit,
@@ -389,6 +391,9 @@ impl App {
                 false,
             ),
             EventKind::Error { message } => self.note(message, true),
+            EventKind::ScriptStep { what, text, .. } => {
+                self.note(format!("{what} · {text}"), false)
+            }
         }
     }
 

@@ -105,6 +105,7 @@ pub type Sink = Arc<dyn Fn(Event) + Send + Sync>;
 pub type Clock = Arc<dyn Fn() -> i64 + Send + Sync>;
 
 /// The host functions for one adapter.
+#[derive(Clone)]
 pub struct Connect {
     pub manifest: Manifest,
     pub net: Arc<dyn Net>,

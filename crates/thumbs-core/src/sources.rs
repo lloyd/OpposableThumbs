@@ -194,5 +194,8 @@ pub fn default_put(
             }
             Ok(prompt_tool(spec, prompt, model()?))
         }
+        ToolSource::Script { adapter, .. } => {
+            anyhow::bail!("no adapter {adapter} is loaded on this node")
+        }
     }
 }

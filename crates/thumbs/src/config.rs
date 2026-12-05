@@ -68,6 +68,8 @@ pub struct Settings {
     pub preset: Option<Preset>,
     pub mcp: Vec<McpServerConfig>,
     pub trace_dir: PathBuf,
+    /// Adapter dirs: each subdir of each holds one adapter (rule 27).
+    pub adapters: Vec<PathBuf>,
 }
 
 fn home() -> PathBuf {
@@ -174,6 +176,19 @@ pub fn resolve(
         (None, Some(_)) => bail!("trace_dir must be a string"),
         (None, None) => home().join(".thumbs/traces"),
     };
+    let mut adapters = vec![home().join(".thumbs/adapters")];
+    match table.remove("adapters") {
+        Some(Value::Array(a)) => {
+            for v in a {
+                let Value::String(p) = v else {
+                    bail!("adapters must be a list of paths")
+                };
+                adapters.push(dir.join(expand(Path::new(&p))));
+            }
+        }
+        Some(_) => bail!("adapters must be a list of paths"),
+        None => {}
+    }
     let mut preset = None;
     if let Some(Value::Table(tools)) = table.get_mut("tools")
         && tools.get("start").and_then(Value::as_str) == Some("pi")
@@ -216,6 +231,7 @@ pub fn resolve(
         preset,
         mcp,
         trace_dir,
+        adapters,
     })
 }
 

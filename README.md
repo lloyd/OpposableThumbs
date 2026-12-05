@@ -206,6 +206,24 @@ Exit 0 from the verify command ends the turn, and a timeout scores 0.  A cancel 
 
 Pi's prompt and tool text aren't ours to commit, so `python3 bench/pi_profile.py` pulls them out of a Pi session into `~/dev/ot-bench/pi-profile/`, and `bench/run_polyglot.py run --agent ot --thumbs-config FILE` runs one ablation into `runs/ot-<file name>-<timestamp>`.
 
+### Adapters
+
+An adapter is a directory: `adapter.lua` returns its manifest, and `tools/<name>.lua` holds each saved tool.  The node loads every adapter under `~/.thumbs/adapters/` and under each path in `adapters = ["..."]` in the config; one that won't load is reported and skipped.  `adapters/demo` is a synthetic one:
+
+```lua
+return {
+  name = "demo",
+  hosts = {"api.example.com"},                -- the only hosts its scripts can reach
+  base_url = "https://api.example.com",
+  operations = {                              -- one tool each: demo_events {team, from, to}
+    events = {path = "/teams/{team}/events", query = {"from", "to"}, description = "..."},
+  },
+  tools = {next_events = {description = "...", input = {type = "object"}}},  -- tools/next_events.lua
+}
+```
+
+Operations and saved tools are registry tools named `<adapter>_<name>`, with the manifest's hosts as their domains, so `tool_search` finds them like any other.  `run {connection, source, args}` runs a script the model writes against any loaded adapter, and `tools.put` with the source `{"type": "script", "adapter": "demo", "source": "..."}` saves one as a tool.  Each request, store write and log line is a `script.step` event under the call, with bodies in blobs, and the last step says what the run used.  `thumbs tools` lists them all.
+
 ### Traces
 
 Every session writes `~/.thumbs/traces/<session>.jsonl`, with payloads in `blobs/`.  `thumbs trace ls | show | why | calls | stats | search | html` reads them, and a running node serves the pages at `/traces`.  The page for a session has a timeline of every model and tool call, each turn's cost, prompt cache use per call, the tool sequence, the conversation and the causal tree.  The agent reads its own traces with `trace_list`, `trace_search`, `trace_show`, `trace_why` and `trace_stats`.
