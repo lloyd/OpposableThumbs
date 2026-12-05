@@ -335,8 +335,6 @@ system_prompt_file = "system.txt"
 tool_text_file = "tools.json"
 tool_order = ["read", "bash"]
 error_prefix = false
-reasoning = "keep"
-on_length = "end"
 
 [tool_text.read]
 description = "from the config"
@@ -344,16 +342,10 @@ description = "from the config"
 [guards]
 repeats = false
 stuck_after = 0
-stuck_after_fail = 0
-streak_idle_stuck = 0
-exit_code_streak = true
 
 [builtins]
 edit = "strict"
 bash_output = "tail"
-edit_applied = false
-edit_aliases = false
-edit_context = false
 "#;
         let path = d.join("ablation.toml");
         std::fs::write(&path, toml).unwrap();
@@ -380,13 +372,6 @@ edit_context = false
         assert_eq!((s.guards.stuck_after, s.guards.streak_stuck), (0, 6));
         assert_eq!(s.builtins.edit, thumbs_core::EditMode::Strict);
         assert_eq!(s.builtins.bash_output, thumbs_core::BashOutput::Tail);
-        assert_eq!(s.reasoning, thumbs_core::Reasoning::Keep);
-        assert_eq!(s.on_length, thumbs_core::OnLength::End);
-        let g = &s.guards;
-        assert_eq!((g.stuck_after_fail, g.streak_idle_stuck), (0, 0));
-        assert!(g.exit_code_streak);
-        let b = &s.builtins;
-        assert!(!b.edit_applied && !b.edit_aliases && !b.edit_context);
         let missing = settings(
             "system_prompt_file = \"nope.txt\"",
             None,

@@ -1,10 +1,12 @@
 //! `thumbs`: the binary that wires the crates together.  `node` serves
-//! clients, `run` is one headless turn, `attach` is a line client, and
-//! `trace`, `tools` and `mcp` look at what's there.
+//! clients, `run` is one headless turn, `attach` is a line client,
+//! `trace`, `tools` and `mcp` look at what's there, and `replay` tries
+//! tool designs at recorded decision points.
 
 mod attach;
 mod config;
 mod inspect;
+mod replay;
 mod run;
 mod serve;
 mod setup;
@@ -44,6 +46,10 @@ enum Cmd {
     /// MCP servers from the config
     #[command(subcommand)]
     Mcp(inspect::McpCmd),
+    /// The tool design bench: asks the model again at recorded decision
+    /// points with another prompt and tool set, and scores the calls
+    #[command(subcommand)]
+    Replay(replay::ReplayCmd),
 }
 
 #[tokio::main]
@@ -60,6 +66,9 @@ async fn main() -> ExitCode {
             .map(|()| ExitCode::SUCCESS),
         Cmd::Trace(c) => inspect::trace(&cli.config, c).map(|()| ExitCode::SUCCESS),
         Cmd::Mcp(c) => inspect::mcp(&cli.config, c)
+            .await
+            .map(|()| ExitCode::SUCCESS),
+        Cmd::Replay(c) => replay::replay(&cli.config, c)
             .await
             .map(|()| ExitCode::SUCCESS),
     };

@@ -24,11 +24,6 @@ pub struct SessionConfig {
     pub guards: Guards,
     /// Starts a failed tool's result with `error: `.  Pi sends the text alone.
     pub error_prefix: bool,
-    /// Whether an assistant turn's reasoning goes back to the model.
-    pub reasoning: Reasoning,
-    /// What happens when a reply hits the output limit with no tool call
-    /// and no text.
-    pub on_length: OnLength,
     pub builtins: Builtins,
     pub max_steps: u32,
     /// A tool still running after this long hands the model a job handle and
@@ -48,8 +43,6 @@ impl Default for SessionConfig {
             tool_order: Vec::new(),
             guards: Guards::default(),
             error_prefix: true,
-            reasoning: Reasoning::Turn,
-            on_length: OnLength::Nudge,
             builtins: Builtins::default(),
             max_steps: 50,
             job_after_ms: 120_000,
@@ -79,38 +72,6 @@ fn merge(base: &mut Value, over: &Value) {
         }
         (b, o) => *b = o.clone(),
     }
-}
-
-/// Which reasoning goes back to the model with its assistant turns.
-#[derive(Serialize, Deserialize, Clone, Copy, Debug, Default, PartialEq, Eq)]
-#[serde(rename_all = "snake_case")]
-pub enum Reasoning {
-    /// Never: every call plans again from the transcript alone.
-    Drop,
-    /// Since the turn began: about what Gemma 4's template renders unless
-    /// told to preserve thinking, so the model sees what it was trained on,
-    /// and old turns' thinking doesn't fill the context.  The cost is the
-    /// prompt cache at each new turn: a server that rendered the last turn's
-    /// thinking (llama.cpp does by default) reads that turn in again.
-    #[default]
-    Turn,
-    /// Always, as Pi does.  The chat template decides what it renders:
-    /// llama.cpp asks templates to preserve thinking unless started with
-    /// `--no-reasoning-preserve`.
-    Keep,
-}
-
-/// What happens when a reply spends all of `max_tokens` thinking, with no
-/// text and no tool call.  A small model can think through its whole budget
-/// and never act, and ending the turn then throws the turn away.
-#[derive(Serialize, Deserialize, Clone, Copy, Debug, Default, PartialEq, Eq)]
-#[serde(rename_all = "snake_case")]
-pub enum OnLength {
-    /// The turn ends, as Pi's does.
-    End,
-    /// Once a turn, the model is told to act now and called again.
-    #[default]
-    Nudge,
 }
 
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
@@ -167,19 +128,8 @@ pub struct Guards {
     pub streak_note: u32,
     /// Times one call may come back the same before the turn ends "stuck".
     pub stuck_after: u32,
-    /// The same, for a call that failed the same way each time with no file
-    /// changed between.  Benches show no recovery once a failed call is
-    /// repeated word for word.
-    pub stuck_after_fail: u32,
     /// Failures in a row of one tool before the turn ends "stuck".
     pub streak_stuck: u32,
-    /// Failures in a row of one tool before the turn ends "stuck" when no
-    /// file changed since the first of them: the model is going nowhere.
-    /// Any command that ran counts as a change, since it may have been one.
-    pub streak_idle_stuck: u32,
-    /// Whether a command that ran and exited nonzero counts as a failure in
-    /// a streak.  A failing test run between edits is progress, not a loop.
-    pub exit_code_streak: bool,
 }
 
 impl Default for Guards {
@@ -188,44 +138,18 @@ impl Default for Guards {
             repeats: true,
             streak_note: 3,
             stuck_after: 3,
-            stuck_after_fail: 2,
             streak_stuck: 6,
-            streak_idle_stuck: 4,
-            exit_code_streak: false,
         }
     }
 }
 
 /// How the built-in tools behave.  Read when the node registers its tools,
 /// so it's the node's defaults that count, not a session's overrides.
-#[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
+#[derive(Serialize, Deserialize, Clone, Debug, Default, PartialEq)]
 #[serde(default)]
 pub struct Builtins {
     pub edit: EditMode,
     pub bash_output: BashOutput,
-    /// An edit whose newText (whole lines, two or more) is in the file once
-    /// and whose oldText isn't, or is only inside that newText, succeeds
-    /// saying so.  Small models resend an edit that already landed.
-    pub edit_applied: bool,
-    /// In lenient mode, more names for path, oldText and newText, mixed
-    /// freely (`input_file`, `file_path`, `search`, `output_text` and so on).
-    pub edit_aliases: bool,
-    /// Edit errors show the file with line numbers: all of a small file or
-    /// the nearest region when oldText isn't found, and the lines around
-    /// each place when it matches more than one.
-    pub edit_context: bool,
-}
-
-impl Default for Builtins {
-    fn default() -> Self {
-        Builtins {
-            edit: EditMode::default(),
-            bash_output: BashOutput::default(),
-            edit_applied: true,
-            edit_aliases: true,
-            edit_context: true,
-        }
-    }
 }
 
 #[derive(Serialize, Deserialize, Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -238,6 +162,14 @@ pub enum EditMode {
     /// Pi's behaviour: the call must fit the schema, matching is exact or
     /// Pi's fuzzy match, and errors are Pi's.
     Strict,
+    /// `edit_lines` replaces a numbered line range, and `read` numbers
+    /// lines, so the model never quotes the text it changes.
+    Lines,
+    /// `edit_anchor` replaces lines named by number and a short hash of
+    /// their text, which `read` shows, so a stale view is caught.
+    Anchor,
+    /// `apply_patch` takes a unified diff and matches its context loosely.
+    Patch,
 }
 
 #[derive(Serialize, Deserialize, Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -373,45 +305,14 @@ mod tests {
             d.merged(Some(&json!({"builtins": {"edit": "loose"}})))
                 .is_err()
         );
-    }
-
-    #[test]
-    fn new_switches_parse_and_turn_back_off() {
-        let d = SessionConfig::default();
-        assert_eq!(
-            (d.reasoning, d.on_length),
-            (Reasoning::Turn, OnLength::Nudge)
-        );
-        assert_eq!(
-            (d.guards.stuck_after_fail, d.guards.streak_idle_stuck),
-            (2, 4)
-        );
-        assert!(!d.guards.exit_code_streak);
-        let b = &d.builtins;
-        assert!(b.edit_applied && b.edit_aliases && b.edit_context);
-        let old = d
-            .merged(Some(&json!({
-                "reasoning": "drop",
-                "on_length": "end",
-                "guards": {"stuck_after_fail": 0, "streak_idle_stuck": 0, "exit_code_streak": true},
-                "builtins": {"edit_applied": false, "edit_aliases": false, "edit_context": false}
-            })))
-            .unwrap();
-        assert_eq!(
-            (old.reasoning, old.on_length),
-            (Reasoning::Drop, OnLength::End)
-        );
-        assert_eq!(
-            (old.guards.stuck_after_fail, old.guards.streak_idle_stuck),
-            (0, 0)
-        );
-        assert!(old.guards.exit_code_streak);
-        let b = &old.builtins;
-        assert!(!b.edit_applied && !b.edit_aliases && !b.edit_context);
-        let keep = d.merged(Some(&json!({"reasoning": "keep"}))).unwrap();
-        assert_eq!(keep.reasoning, Reasoning::Keep);
-        assert!(d.merged(Some(&json!({"reasoning": "all"}))).is_err());
-        assert!(d.merged(Some(&json!({"on_length": "retry"}))).is_err());
+        for (name, mode) in [
+            ("lines", EditMode::Lines),
+            ("anchor", EditMode::Anchor),
+            ("patch", EditMode::Patch),
+        ] {
+            let c = d.merged(Some(&json!({"builtins": {"edit": name}})));
+            assert_eq!(c.unwrap().builtins.edit, mode);
+        }
     }
 
     #[test]

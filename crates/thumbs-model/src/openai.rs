@@ -78,17 +78,6 @@ impl OpenAiModel {
 }
 
 fn message(m: &ChatMessage) -> Value {
-    let mut v = role_message(m);
-    // llama.cpp reads an assistant turn's thinking back from the field it
-    // streams it in, and a chat template decides what to render; Pi sends it
-    // the same way.
-    if m.role == Role::Assistant && !m.reasoning.is_empty() {
-        v["reasoning_content"] = json!(m.reasoning);
-    }
-    v
-}
-
-fn role_message(m: &ChatMessage) -> Value {
     match m.role {
         Role::System => json!({"role": "system", "content": m.content}),
         Role::User => json!({"role": "user", "content": m.content}),
@@ -125,9 +114,9 @@ fn role_message(m: &ChatMessage) -> Value {
 #[derive(Default)]
 pub(crate) struct Stream {
     pub text: String,
-    /// Reasoning stays out of the streamed text; the loop decides whether it
-    /// goes back.
-    pub reasoning: String,
+    /// Reasoning stays out of the transcript (the loop never replays it), but
+    /// its size is kept so a trace can tell thinking from silence.
+    pub reasoning_chars: usize,
     calls: BTreeMap<u64, ToolCall>,
     pub usage: Usage,
     pub finish: String,
@@ -177,16 +166,15 @@ impl Stream {
             self.text.push_str(t);
             token = true;
         }
-        // Some servers send the same thinking under both names in one delta,
-        // and doubled thinking would go back to the model.
-        if let Some(r) = ["reasoning_content", "reasoning"].iter().find_map(|key| {
-            delta
-                .get(*key)
+        for key in ["reasoning_content", "reasoning"] {
+            if let Some(r) = delta
+                .get(key)
                 .and_then(Value::as_str)
                 .filter(|r| !r.is_empty())
-        }) {
-            self.reasoning.push_str(r);
-            token = true;
+            {
+                self.reasoning_chars += r.len();
+                token = true;
+            }
         }
         for (i, tc) in delta
             .get("tool_calls")
@@ -267,7 +255,6 @@ impl Stream {
             usage: self.usage,
             finish: self.finish,
             ttft_ms,
-            reasoning: self.reasoning,
         }
     }
 }
@@ -385,64 +372,14 @@ mod tests {
     }
 
     #[test]
-    fn reasoning_is_kept_apart_from_text() {
+    fn reasoning_is_counted_but_not_text() {
         let (s, seen) = run(&[
-            r#"{"choices":[{"delta":{"reasoning_content":"let me "}}]}"#,
-            r#"{"choices":[{"delta":{"reasoning_content":"think"}}]}"#,
+            r#"{"choices":[{"delta":{"reasoning_content":"let me think"}}]}"#,
             r#"{"choices":[{"delta":{"content":"4"}}]}"#,
         ]);
         assert_eq!(s.text, "4");
         assert_eq!(seen, "4");
-        let r = s.into_response(0);
-        assert_eq!(
-            (r.text.as_str(), r.reasoning.as_str()),
-            ("4", "let me think")
-        );
-    }
-
-    #[test]
-    fn reasoning_under_both_names_counts_once() {
-        let (s, _) = run(&[
-            r#"{"choices":[{"delta":{"reasoning_content":"hm","reasoning":"hm"}}]}"#,
-            r#"{"choices":[{"delta":{"reasoning":" ok"}}]}"#,
-        ]);
-        assert_eq!(s.reasoning, "hm ok");
-    }
-
-    #[test]
-    fn assistant_reasoning_goes_back_as_reasoning_content() {
-        let m = OpenAiModel::new(&ModelSettings::default()).unwrap();
-        let call = ToolCall {
-            id: "c1".into(),
-            name: "read".into(),
-            arguments: "{}".into(),
-        };
-        let req = ChatRequest {
-            messages: vec![
-                ChatMessage {
-                    reasoning: "look first".into(),
-                    tool_calls: vec![call],
-                    ..ChatMessage::new(Role::Assistant, "")
-                },
-                ChatMessage {
-                    reasoning: "done".into(),
-                    ..ChatMessage::new(Role::Assistant, "ok")
-                },
-                ChatMessage::new(Role::Assistant, "plain"),
-                ChatMessage {
-                    reasoning: "never sent".into(),
-                    ..ChatMessage::new(Role::User, "hi")
-                },
-            ],
-            tools: vec![],
-        };
-        let b = m.body(&req);
-        assert_eq!(b["messages"][0]["reasoning_content"], "look first");
-        assert_eq!(b["messages"][0]["tool_calls"][0]["id"], "c1");
-        assert_eq!(b["messages"][1]["reasoning_content"], "done");
-        assert_eq!(b["messages"][1]["content"], "ok");
-        assert!(b["messages"][2].get("reasoning_content").is_none());
-        assert!(b["messages"][3].get("reasoning_content").is_none());
+        assert_eq!(s.reasoning_chars, "let me think".len());
     }
 
     #[test]

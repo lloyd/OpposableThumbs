@@ -4,7 +4,7 @@
 
 use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, Weak};
 use std::time::{Duration, Instant};
 
@@ -14,11 +14,11 @@ use thumbs_proto::{
 use tokio::sync::mpsc::{self, UnboundedReceiver, UnboundedSender};
 use tokio_util::sync::CancellationToken;
 
-use crate::config::{Loading, OnLength, Reasoning, Scope, SessionConfig};
+use crate::config::{Loading, Scope, SessionConfig};
 use crate::model::{ChatMessage, ChatRequest, Model, Role, ToolCall, Usage};
 use crate::node::{Check, Node};
 use crate::search::TOOL_CALL;
-use crate::tool::{Effect, ToolResult};
+use crate::tool::ToolResult;
 use crate::trace::{Blobs, TraceFile, now_rfc3339};
 
 /// Something for the session to read before its next model call.
@@ -85,23 +85,11 @@ pub(crate) struct Session {
     /// Tool name to the turn a search found it in.
     found: Mutex<HashMap<String, u64>>,
     /// Every call this turn, as name, normalized arguments and a hash of
-    /// its result: how many times each came out exactly that way, how many
-    /// of those in a row with no file changed between, and `changes` at the
-    /// last of them.
-    seen: Mutex<HashMap<CallKey, (u32, u32, u64)>>,
-    /// Failures in a row this turn, by tool, since its last success, and
-    /// `changes` when the first of them came back.
-    streak: Mutex<HashMap<String, (u32, u64)>>,
-    /// Calls that changed or may have changed files, so a guard can tell
-    /// whether anything moved since a failure.
-    changes: AtomicU64,
-    /// Where in the conversation the current turn began: `reasoning = turn`
-    /// sends back thinking from there on.
-    turn_from: AtomicUsize,
+    /// its result, and how many times each came out exactly that way.
+    seen: Mutex<HashMap<(String, String, u64), u32>>,
+    /// Failures in a row this turn, by tool, since its last success.
+    streak: Mutex<HashMap<String, u32>>,
 }
-
-/// A call as tool name, normalized arguments and a hash of its result.
-type CallKey = (String, String, u64);
 
 pub(crate) struct SessionParts {
     pub id: SessionId,
@@ -124,8 +112,6 @@ struct Tally {
     tokens_in: u64,
     tokens_out: u64,
     cached: u64,
-    /// Whether this turn already got the output-limit nudge.
-    nudged: bool,
 }
 
 impl Tally {
@@ -175,8 +161,6 @@ impl Session {
             found: Mutex::new(HashMap::new()),
             seen: Mutex::new(HashMap::new()),
             streak: Mutex::new(HashMap::new()),
-            changes: AtomicU64::new(0),
-            turn_from: AtomicUsize::new(0),
         });
         tokio::spawn(s.clone().run(node, rx, convo));
         s
@@ -317,61 +301,30 @@ impl Session {
     }
 
     /// Counts a call and its result: how many times this turn the same
-    /// call has now come back the same way, and how many of those in a row
-    /// with no file changed between.  Arguments are compared as parsed JSON,
-    /// so key order and spacing don't hide a repeat, and the result is part
-    /// of the key, so rerunning the tests after a change isn't one.
-    fn note_call(&self, call: &ToolCall, result: &ToolResult) -> (u32, u32) {
+    /// call has now come back the same way.  Arguments are compared as parsed
+    /// JSON, so key order and spacing don't hide a repeat, and the result is
+    /// part of the key, so rerunning the tests after a change isn't one.
+    fn note_call(&self, call: &ToolCall, result: &ToolResult) -> u32 {
         use std::hash::{Hash, Hasher};
         let args = serde_json::from_str::<serde_json::Value>(&call.arguments)
             .map(|v| v.to_string())
             .unwrap_or_else(|_| call.arguments.clone());
         let mut h = std::collections::hash_map::DefaultHasher::new();
         (result.ok, &result.content).hash(&mut h);
-        let changes = self.changes.load(Ordering::SeqCst);
         let mut seen = self.seen.lock().unwrap();
-        let (n, idle, at) = seen
+        let n = seen
             .entry((call.name.clone(), args, h.finish()))
-            .or_insert((0, 0, changes));
+            .or_insert(0);
         *n += 1;
-        *idle = if *at == changes { *idle + 1 } else { 1 };
-        *at = changes;
-        (*n, *idle)
+        *n
     }
 
     /// Counts a tool's failures in a row this turn; a success resets them.
-    /// Also says whether no file has changed since the streak began.
-    fn note_streak(&self, name: &str, ok: bool) -> (u32, bool) {
-        let changes = self.changes.load(Ordering::SeqCst);
+    fn note_streak(&self, name: &str, ok: bool) -> u32 {
         let mut streak = self.streak.lock().unwrap();
-        let (n, since) = streak.entry(name.to_string()).or_insert((0, changes));
-        if ok {
-            *n = 0;
-        } else {
-            if *n == 0 {
-                *since = changes;
-            }
-            *n += 1;
-        }
-        (*n, *since == changes)
-    }
-
-    /// The conversation as the model gets it, with reasoning only on the
-    /// messages `config.reasoning` sends it back with.  `Turn` counts from
-    /// where the turn began, not the last user-role message, so a steering
-    /// message, a job's result or the length nudge doesn't strip the turn's
-    /// own plan or change a prefix the server has cached.
-    fn outgoing(&self, convo: &[ChatMessage]) -> Vec<ChatMessage> {
-        let since = match self.config.reasoning {
-            Reasoning::Keep => 0,
-            Reasoning::Turn => self.turn_from.load(Ordering::SeqCst).min(convo.len()),
-            Reasoning::Drop => convo.len(),
-        };
-        let mut out = convo.to_vec();
-        for m in &mut out[..since] {
-            m.reasoning.clear();
-        }
-        out
+        let n = streak.entry(name.to_string()).or_insert(0);
+        *n = if ok { 0 } else { *n + 1 };
+        *n
     }
 
     /// Native calls go to the tool list, plus found tools when `loading = list`
@@ -415,6 +368,8 @@ impl Session {
     }
 
     /// Adds an inbox message to the conversation, tagged with its sender.
+    /// Back-to-back user messages merge, because some chat templates reject
+    /// two user turns in a row.
     fn absorb(&self, convo: &mut Vec<ChatMessage>, m: InboxMsg) {
         if let Some(t) = &m.tool
             && !self.is_loaded(t)
@@ -427,7 +382,13 @@ impl Session {
         } else {
             format!("[from {}] {}", m.from, m.text)
         };
-        push_user(convo, text);
+        match convo.last_mut() {
+            Some(last) if last.role == Role::User => {
+                last.content.push_str("\n\n");
+                last.content.push_str(&text);
+            }
+            _ => convo.push(ChatMessage::new(Role::User, text)),
+        }
     }
 
     async fn turn(
@@ -442,7 +403,6 @@ impl Session {
         self.turn.fetch_add(1, Ordering::SeqCst);
         self.seen.lock().unwrap().clear();
         self.streak.lock().unwrap().clear();
-        self.turn_from.store(convo.len(), Ordering::SeqCst);
         self.working.store(true, Ordering::SeqCst);
         let t0 = Instant::now();
         let first = pending.iter().find(|m| !m.quiet).map(|m| m.seq);
@@ -527,7 +487,7 @@ impl Session {
             }
         };
         let req = ChatRequest {
-            messages: self.outgoing(convo),
+            messages: convo.clone(),
             tools: self.request_tools(node),
         };
         let t0 = Instant::now();
@@ -613,7 +573,6 @@ impl Session {
             content: resp.text.clone(),
             tool_calls: calls.clone(),
             tool_call_id: None,
-            reasoning: resp.reasoning.clone(),
         });
         let mut last = mc;
         if !resp.text.is_empty() {
@@ -624,26 +583,6 @@ impl Session {
             };
             last = self.emit(Some(mc), msg);
         }
-        // Only a reply that is all thinking: one with text may be a long
-        // answer, cut off where the reader can still use it.
-        if calls.is_empty()
-            && resp.text.is_empty()
-            && resp.finish == "length"
-            && self.config.on_length == OnLength::Nudge
-            && !tally.nudged
-        {
-            tally.nudged = true;
-            // The thinking that ran out of room is what the nudge asks the
-            // model to cut short, so the empty reply doesn't go back.
-            convo.pop();
-            push_user(convo, LENGTH_NUDGE.into());
-            let msg = EventKind::Message {
-                role: "user".into(),
-                text: LENGTH_NUDGE.into(),
-                from: Some("thumbs".into()),
-            };
-            return Step::Again(self.emit(Some(last), msg));
-        }
         if calls.is_empty() {
             return Step::Done(last, resp.text);
         }
@@ -652,8 +591,10 @@ impl Session {
             .await;
         for (c, content) in calls.iter().zip(results) {
             convo.push(ChatMessage {
+                role: Role::Tool,
+                content,
+                tool_calls: vec![],
                 tool_call_id: Some(c.id.clone()),
-                ..ChatMessage::new(Role::Tool, content)
             });
         }
         match stop {
@@ -734,30 +675,16 @@ impl Session {
         } else {
             ""
         };
-        let mut stuck = None;
+        let mut stuck = false;
         let mut jobs = HashMap::new();
         let mut out = Vec::with_capacity(calls.len());
         for (i, r) in results.into_iter().enumerate() {
             out.push(match r {
                 Some(r) => {
                     let name = &calls[i].name;
-                    let (n, idle_n) = self.note_call(&calls[i], &r);
-                    // A command can change files too, and a guard that missed
-                    // that would stop a turn that is getting somewhere.
-                    if r.effect != Effect::None {
-                        self.changes.fetch_add(1, Ordering::SeqCst);
-                    }
-                    let fine = r.ok || (r.effect == Effect::Ran && !g.exit_code_streak);
-                    let (streak, idle) = self.note_streak(name, fine);
-                    // The guard that fired goes in the turn's end reason, by
-                    // its config key, so an ablation can count each one.
-                    let fired = [
-                        (reached(n, g.stuck_after), "stuck: stuck_after"),
-                        (!fine && reached(idle_n, g.stuck_after_fail), "stuck: stuck_after_fail"),
-                        (reached(streak, g.streak_stuck), "stuck: streak_stuck"),
-                        (idle && reached(streak, g.streak_idle_stuck), "stuck: streak_idle_stuck"),
-                    ];
-                    stuck = stuck.or(fired.iter().find(|f| f.0).map(|f| f.1));
+                    let n = self.note_call(&calls[i], &r);
+                    let streak = self.note_streak(name, r.ok);
+                    stuck |= reached(n, g.stuck_after) || reached(streak, g.streak_stuck);
                     let text = truncate(&r.content, limit);
                     match (r.ok, g.repeats && n > 1) {
                         (true, false) => text,
@@ -805,7 +732,13 @@ impl Session {
                 }
             });
         }
-        let stop = if cancelled { Some("cancelled") } else { stuck };
+        let stop = if cancelled {
+            Some("cancelled")
+        } else if stuck {
+            Some("stuck")
+        } else {
+            None
+        };
         (out, last, stop)
     }
 }
@@ -814,38 +747,16 @@ impl Session {
 /// file that hasn't changed, and each repeat costs a whole model call on a
 /// context that only grows.  The second time a call comes back the same way
 /// the model is told so, and a repeated success isn't sent again in full.
-/// After `guards.stuck_after` times (`stuck_after_fail` for a failure with
-/// no file changed between) the turn ends as "stuck": the model isn't taking
-/// in what it gets back, and whoever drives the session can say something
-/// new.  The same goes for one tool failing again and again with small
-/// changes to its input, the way a model retries an edit whose oldText it
-/// misremembers (`guards.streak_note` and `guards.streak_stuck`), and sooner
-/// when no file changed meanwhile (`guards.streak_idle_stuck`).  A command
-/// that ran and failed isn't part of a streak unless
-/// `guards.exit_code_streak` says so.  Only write and edit say they changed
-/// a file, so any command that ran counts as one that might have.
+/// After `guards.stuck_after` times the turn ends as "stuck": the model isn't
+/// taking in what it gets back, and whoever drives the session can say
+/// something new.  The same goes for one tool failing again and again with
+/// small changes to its input, the way a model retries an edit whose oldText
+/// it misremembers (`guards.streak_note` and `guards.streak_stuck`).
 const REPEATED: &str = "\n[This exact call already failed the same way earlier in this turn. \
 Don't repeat it: look again at what you're changing (read the file, run the command), or take \
 another approach.]";
 const SAME_AGAIN: &str = "[Same result as the last time you made this exact call this turn; \
 nothing has changed since. Use what you already have, or do something different.]";
-
-/// Sent once a turn when a reply spends all its output thinking
-/// (`on_length = "nudge"`).  Said for any tool set, not just the bench's.
-const LENGTH_NUDGE: &str = "You used up the output limit thinking, before calling a tool or \
-answering. Stop planning: make your next tool call now, or give your answer.";
-
-/// Adds a user message.  Back-to-back user messages merge, because some chat
-/// templates reject two user turns in a row.
-pub(crate) fn push_user(convo: &mut Vec<ChatMessage>, text: String) {
-    match convo.last_mut() {
-        Some(last) if last.role == Role::User => {
-            last.content.push_str("\n\n");
-            last.content.push_str(&text);
-        }
-        _ => convo.push(ChatMessage::new(Role::User, text)),
-    }
-}
 
 /// Cuts `s` to `limit` bytes on a char boundary, saying so.
 pub fn truncate(s: &str, limit: usize) -> String {
