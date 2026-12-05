@@ -11,8 +11,9 @@ mod time;
 mod tools;
 
 pub use analyze::{
-    Call, Count, NGram, Retry, Stats, ToolStat, calls, describe, line, render_at, render_calls,
-    render_list, render_stats, render_tree, render_why, stats, why,
+    Call, Count, NGram, Retry, Stats, ToolStat, Turn, calls, describe, explain, line, model_steps,
+    render_at, render_calls, render_list, render_stats, render_summary, render_tree, render_why,
+    stats, turns, why,
 };
 pub use html::{
     render_index_html, render_index_html_with, render_session_html, render_session_html_with,

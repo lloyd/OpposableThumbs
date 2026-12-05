@@ -1,6 +1,7 @@
 //! The WebSocket link to a node: one JSON message per text frame.  It says
 //! hello, attaches, and on reconnect attaches again from the last event it
-//! saw, so the transcript carries on where it left off.
+//! saw, so the transcript carries on where it left off.  When the node has
+//! fewer events than that (it restarted), it starts over from the top.
 
 use crate::app::{CLIENT, NetEvent};
 use futures_util::{SinkExt, StreamExt};
@@ -70,20 +71,51 @@ impl Link {
         tx: &UnboundedSender<NetEvent>,
     ) -> Option<String> {
         let (mut sink, mut stream) = ws.split();
-        let greeting = [
-            ClientMsg::Hello {
-                client: CLIENT.into(),
-                filter: None,
-            },
-            ClientMsg::Attach {
-                session: self.session.clone(),
-                from: self.last.map_or(0, |s| s + 1),
-            },
-        ];
-        for m in greeting {
-            if let Err(e) = sink.send(Message::Text(to_line(&m).into())).await {
-                return Some(e.to_string());
+        let hello = ClientMsg::Hello {
+            client: CLIENT.into(),
+            filter: None,
+        };
+        if let Err(e) = sink.send(Message::Text(to_line(&hello).into())).await {
+            return Some(e.to_string());
+        }
+        // The welcome lists how far the node's copy of each session goes,
+        // which is how a restarted node shows itself.
+        loop {
+            let msg = match stream.next().await {
+                None | Some(Ok(Message::Close(_))) => return Some("closed by node".into()),
+                Some(Err(e)) => return Some(e.to_string()),
+                Some(Ok(Message::Text(t))) => match serde_json::from_str::<ServerMsg>(&t) {
+                    Ok(m) => m,
+                    Err(_) => continue,
+                },
+                Some(Ok(_)) => continue,
+            };
+            let welcome = matches!(msg, ServerMsg::Welcome { .. });
+            if let ServerMsg::Welcome { sessions, .. } = &msg
+                && let Some(last) = self.last
+                && sessions
+                    .iter()
+                    .find(|s| s.id == self.session)
+                    .is_none_or(|s| s.last_seq < last)
+            {
+                self.last = None;
+                if tx.send(NetEvent::Reset).is_err() {
+                    return None;
+                }
             }
+            if tx.send(NetEvent::Msg(msg)).is_err() {
+                return None;
+            }
+            if welcome {
+                break;
+            }
+        }
+        let attach = ClientMsg::Attach {
+            session: self.session.clone(),
+            from: self.last.map_or(0, |s| s + 1),
+        };
+        if let Err(e) = sink.send(Message::Text(to_line(&attach).into())).await {
+            return Some(e.to_string());
         }
         loop {
             tokio::select! {

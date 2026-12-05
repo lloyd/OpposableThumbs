@@ -58,6 +58,7 @@ impl Tool for CommandTool {
                 ("THUMBS_SESSION", cx.session.clone()),
                 ("THUMBS_TOOL", self.spec.name.clone()),
             ],
+            output: thumbs_core::BashOutput::HeadTail,
         };
         let run = match shell::run(spec, &cx.cancel).await {
             Ok(r) => r,

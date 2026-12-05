@@ -1,0 +1,13 @@
+# Dev subset for fast iteration: 4 Python and 4 Rust from polyglot_subset.txt, picked by
+# the Pi baseline's partial credit so a better harness shows up as a move, not a flat 0/8.
+# Python: the four nearest 0.5.  Rust: Pi scored above zero only on grep and word-count, so
+# pig-latin and simple-cipher (zeros with 22 and 23 tests of easy string work) fill it out.
+# baseline: python3 bench/run_polyglot.py rescore ~/dev/ot-bench/runs/pi-20261204-205713
+python/dominoes
+python/grade-school
+python/hangman
+python/transpose
+rust/grep
+rust/pig-latin
+rust/simple-cipher
+rust/word-count

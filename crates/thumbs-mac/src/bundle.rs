@@ -1,5 +1,7 @@
 //! Wraps the release binary in a `.app` so Finder, the Dock and `open` treat
-//! it as a Mac app rather than a terminal program.
+//! it as a Mac app rather than a terminal program.  Other executables, such
+//! as the `thumbs` node the app starts when none is running, ride along in
+//! `Contents/MacOS`.
 
 use std::fs;
 use std::io;
@@ -9,9 +11,10 @@ pub const APP_NAME: &str = "OpposableThumbs";
 pub const BUNDLE_ID: &str = "dev.opposablethumbs.mac";
 const EXECUTABLE: &str = "thumbs-mac";
 
-/// Writes `<out_dir>/OpposableThumbs.app` around `binary`, replacing any
-/// bundle already there, and returns the bundle's path.
-pub fn bundle(binary: &Path, out_dir: &Path) -> io::Result<PathBuf> {
+/// Writes `<out_dir>/OpposableThumbs.app` around `binary`, with each of
+/// `extras` beside it under its own file name, replacing any bundle already
+/// there, and returns the bundle's path.
+pub fn bundle(binary: &Path, extras: &[PathBuf], out_dir: &Path) -> io::Result<PathBuf> {
     let app = out_dir.join(format!("{APP_NAME}.app"));
     if app.exists() {
         fs::remove_dir_all(&app)?;
@@ -23,6 +26,14 @@ pub fn bundle(binary: &Path, out_dir: &Path) -> io::Result<PathBuf> {
     let exe = macos.join(EXECUTABLE);
     fs::copy(binary, &exe)?;
     make_executable(&exe)?;
+    for extra in extras {
+        let name = extra
+            .file_name()
+            .ok_or_else(|| io::Error::other(format!("{} has no file name", extra.display())))?;
+        let to = macos.join(name);
+        fs::copy(extra, &to)?;
+        make_executable(&to)?;
+    }
     fs::write(
         contents.join("Info.plist"),
         info_plist(env!("CARGO_PKG_VERSION")),
@@ -90,13 +101,19 @@ mod tests {
         fs::create_dir_all(&dir).unwrap();
         let bin = dir.join("thumbs-mac");
         fs::write(&bin, b"#!/bin/sh\n").unwrap();
+        let node = dir.join("thumbs");
+        fs::write(&node, b"#!/bin/sh\n").unwrap();
 
-        bundle(&bin, &dir).unwrap();
+        bundle(&bin, &[], &dir).unwrap();
         // A second run replaces the first instead of failing on what's there.
-        let app = bundle(&bin, &dir).unwrap();
+        let app = bundle(&bin, std::slice::from_ref(&node), &dir).unwrap();
         assert_eq!(app, dir.join("OpposableThumbs.app"));
         let exe = app.join("Contents/MacOS/thumbs-mac");
         assert!(exe.is_file());
+        assert!(
+            app.join("Contents/MacOS/thumbs").is_file(),
+            "the node rides along"
+        );
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt;

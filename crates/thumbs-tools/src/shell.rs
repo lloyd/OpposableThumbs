@@ -10,12 +10,15 @@ use std::process::Stdio;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
+use thumbs_core::BashOutput;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWriteExt};
 use tokio::process::Command;
 use tokio::time::{Instant, sleep_until};
 use tokio_util::sync::CancellationToken;
 
-use crate::truncate::{self, MAX_BYTES, MAX_LINES};
+use crate::truncate::{
+    self, By, CMD_HEAD_BYTES, CMD_HEAD_LINES, CMD_TAIL_BYTES, CMD_TAIL_LINES, MAX_BYTES, MAX_LINES,
+};
 
 /// How long to keep reading after the shell exits.  A background job the
 /// command started (`server &`) can hold the pipes open forever, and its
@@ -30,8 +33,10 @@ pub enum Ending {
 }
 
 /// One stream of output: all of it while it's small, and past that the
-/// last few caps' worth, with everything also in a file.
+/// start and the last few caps' worth, with everything also in a file.
 pub struct Output {
+    mode: BashOutput,
+    head: Vec<u8>,
     kept: Vec<u8>,
     total: usize,
     newlines: usize,
@@ -41,8 +46,10 @@ pub struct Output {
 }
 
 impl Output {
-    fn new() -> Self {
+    fn new(mode: BashOutput) -> Self {
         Output {
+            mode,
+            head: Vec::new(),
             kept: Vec::new(),
             total: 0,
             newlines: 0,
@@ -56,10 +63,13 @@ impl Output {
         if chunk.is_empty() {
             return;
         }
+        // One byte past the cap, so a line cut off here can't pass for whole.
+        let room = (CMD_HEAD_BYTES + 1).saturating_sub(self.head.len());
+        self.head.extend_from_slice(&chunk[..room.min(chunk.len())]);
         self.total += chunk.len();
         self.newlines += chunk.iter().filter(|&&b| b == b'\n').count();
         self.last = chunk.last().copied();
-        if self.total > MAX_BYTES && self.file.is_none() && self.spill_error.is_none() {
+        if self.total > self.shown_at_most() && self.file.is_none() && self.spill_error.is_none() {
             match spill_file() {
                 Ok((path, mut f)) => match f.write_all(&self.kept) {
                     Ok(()) => self.file = Some((path, f)),
@@ -84,41 +94,111 @@ impl Output {
         self.total == 0
     }
 
-    /// The output as a model should see it: the tail, with a note saying
-    /// what was cut and where the rest is.
-    pub fn render(&self) -> String {
-        let text = String::from_utf8_lossy(&self.kept);
-        let total_lines = self.newlines + usize::from(self.last.is_some_and(|b| b != b'\n'));
-        let t = truncate::tail(&text, MAX_LINES, MAX_BYTES);
-        if t.by.is_none() && self.total == self.kept.len() {
-            return t.content;
+    /// Bytes past which output is always cut, so it goes to a file too.
+    fn shown_at_most(&self) -> usize {
+        match self.mode {
+            BashOutput::HeadTail => CMD_HEAD_BYTES + CMD_TAIL_BYTES,
+            BashOutput::Tail => MAX_BYTES,
         }
-        let rest = match (&self.file, &self.spill_error) {
+    }
+
+    fn total_lines(&self) -> usize {
+        self.newlines + usize::from(self.last.is_some_and(|b| b != b'\n'))
+    }
+
+    /// Where the whole output is, for the note on a cut.
+    fn rest(&self) -> String {
+        match (&self.file, &self.spill_error) {
             (Some((p, _)), _) => format!("Full output: {}", p.display()),
             (None, Some(e)) => format!("Could not save the full output: {e}"),
-            // Cut by lines while still small, so `kept` is all of it.
+            // Cut while still small, so `kept` is all of it.
             (None, None) => {
                 match spill_file().and_then(|(p, mut f)| f.write_all(&self.kept).map(|()| p)) {
                     Ok(p) => format!("Full output: {}", p.display()),
                     Err(e) => format!("Could not save the full output: {e}"),
                 }
             }
-        };
-        let first = total_lines.saturating_sub(t.output_lines) + 1;
+        }
+    }
+
+    /// The output as a model should see it, cut the way `mode` says.
+    pub fn render(&self) -> String {
+        match self.mode {
+            BashOutput::HeadTail => self.head_tail(),
+            BashOutput::Tail => self.tail(),
+        }
+    }
+
+    /// The head and the tail, with a note between them saying what was cut
+    /// and where the rest is.
+    fn head_tail(&self) -> String {
+        let text = String::from_utf8_lossy(&self.kept);
+        let total_lines = self.total_lines();
+        let all_kept = self.total == self.kept.len();
+        if all_kept
+            && total_lines <= CMD_HEAD_LINES + CMD_TAIL_LINES
+            && self.total <= CMD_HEAD_BYTES + CMD_TAIL_BYTES
+        {
+            return text.into_owned();
+        }
+        let rest = self.rest();
+        let head = truncate::head(
+            &String::from_utf8_lossy(&self.head),
+            CMD_HEAD_LINES,
+            CMD_HEAD_BYTES,
+        );
+        let tail = truncate::tail(&text, CMD_TAIL_LINES, CMD_TAIL_BYTES);
+        let shown = head.output_lines + tail.output_lines;
+        if shown >= total_lines || head.output_lines == 0 {
+            // A few very long lines: the end alone says the most.
+            let t = truncate::tail(&text, usize::MAX, CMD_HEAD_BYTES + CMD_TAIL_BYTES);
+            return format!(
+                "[Showing the last {} of {}. {rest}]\n\n{}",
+                truncate::size(t.output_bytes),
+                truncate::size(self.total),
+                t.content
+            );
+        }
+        format!(
+            "{}\n\n[{} lines cut, of {total_lines} ({} in all). {rest}]\n\n{}",
+            head.content,
+            total_lines - shown,
+            truncate::size(self.total),
+            tail.content
+        )
+    }
+
+    /// Pi's cut, notes worded as Pi words them: the last lines, then what
+    /// was shown and where the rest is.
+    fn tail(&self) -> String {
+        let text = String::from_utf8_lossy(&self.kept);
+        let t = truncate::tail(&text, MAX_LINES, MAX_BYTES);
+        if t.by.is_none() && self.total == self.kept.len() {
+            return text.into_owned();
+        }
+        let rest = self.rest();
+        let total = self.total_lines();
+        let start = total + 1 - t.output_lines.min(total);
         let note = if t.last_line_partial {
+            let line = text
+                .trim_end_matches('\n')
+                .rsplit('\n')
+                .next()
+                .unwrap_or("");
             format!(
-                "Showing the last {} of line {total_lines}",
-                truncate::size(t.output_bytes)
+                "[Showing last {} of line {start} (line is {}). {rest}]",
+                truncate::size(t.output_bytes),
+                truncate::size(line.len())
             )
-        } else if t.by == Some(truncate::By::Lines) {
-            format!("Showing lines {first}-{total_lines} of {total_lines}")
+        } else if t.by == Some(By::Lines) {
+            format!("[Showing lines {start}-{total} of {total}. {rest}]")
         } else {
             format!(
-                "Showing lines {first}-{total_lines} of {total_lines} ({} limit)",
+                "[Showing lines {start}-{total} of {total} ({} limit). {rest}]",
                 truncate::size(MAX_BYTES)
             )
         };
-        format!("{}\n\n[{note}. {rest}]", t.content)
+        format!("{}\n\n{note}", t.content)
     }
 }
 
@@ -152,6 +232,7 @@ pub struct Spec<'a> {
     pub merge_stderr: bool,
     pub timeout: Option<Duration>,
     pub env: Vec<(&'static str, String)>,
+    pub output: BashOutput,
 }
 
 async fn read_some<R: AsyncRead + Unpin>(
@@ -208,8 +289,8 @@ pub async fn run(spec: Spec<'_>, cancel: &CancellationToken) -> Result<Run, Stri
     }
     let mut stdout = child.stdout.take();
     let mut stderr = child.stderr.take();
-    let mut out = Output::new();
-    let mut err = Output::new();
+    let mut out = Output::new(spec.output);
+    let mut err = Output::new(spec.output);
     let (mut b1, mut b2) = (vec![0u8; 16 * 1024], vec![0u8; 16 * 1024]);
     let deadline = spec.timeout.map(|t| Instant::now() + t);
     let mut exited: Option<(i32, Instant)> = None;
@@ -267,6 +348,7 @@ mod tests {
             merge_stderr: true,
             timeout: None,
             env: Vec::new(),
+            output: BashOutput::HeadTail,
         }
     }
 
@@ -296,24 +378,52 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn spills_big_output_and_keeps_the_tail() {
+    async fn spills_big_output_and_keeps_the_head_and_tail() {
         let d = tempfile::tempdir().unwrap();
         let r = run(spec("seq 1 100000", d.path()), &CancellationToken::new())
             .await
             .unwrap();
         let text = r.out.render();
-        assert!(
-            text.contains("\n100000\n\n[Showing lines"),
-            "{}",
-            &text[text.len() - 200..]
-        );
+        assert!(text.starts_with("1\n2\n"), "{}", &text[..50]);
+        assert!(text.ends_with("\n100000"), "{}", &text[text.len() - 50..]);
         let path = text
-            .rsplit("Full output: ")
-            .next()
+            .split("Full output: ")
+            .nth(1)
             .unwrap()
-            .trim_end_matches(']');
+            .split(']')
+            .next()
+            .unwrap();
         let full = std::fs::read_to_string(path).unwrap();
         assert!(full.starts_with("1\n2\n") && full.ends_with("100000\n"));
+        std::fs::remove_file(path).unwrap();
+    }
+
+    #[tokio::test]
+    async fn a_few_huge_lines_show_their_end() {
+        let d = tempfile::tempdir().unwrap();
+        let r = run(
+            spec(
+                "head -c 20000 /dev/zero | tr '\\0' a; echo; echo end",
+                d.path(),
+            ),
+            &CancellationToken::new(),
+        )
+        .await
+        .unwrap();
+        let text = r.out.render();
+        assert!(
+            text.starts_with("[Showing the last 3B of 19.5KB."),
+            "{}",
+            &text[..80]
+        );
+        assert!(text.ends_with("]\n\nend"), "{}", &text[text.len() - 20..]);
+        let path = text
+            .split("Full output: ")
+            .nth(1)
+            .unwrap()
+            .split(']')
+            .next()
+            .unwrap();
         std::fs::remove_file(path).unwrap();
     }
 

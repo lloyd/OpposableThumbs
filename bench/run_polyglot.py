@@ -2,9 +2,12 @@
 
 Usage:
     python3 bench/run_polyglot.py run --agent pi --pi-bin <path to pi>
+    python3 bench/run_polyglot.py run --agent ot --subset bench/polyglot_dev.txt
     python3 bench/run_polyglot.py run --agent ot --only python/bowling
+    python3 bench/run_polyglot.py rescore ~/dev/ot-bench/runs/pi-<ts>
+    python3 bench/run_polyglot.py summary ~/dev/ot-bench/runs/pi-<ts>
+    python3 bench/run_polyglot.py compare ~/dev/ot-bench/runs/pi-<ts> ~/dev/ot-bench/runs/ot-<ts>
     python3 bench/run_polyglot.py subset > bench/polyglot_subset.txt
-    python3 bench/run_polyglot.py summary ~/dev/ot-bench/runs/pi-<ts>/results.jsonl
 
 Setup, outside the tree (rule 19):
     git clone https://github.com/Aider-AI/polyglot-benchmark ~/dev/ot-bench/polyglot-benchmark
@@ -17,41 +20,81 @@ exercise's .docs, then which files to change and which hold the tests.  The
 tests are restored from the original and run.  If they fail, the agent gets
 one more turn with the test output (Aider's two attempts).
 
+Pass rate alone can't separate harnesses on a small model that passes
+nothing, so every attempt also records tests_passed / tests_total and
+partial = passed / total (see scoring.py).  `rescore` recomputes that for
+an old run from its kept solution files.
+
 Every model call goes through bench/proxy.py, started here on a free port,
 so tokens and request times are measured the same way for every agent.
+With --no-proxy the agent talks to --upstream itself, and tokens come from
+the agent's own report: `thumbs run --json` for ot, `pi --mode json` for pi.
 Agent CPU time and peak RSS come from wait4() on the agent process, which
 counts every descendant it waited for (the same numbers /usr/bin/time -l
 prints), so tests the agent runs itself are in its CPU time.
 
+--api-key-cmd is a shell command that prints a key.  It runs before every
+task, so short-lived tokens stay fresh, and the key reaches the agent only
+through the OT_BENCH_API_KEY environment variable: never argv, logs or
+meta.json.
+
 Results go to ~/dev/ot-bench/runs/<agent>-<timestamp>/: results.jsonl (one
-line per exercise), summary.txt, proxy.jsonl, and per-attempt agent and
-test logs.
+line per exercise), summary.txt, meta.json, proxy.jsonl, per-attempt agent
+and test logs, and the final solution files under work/.
 
 Agents:
-    pi  Pi with its four tools, a models.json pointing at the proxy, and
-        --continue for the retry turn.  Point --pi-bin at the pi binary
+    pi  Pi with its four tools and --continue for the retry turn.  By
+        default a models.json points it at the proxy.  --pi-provider and
+        --pi-model use one of Pi's built-in providers instead (a gateway
+        run), which implies --no-proxy.  Point --pi-bin at the pi binary
         itself, past any wrapper that adds a sandbox, extensions or prompt
         text, so the run measures stock Pi.
-    ot  thumbs run --cwd <dir> --json --base-url <proxy>/v1 --model <model>.
-        The retry is a fresh run whose prompt carries the first prompt and
-        the test output, until thumbs can continue a session.
+    ot  thumbs run --json --tools pi --cwd <dir> --base-url <proxy>/v1
+        --model <model>, with traces under the run dir.  When `thumbs run
+        --help` lists --session and --continue, the first attempt names its
+        session and the retry continues it; otherwise the retry is a fresh
+        run whose prompt carries the first prompt and the test output.
+        --thumbs-config picks the config file, which is how an experiment
+        differs from the baseline (rule 16).
+
+Ablations: every way ot differs from Pi is a config key (system_prompt_file,
+tool_text_file, tool_order, error_prefix, [guards], [builtins]), so one
+thumbs build runs Pi-equivalent and then one lever at a time:
+    python3 bench/pi_profile.py      # Pi's prompt and tool text, outside the tree
+    python3 bench/run_polyglot.py run --agent ot --thumbs-config ~/dev/ot-bench/ablations/pi-equiv.toml
+--label names the run dir ot-<label>-<timestamp>, and defaults to the config
+file's name, so that run lands in ot-pi-equiv-<timestamp> (and +guards.toml in
+ot-plus-guards-<timestamp>).  The config is
+copied into the run dir, and each trace's session.opened has all of it.
 """
 
 import argparse
+import concurrent.futures
+import glob
 import json
 import os
+import re
 import shutil
 import signal
 import socket
-import statistics
 import subprocess
 import sys
 import tempfile
 import time
 
 HERE = os.path.dirname(os.path.abspath(__file__))
+REPO_ROOT = os.path.dirname(HERE)
 BENCH = os.path.expanduser("~/dev/ot-bench")
 LANGS = {"python": 15, "rust": 10}
+KEY_ENV = "OT_BENCH_API_KEY"
+# Pi's models.json caps each reply at this, so ot gets the same cap; without
+# it a small model's runaway reply can run until the turn times out.
+MAX_TOKENS = 8192
+
+sys.path.insert(0, HERE)
+
+import report  # noqa: E402
+import scoring  # noqa: E402
 
 ADDENDUM = """
 ####
@@ -75,6 +118,12 @@ TEST_CMDS = {
     "rust": ["cargo", "test", "--", "--include-ignored"],
 }
 
+# Cargo stops at the first failing test binary, which hides the rest from
+# partial credit.  This run only scores; the agent still sees TEST_CMDS output.
+SCORE_CMDS = {
+    "rust": ["cargo", "test", "--no-fail-fast", "--", "--include-ignored"],
+}
+
 
 def make_subset(repo):
     """Every Nth exercise of each language's sorted list, so the pick is fixed and spread out."""
@@ -88,6 +137,21 @@ def make_subset(repo):
 def load_subset(path):
     with open(path) as f:
         return [s for s in (line.split("#", 1)[0].strip() for line in f) if s]
+
+
+def run_capture(argv, cwd, env, timeout):
+    try:
+        r = subprocess.run(
+            argv, cwd=cwd, env=env, timeout=timeout,
+            stdout=subprocess.PIPE, stderr=subprocess.STDOUT, stdin=subprocess.DEVNULL,
+            text=True, errors="replace",
+        )
+        return r.returncode == 0, r.stdout
+    except subprocess.TimeoutExpired as e:
+        out = e.stdout or ""
+        if isinstance(out, bytes):
+            out = out.decode(errors="replace")
+        return False, out + f"\ntests timed out after {timeout}s"
 
 
 class Exercise:
@@ -123,19 +187,41 @@ class Exercise:
         shutil.copytree(self.src, workdir, ignore=shutil.ignore_patterns(".meta", "target"), dirs_exist_ok=True)
 
     def test(self, workdir, env, timeout=180):
+        """Restore the tests, run them, and score the run: (ok, clipped output, seconds, score)."""
         for t in self.tests:
             shutil.copy(os.path.join(self.src, t), os.path.join(workdir, t))
         started = time.monotonic()
-        try:
-            r = subprocess.run(
-                TEST_CMDS[self.lang], cwd=workdir, env=env, timeout=timeout,
-                stdout=subprocess.PIPE, stderr=subprocess.STDOUT, stdin=subprocess.DEVNULL,
-                text=True, errors="replace",
-            )
-            ok, out = r.returncode == 0, r.stdout
-        except subprocess.TimeoutExpired as e:
-            ok, out = False, (e.stdout or b"").decode(errors="replace") + f"\ntests timed out after {timeout}s"
-        return ok, clip(out.replace(workdir + "/", "").replace(workdir, ".")), time.monotonic() - started
+        ok, out = run_capture(TEST_CMDS[self.lang], workdir, env, timeout)
+        scored = out
+        if not ok and self.lang in SCORE_CMDS:
+            scored = run_capture(SCORE_CMDS[self.lang], workdir, env, timeout)[1]
+        result = scoring.score(self.lang, scored, [os.path.join(self.src, t) for t in self.tests])
+        if ok:
+            result.update({"tests_total": result["tests_passed"], "partial": 1.0})
+        # macOS temp dirs show up under /private too, depending on who prints them.
+        for path in sorted({os.path.realpath(workdir), workdir}, key=len, reverse=True):
+            out = out.replace(path + "/", "").replace(path, ".")
+        clipped = clip(out)
+        return ok, clipped, time.monotonic() - started, result
+
+    def keep(self, workdir, dest):
+        """Copy the solution files to dest, keeping their paths inside the exercise."""
+        for f in self.solution:
+            src = os.path.join(workdir, f)
+            if os.path.exists(src):
+                os.makedirs(os.path.dirname(os.path.join(dest, f)), exist_ok=True)
+                shutil.copy(src, os.path.join(dest, f))
+
+    def restore(self, kept, workdir):
+        """Put kept solution files back; older runs kept only basenames."""
+        found = 0
+        for f in self.solution:
+            for src in (os.path.join(kept, f), os.path.join(kept, os.path.basename(f))):
+                if os.path.exists(src):
+                    shutil.copy(src, os.path.join(workdir, f))
+                    found += 1
+                    break
+        return found
 
 
 def clip(text, head=120, tail=30):
@@ -144,6 +230,40 @@ def clip(text, head=120, tail=30):
     if len(lines) <= head + tail:
         return text
     return "\n".join(lines[:head] + [f"... {len(lines) - head - tail} lines cut ..."] + lines[-tail:])
+
+
+def api_base(upstream):
+    """The /v1 base URL agents use for a server root."""
+    up = upstream.rstrip("/")
+    return up if up.endswith("/v1") else up + "/v1"
+
+
+def fetch_key(cmd):
+    """Run the key command; its output is the key and is never echoed."""
+    if not cmd:
+        return None
+    r = subprocess.run(cmd, shell=True, capture_output=True, text=True, timeout=120, stdin=subprocess.DEVNULL)
+    key = r.stdout.strip()
+    if r.returncode != 0 or not key:
+        raise SystemExit(f"--api-key-cmd exited {r.returncode} and printed {'nothing' if not key else 'a key'}; "
+                         "run it by hand to see why")
+    return key
+
+
+def redact_argv(argv):
+    out, hide = [], False
+    for a in argv:
+        if hide:
+            out.append("<cmd>")
+            hide = False
+        elif a == "--api-key-cmd":
+            out.append(a)
+            hide = True
+        elif a.startswith("--api-key-cmd="):
+            out.append("--api-key-cmd=<cmd>")
+        else:
+            out.append(a)
+    return out
 
 
 class Proxy:
@@ -197,6 +317,9 @@ def tally(calls):
     }
 
 
+UNKNOWN_USAGE = {"requests": None, "prompt_tokens": None, "completion_tokens": None, "cached_tokens": None}
+
+
 def run_measured(argv, cwd, env, timeout, log_prefix):
     """Run one agent turn; return wall time, CPU time, peak RSS, exit status and whether it timed out."""
     started = time.monotonic()
@@ -233,17 +356,32 @@ class PiAgent:
     name = "pi"
 
     def __init__(self, args, run_dir, base_url):
-        self.bin = args.pi_bin
-        self.model = args.model
-        self.agent_dir = os.path.join(run_dir, "pi-agent")
+        self.bin = resolve_bin(args.pi_bin)
+        self.provider = args.pi_provider or "otbench"
+        self.model = args.pi_model or args.model
         self.sessions = os.path.join(run_dir, "pi-sessions")
-        os.makedirs(self.agent_dir, exist_ok=True)
-        models = {"providers": {"otbench": {
-            "baseUrl": base_url, "api": "openai-completions", "apiKey": "local",
-            "models": [{"id": args.model, "contextWindow": args.context, "maxTokens": 8192}],
-        }}}
-        with open(os.path.join(self.agent_dir, "models.json"), "w") as f:
-            json.dump(models, f, indent=2)
+        self.agent_dir = os.path.join(run_dir, "pi-agent")
+        if args.pi_provider:
+            providers = {args.pi_provider: {"apiKey": "$" + KEY_ENV}} if args.api_key_cmd else None
+        else:
+            anthropic = args.kind.startswith("anthropic")
+            provider = {
+                # Pi's Anthropic client adds /v1/messages itself.
+                "baseUrl": base_url[: -len("/v1")] if anthropic and base_url.endswith("/v1") else base_url,
+                "api": "anthropic-messages" if anthropic else "openai-completions",
+                "apiKey": "$" + KEY_ENV if args.api_key_cmd else "local",
+                "models": [{"id": args.model, "contextWindow": args.context, "maxTokens": MAX_TOKENS}],
+            }
+            if args.kind == "anthropic-bearer" and args.api_key_cmd:
+                provider["headers"] = {"Authorization": "Bearer $" + KEY_ENV}
+            providers = {"otbench": provider}
+        if providers is None:
+            # A built-in provider with no key command uses Pi's own stored login.
+            self.agent_dir = None
+        else:
+            os.makedirs(self.agent_dir, exist_ok=True)
+            with open(os.path.join(self.agent_dir, "models.json"), "w") as f:
+                json.dump({"providers": providers}, f, indent=2)
 
     def version(self):
         r = subprocess.run([self.bin, "--version"], capture_output=True, text=True, env=self.env())
@@ -253,27 +391,65 @@ class PiAgent:
         return {**os.environ, "PI_OFFLINE": "1"}
 
     def command(self, workdir, task, prompt, attempt):
-        argv = [
-            self.bin, "--agent-dir", self.agent_dir,
+        argv = [self.bin]
+        if self.agent_dir:
+            argv += ["--agent-dir", self.agent_dir]
+        argv += [
             "--session-dir", os.path.join(self.sessions, task.replace("/", "-")),
-            "--provider", "otbench", "--model", self.model,
+            "--provider", self.provider, "--model", self.model,
             "--tools", "read,bash,edit,write",
             "--no-extensions", "--no-skills", "--no-prompt-templates", "--no-context-files", "--no-mcp",
-            "-p",
+            "--mode", "json", "-p",
         ]
         if attempt > 1:
             argv.append("--continue")
         return argv + ["--", prompt]
+
+    def usage(self, stdout):
+        return scoring.parse_pi_usage(stdout)
+
+    def finished(self, task, stdout):
+        pass
+
+
+def resolve_bin(path):
+    """Agents run inside the exercise dir, so a relative binary path has to be made absolute first."""
+    return os.path.abspath(path) if os.sep in path else path
+
+
+def newest_thumbs():
+    found = glob.glob(os.path.join(REPO_ROOT, "target", "*", "release", "thumbs"))
+    found = [p for p in found if os.access(p, os.X_OK)]
+    return max(found, key=os.path.getmtime) if found else "thumbs"
+
+
+def help_flags(text):
+    return set(re.findall(r"--[a-z][a-z0-9-]*", text))
 
 
 class OtAgent:
     name = "ot"
 
     def __init__(self, args, run_dir, base_url):
-        self.bin = args.thumbs_bin
+        self.bin = resolve_bin(args.thumbs_bin or newest_thumbs())
         self.model = args.model
+        self.kind = args.kind
         self.base_url = base_url
+        self.has_key = bool(args.api_key_cmd)
+        self.config = args.thumbs_config
+        self.trace_dir = os.path.join(run_dir, "ot-traces")
+        self.run_name = os.path.basename(run_dir)
         self.first = {}
+        self.sessions = {}
+        try:
+            r = subprocess.run([self.bin, "run", "--help"], capture_output=True, text=True, timeout=30)
+            self.flags = help_flags(r.stdout + r.stderr)
+        except (OSError, subprocess.TimeoutExpired):
+            self.flags = set()
+        if self.kind != "openai" and "--kind" not in self.flags:
+            raise SystemExit(f"{self.bin} run has no --kind flag, so it can't use --kind {self.kind}")
+        if self.has_key and "--api-key-env" not in self.flags:
+            raise SystemExit(f"{self.bin} run has no --api-key-env flag, so it can't use --api-key-cmd")
 
     def version(self):
         try:
@@ -285,16 +461,62 @@ class OtAgent:
     def env(self):
         return dict(os.environ)
 
+    def can_continue(self):
+        return {"--session", "--continue"} <= self.flags
+
     def command(self, workdir, task, prompt, attempt):
+        argv = [self.bin, "run", "--json"]
+        if self.config:
+            argv += ["--config", self.config]
+        if "--tools" in self.flags:
+            argv += ["--tools", "pi"]
+        argv += ["--cwd", workdir, "--base-url", self.base_url, "--model", self.model]
+        if self.kind != "openai":
+            argv += ["--kind", self.kind]
+        if self.has_key:
+            argv += ["--api-key-env", KEY_ENV]
+        if "--max-tokens" in self.flags:
+            argv += ["--max-tokens", str(MAX_TOKENS)]
+        if "--trace-dir" in self.flags:
+            argv += ["--trace-dir", self.trace_dir]
         if attempt == 1:
             self.first[task] = prompt
+            if self.can_continue():
+                # Named up front, so a first attempt that timed out can still be continued.
+                self.sessions[task] = f"{self.run_name}-{task.replace('/', '-')}"
+                argv += ["--session", self.sessions[task]]
+        elif self.can_continue() and self.sessions.get(task):
+            argv += ["--session", self.sessions[task], "--continue"]
         else:
             prompt = self.first[task] + "\n" + prompt
-        return [self.bin, "run", "--cwd", workdir, "--json",
-                "--base-url", self.base_url, "--model", self.model, prompt]
+        return argv + ["--", prompt]
+
+    def usage(self, stdout):
+        return scoring.ot_usage(scoring.parse_ot_summary(stdout))
+
+    def finished(self, task, stdout):
+        session = scoring.ot_session(scoring.parse_ot_summary(stdout))
+        if session:
+            self.sessions[task] = session
 
 
 AGENTS = {"pi": PiAgent, "ot": OtAgent}
+
+
+def agent_env(agent, args, key):
+    venv_bin = os.path.join(args.venv, "bin")
+    env = {**agent.env(), "PATH": venv_bin + os.pathsep + os.environ["PATH"], "CARGO_TERM_COLOR": "never"}
+    env.pop(KEY_ENV, None)
+    if key:
+        env[KEY_ENV] = key
+    return env
+
+
+def test_env(args):
+    venv_bin = os.path.join(args.venv, "bin")
+    env = {**os.environ, "PATH": venv_bin + os.pathsep + os.environ["PATH"], "CARGO_TERM_COLOR": "never"}
+    env.pop(KEY_ENV, None)
+    return env
 
 
 def run_task(ex, agent, proxy, args, run_dir):
@@ -302,83 +524,137 @@ def run_task(ex, agent, proxy, args, run_dir):
     os.makedirs(logs, exist_ok=True)
     workdir = tempfile.mkdtemp(prefix="ot-polyglot-")
     ex.prepare(workdir)
-    venv_bin = os.path.join(args.venv, "bin")
-    env = {**agent.env(), "PATH": venv_bin + os.pathsep + os.environ["PATH"], "CARGO_TERM_COLOR": "never"}
+    env = agent_env(agent, args, fetch_key(args.api_key_cmd))
+    tenv = test_env(args)
     row = {"task": ex.name, "lang": ex.lang, "attempts": [], "pass@1": False, "pass@2": False}
     prompt = ex.prompt()
     for attempt in range(1, args.tries + 1):
         t0 = time.time()
         log_prefix = os.path.join(logs, f"{ex.name.replace('/', '-')}.{attempt}")
         stats = run_measured(agent.command(workdir, ex.name, prompt, attempt), workdir, env, args.timeout, log_prefix)
-        time.sleep(0.3)
-        stats.update(tally(proxy.calls(t0, time.time())))
-        ok, out, test_s = ex.test(workdir, env)
+        with open(log_prefix + ".out", errors="replace") as f:
+            stdout = f.read()
+        agent.finished(ex.name, stdout)
+        reported = agent.usage(stdout)
+        if proxy:
+            time.sleep(0.3)
+            stats.update(tally(proxy.calls(t0, time.time())))
+            stats["tokens_from"] = "proxy"
+            if reported:
+                stats["agent_usage"] = reported
+        else:
+            stats.update(reported or UNKNOWN_USAGE)
+            stats["tokens_from"] = "agent" if reported else None
+        ok, out, test_s, scored = ex.test(workdir, tenv)
         with open(log_prefix + ".test", "w") as f:
             f.write(out)
-        stats.update({"tests_pass": ok, "test_s": round(test_s, 2)})
+        stats.update({"tests_pass": ok, "test_s": round(test_s, 2), **scored})
         row["attempts"].append(stats)
         if ok:
             for k in range(attempt, args.tries + 1):
                 row[f"pass@{k}"] = True
             break
         prompt = ex.retry_prompt(out)
-    keep = os.path.join(run_dir, "work", ex.name)
-    os.makedirs(keep, exist_ok=True)
-    for f in ex.solution:
-        if os.path.exists(os.path.join(workdir, f)):
-            shutil.copy(os.path.join(workdir, f), os.path.join(keep, os.path.basename(f)))
+    ex.keep(workdir, os.path.join(run_dir, "work", ex.name))
     shutil.rmtree(workdir, ignore_errors=True)
-    for key in ("wall_s", "cpu_s", "test_s", "requests", "prompt_tokens", "completion_tokens", "cached_tokens"):
-        row[key] = round(sum(a[key] for a in row["attempts"]), 2)
-    row["peak_rss_mb"] = max(a["peak_rss_mb"] for a in row["attempts"])
-    row["timed_out"] = any(a["timed_out"] for a in row["attempts"])
+    return finish_row(row)
+
+
+def finish_row(row):
+    attempts = row["attempts"]
+    for key in ("wall_s", "cpu_s", "test_s"):
+        row[key] = round(sum(a[key] for a in attempts), 2)
+    for key in ("requests", "prompt_tokens", "completion_tokens", "cached_tokens"):
+        vals = [a.get(key) for a in attempts]
+        row[key] = None if any(v is None for v in vals) else round(sum(vals), 2)
+    row["peak_rss_mb"] = max(a["peak_rss_mb"] for a in attempts)
+    row["timed_out"] = any(a["timed_out"] for a in attempts)
+    row["partial@1"] = attempts[0]["partial"]
+    for key in ("tests_passed", "tests_total", "partial"):
+        row[key] = attempts[-1][key]
     return row
 
 
-def summary(rows):
-    def med(key, rs):
-        return statistics.median(r[key] for r in rs) if rs else 0
-
-    def line(label, rs):
-        n = len(rs)
-        p1 = sum(r["pass@1"] for r in rs)
-        p2 = sum(r["pass@2"] for r in rs)
-        tokens = [r["prompt_tokens"] + r["completion_tokens"] for r in rs]
-        return (f"| {label} | {n} | {p1} ({100 * p1 / n:.0f}%) | {p2} ({100 * p2 / n:.0f}%) "
-                f"| {med('wall_s', rs):.0f} | {sum(r['wall_s'] for r in rs):.0f} "
-                f"| {statistics.median(tokens):.0f} | {med('completion_tokens', rs):.0f} | {med('requests', rs):.0f} "
-                f"| {med('cpu_s', rs):.1f} | {max(r['peak_rss_mb'] for r in rs):.0f} "
-                f"| {sum(r['timed_out'] for r in rs)} |")
-
-    out = [
-        "| set | tasks | pass@1 | pass@2 | median s | total s | median tokens | median out tokens "
-        "| median requests | median CPU s | peak RSS MB | timeouts |",
-        "|---|---|---|---|---|---|---|---|---|---|---|---|",
-    ]
-    for lang in sorted({r["lang"] for r in rows}):
-        out.append(line(lang, [r for r in rows if r["lang"] == lang]))
-    out.append(line("all", rows))
-    return "\n".join(out)
+def rescore_task(row, args, run_dir):
+    """Score a task's kept solution against the original tests in a fresh exercise dir."""
+    ex = Exercise(args.repo, row["task"])
+    workdir = tempfile.mkdtemp(prefix="ot-rescore-")
+    try:
+        ex.prepare(workdir)
+        found = ex.restore(os.path.join(run_dir, "work", ex.name), workdir)
+        ok, out, test_s, scored = ex.test(workdir, test_env(args))
+    finally:
+        shutil.rmtree(workdir, ignore_errors=True)
+    return {**row, **scored, "rescore_pass": ok, "rescore_files": found, "rescore_test_s": round(test_s, 2)}
 
 
-def read_rows(path):
-    with open(path) as f:
-        return [json.loads(line) for line in f if line.strip()]
+def cmd_rescore(args):
+    run_dir = os.path.abspath(args.run)
+    rows = report.read_rows(os.path.join(run_dir, "results.jsonl"))
+    with concurrent.futures.ThreadPoolExecutor(max_workers=args.jobs) as pool:
+        scored = list(pool.map(lambda r: rescore_task(r, args, run_dir), rows))
+    with open(os.path.join(run_dir, "rescored.jsonl"), "w") as f:
+        for r in scored:
+            f.write(json.dumps(r) + "\n")
+    for r in scored:
+        print(f"{r['task']:32} {r['tests_passed']:3}/{r['tests_total']:<3} partial={r['partial']:.3f} "
+              f"pass={r['rescore_pass']!s:5} files={r['rescore_files']}")
+    text = summary_text(run_dir, scored)
+    with open(os.path.join(run_dir, "summary.rescored.txt"), "w") as f:
+        f.write(text)
+    print(text)
+
+
+def summary_text(run_dir, rows):
+    meta = os.path.join(run_dir, "meta.json")
+    head = ""
+    if os.path.exists(meta):
+        with open(meta) as f:
+            head = json.dumps(json.load(f)) + "\n\n"
+    return f"{head}{report.summary(rows)}\n"
+
+
+def run_label(args):
+    """The ablation a run is named for: --label, or the ot config file's name.
+
+    It ends up in thumbs session ids, which take letters, digits, '-', '_'
+    and '.', so "+guards" (a lever added to pi-equiv) becomes "plus-guards".
+    """
+    label = args.label
+    if label is None and args.agent == "ot" and args.thumbs_config:
+        label = os.path.splitext(os.path.basename(args.thumbs_config))[0]
+    label = (label or "").replace("+", "plus-")
+    return re.sub(r"[^A-Za-z0-9._-]+", "-", label).strip("-")
 
 
 def cmd_run(args):
+    if args.pi_provider:
+        args.no_proxy = True
+    if args.thumbs_config:
+        # The agent runs in the exercise dir, so a relative path would miss.
+        args.thumbs_config = os.path.abspath(os.path.expanduser(args.thumbs_config))
     names = load_subset(args.subset)
     if args.only:
         names = [n for n in names if n in args.only]
     stamp = time.strftime("%Y%m%d-%H%M%S")
-    run_dir = os.path.join(args.runs, f"{args.agent}-{stamp}")
+    label = run_label(args)
+    run_dir = os.path.join(args.runs, "-".join(p for p in (args.agent, label, stamp) if p))
     os.makedirs(run_dir)
-    proxy = Proxy(args.upstream, os.path.join(run_dir, "proxy.jsonl"))
-    agent = AGENTS[args.agent](args, run_dir, proxy.base_url)
-    commit = subprocess.run(["git", "-C", args.repo, "rev-parse", "HEAD"], capture_output=True, text=True).stdout.strip()
-    meta = {"agent": args.agent, "version": agent.version(), "model": args.model, "upstream": args.upstream,
-            "polyglot_commit": commit, "timeout_s": args.timeout, "tries": args.tries,
-            "command": " ".join(sys.argv), "started": stamp}
+    if args.agent == "ot" and args.thumbs_config:
+        shutil.copy(args.thumbs_config, os.path.join(run_dir, "thumbs-config.toml"))
+    proxy = None if args.no_proxy else Proxy(args.upstream, os.path.join(run_dir, "proxy.jsonl"))
+    base_url = proxy.base_url if proxy else api_base(args.upstream)
+    agent = AGENTS[args.agent](args, run_dir, base_url)
+    commit = subprocess.run(["git", "-C", args.repo, "rev-parse", "HEAD"],
+                            capture_output=True, text=True).stdout.strip()
+    meta = {"agent": args.agent, "version": agent.version(), "model": args.pi_model or args.model,
+            "upstream": args.upstream, "kind": args.kind, "proxy": not args.no_proxy,
+            "pi_provider": args.pi_provider, "api_key_cmd": bool(args.api_key_cmd),
+            "subset": os.path.basename(args.subset), "polyglot_commit": commit,
+            "timeout_s": args.timeout, "tries": args.tries, "label": label,
+            "command": " ".join(redact_argv(sys.argv)), "started": stamp}
+    if args.agent == "ot":
+        meta.update({"thumbs_bin": agent.bin, "thumbs_config": args.thumbs_config, "continues": agent.can_continue()})
     with open(os.path.join(run_dir, "meta.json"), "w") as f:
         json.dump(meta, f, indent=2)
     print(f"run dir {run_dir}", flush=True)
@@ -390,12 +666,14 @@ def cmd_run(args):
             with open(os.path.join(run_dir, "results.jsonl"), "a") as f:
                 f.write(json.dumps(row) + "\n")
             print(f"{name:32} pass@1={row['pass@1']!s:5} pass@2={row['pass@2']!s:5} "
-                  f"{row['wall_s']:7.1f}s {row['requests']:3} req {row['prompt_tokens']:7} in "
-                  f"{row['completion_tokens']:6} out", flush=True)
+                  f"{row['tests_passed']:3}/{row['tests_total']:<3} {row['wall_s']:7.1f}s "
+                  f"{report.fmt(row['requests']):>3} req {report.fmt(row['prompt_tokens']):>7} in "
+                  f"{report.fmt(row['completion_tokens']):>6} out", flush=True)
     finally:
-        proxy.stop()
+        if proxy:
+            proxy.stop()
     if rows:
-        text = f"{json.dumps(meta)}\n\n{summary(rows)}\n"
+        text = summary_text(run_dir, rows)
         with open(os.path.join(run_dir, "summary.txt"), "w") as f:
             f.write(text)
         print(text)
@@ -404,30 +682,59 @@ def cmd_run(args):
 def main():
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     sub = ap.add_subparsers(dest="cmd", required=True)
+    repo = os.path.join(BENCH, "polyglot-benchmark")
+    venv = os.path.join(BENCH, "venv")
+
     run = sub.add_parser("run", help="run an agent on the subset")
     run.add_argument("--agent", choices=sorted(AGENTS), required=True)
     run.add_argument("--subset", default=os.path.join(HERE, "polyglot_subset.txt"))
     run.add_argument("--only", nargs="*", help="exercise names from the subset, e.g. python/bowling")
-    run.add_argument("--repo", default=os.path.join(BENCH, "polyglot-benchmark"))
+    run.add_argument("--repo", default=repo)
     run.add_argument("--runs", default=os.path.join(BENCH, "runs"))
-    run.add_argument("--venv", default=os.path.join(BENCH, "venv"))
-    run.add_argument("--upstream", default="http://127.0.0.1:8080")
+    run.add_argument("--venv", default=venv)
+    run.add_argument("--upstream", default="http://127.0.0.1:8080",
+                     help="model server root: the proxy's target, or the agent's with --no-proxy")
+    run.add_argument("--kind", choices=["openai", "anthropic", "anthropic-bearer"], default="openai",
+                     help="the upstream API")
+    run.add_argument("--api-key-cmd", help="shell command that prints the API key; the key is never logged")
+    run.add_argument("--no-proxy", action="store_true",
+                     help="the agent talks to --upstream directly; tokens come from its own report")
     run.add_argument("--model", default="gemma-4-e4b")
     run.add_argument("--context", type=int, default=32768, help="context window to tell the agent about")
     run.add_argument("--timeout", type=float, default=300, help="wall-clock seconds per agent turn")
     run.add_argument("--tries", type=int, default=2)
     run.add_argument("--pi-bin", default=os.environ.get("PI_BIN", "pi"))
-    run.add_argument("--thumbs-bin", default="thumbs")
-    sub.add_parser("subset", help="print the subset pick").add_argument(
-        "--repo", default=os.path.join(BENCH, "polyglot-benchmark"))
-    sub.add_parser("summary", help="summarize a results.jsonl").add_argument("results")
+    run.add_argument("--pi-provider", help="a provider built into Pi (implies --no-proxy)")
+    run.add_argument("--pi-model", help="Pi's model id for --pi-provider (default --model)")
+    run.add_argument("--thumbs-bin", help="default: the newest target/*/release/thumbs in this repo")
+    run.add_argument("--thumbs-config", help="config file for thumbs run (an experiment or ablation, rule 16)")
+    run.add_argument("--label", help="names the run dir <agent>-<label>-<timestamp> "
+                     "(default for ot: the --thumbs-config file's name)")
+
+    rescore = sub.add_parser("rescore", help="recompute partial credit for a run from its kept solutions")
+    rescore.add_argument("run", help="run dir holding results.jsonl and work/")
+    rescore.add_argument("--repo", default=repo)
+    rescore.add_argument("--venv", default=venv)
+    rescore.add_argument("--jobs", type=int, default=4)
+
+    sub.add_parser("subset", help="print the subset pick").add_argument("--repo", default=repo)
+    sub.add_parser("summary", help="summarize a run dir or results.jsonl").add_argument("results")
+    compare = sub.add_parser("compare", help="side-by-side table for two runs")
+    compare.add_argument("a", help="run dir or results.jsonl")
+    compare.add_argument("b", help="run dir or results.jsonl")
+
     args = ap.parse_args()
     if args.cmd == "run":
         cmd_run(args)
+    elif args.cmd == "rescore":
+        cmd_rescore(args)
     elif args.cmd == "subset":
         print("\n".join(make_subset(args.repo)))
+    elif args.cmd == "compare":
+        print(report.compare(report.read_rows(args.a), report.read_rows(args.b),
+                             report.label(args.a), report.label(args.b)))
     else:
-        print(summary(read_rows(args.results)))
+        print(report.summary(report.read_rows(args.results)))
 
 
 if __name__ == "__main__":

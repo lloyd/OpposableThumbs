@@ -193,6 +193,7 @@ fn node_with(
         defaults,
         cwd,
         model_factory: factory,
+        main_session: true,
     });
     for t in tools {
         node.register(t);
@@ -844,4 +845,302 @@ async fn tools_put_runs_a_command_and_announces_the_change() {
     })
     .unwrap();
     assert!(matches!(rx.recv().await.unwrap(), ServerMsg::Error { .. }));
+}
+
+fn fixed_node(trace_dir: &std::path::Path, model: Arc<FakeModel>, main_session: bool) -> Arc<Node> {
+    let factory: ModelFactory = Arc::new(move |_| Ok(model.clone() as Arc<dyn Model>));
+    let node = Node::new(NodeOptions {
+        trace_dir: trace_dir.to_path_buf(),
+        defaults: SessionConfig::default(),
+        cwd: std::env::temp_dir(),
+        model_factory: factory,
+        main_session,
+    });
+    node.register(echo("echo", "echoes"));
+    node
+}
+
+#[tokio::test]
+async fn a_session_resumes_from_its_trace() {
+    let dir = temp_dir("resume");
+    let first = FakeModel::new(
+        "fake",
+        vec![
+            Reply::Calls(vec![("echo", r#"{"n":1}"#.into())]),
+            Reply::Text("first done"),
+        ],
+    );
+    let node = fixed_node(&dir, first, false);
+    assert!(node.sessions().is_empty(), "no main without main_session");
+    let s = node.open_session(Some("r1".into()), None, None).unwrap();
+    node.run_turn(&s, "hi").await.unwrap();
+    let before = node.events(&s).unwrap();
+    drop(node);
+
+    let second = FakeModel::new("fake", vec![Reply::Text("second done")]);
+    let node = fixed_node(&dir, second.clone(), false);
+    assert!(node.resume_session("nope", None, None).is_err());
+    let s = node.resume_session("r1", None, None).unwrap();
+    let done = node.run_turn(&s, "again").await.unwrap();
+    assert_eq!(done.text, "second done");
+
+    let req = &second.requests()[0];
+    let roles: Vec<Role> = req.messages.iter().map(|m| m.role).collect();
+    assert_eq!(
+        roles,
+        vec![
+            Role::System,
+            Role::User,
+            Role::Assistant,
+            Role::Tool,
+            Role::Assistant,
+            Role::User
+        ]
+    );
+    assert_eq!(req.messages[1].content, "hi");
+    assert_eq!(req.messages[2].tool_calls[0].name, "echo");
+    assert_eq!(req.messages[3].content, r#"echo {"n":1}"#);
+    assert_eq!(req.messages[4].content, "first done");
+    assert_eq!(req.messages[5].content, "again");
+
+    let after = node.events(&s).unwrap();
+    assert_eq!(after[..before.len()], before[..]);
+    let seqs: Vec<u64> = after.iter().map(|e| e.seq).collect();
+    assert_eq!(seqs, (1..=after.len() as u64).collect::<Vec<_>>());
+    let lines = std::fs::read_to_string(dir.join("r1.jsonl")).unwrap();
+    assert_eq!(lines.lines().count(), after.len());
+    assert_eq!(
+        kinds(&after)
+            .iter()
+            .filter(|k| **k == "session.opened")
+            .count(),
+        1
+    );
+}
+
+struct Fail;
+
+#[async_trait]
+impl Tool for Fail {
+    fn spec(&self) -> ToolSpec {
+        spec("fail", "always fails")
+    }
+    async fn call(&self, _cx: ToolCx, _input: Value) -> ToolResult {
+        ToolResult::err("no luck")
+    }
+}
+
+#[tokio::test]
+async fn a_repeated_failing_call_is_called_out_then_ends_the_turn() {
+    let model = FakeModel::new(
+        "fake",
+        vec![
+            Reply::Calls(vec![("fail", r#"{"a":1,"b":2}"#.into())]),
+            Reply::Calls(vec![("fail", r#"{ "b": 2, "a": 1 }"#.into())]),
+            Reply::Calls(vec![("fail", r#"{"a":3}"#.into())]),
+            Reply::Calls(vec![("fail", r#"{"a":1,"b":2}"#.into())]),
+            Reply::Calls(vec![("fail", r#"{"a":1,"b":2}"#.into())]),
+            Reply::Text("a new turn starts clean"),
+        ],
+    );
+    let (node, _) = node_with("repeat", vec![model.clone()], vec![]);
+    node.register(Arc::new(Fail));
+    let s = node.open_session(None, None, None).unwrap();
+    let turn = node.run_turn(&s, "go").await.unwrap();
+    assert_eq!((turn.reason.as_str(), turn.steps), ("stuck", 4));
+    let results = tool_messages(&model.requests()[3]);
+    assert_eq!(results.len(), 3);
+    assert_eq!(results[0], "error: no luck");
+    assert!(results[1].contains("already failed"), "{}", results[1]);
+    assert!(!results[2].contains("already failed"), "{}", results[2]);
+    let turn = node.run_turn(&s, "again").await.unwrap();
+    assert_eq!(turn.text, "a new turn starts clean");
+    let last = tool_messages(&model.requests()[5]);
+    assert_eq!(
+        last.len(),
+        5,
+        "the stuck call's result stays in the conversation"
+    );
+    assert!(!last[4].contains("already failed"), "{}", last[4]);
+}
+
+/// Fails with a different message every time, like tests rerun after a fix.
+#[derive(Default)]
+struct Flaky(std::sync::atomic::AtomicU32);
+
+#[async_trait]
+impl Tool for Flaky {
+    fn spec(&self) -> ToolSpec {
+        spec("flaky", "fails differently each time")
+    }
+    async fn call(&self, _cx: ToolCx, _input: Value) -> ToolResult {
+        let n = self.0.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        ToolResult::err(format!("{n} tests failed"))
+    }
+}
+
+#[tokio::test]
+async fn a_repeat_is_the_same_call_with_the_same_result() {
+    let model = FakeModel::new(
+        "fake",
+        vec![
+            Reply::Calls(vec![("echo", r#"{"x":1}"#.into())]),
+            Reply::Calls(vec![("echo", r#"{"x":1}"#.into())]),
+            Reply::Calls(vec![("flaky", "{}".into())]),
+            Reply::Calls(vec![("flaky", "{}".into())]),
+            Reply::Calls(vec![("flaky", "{}".into())]),
+            Reply::Text("done"),
+        ],
+    );
+    let (node, _) = node_with("same", vec![model.clone()], vec![]);
+    node.register(echo("echo", "echoes"));
+    node.register(Arc::new(Flaky::default()));
+    let s = node.open_session(None, None, None).unwrap();
+    let turn = node.run_turn(&s, "go").await.unwrap();
+    let results = tool_messages(&model.requests().last().unwrap().clone());
+    assert_eq!(
+        turn.reason, "done",
+        "a changing result is never stuck: {results:?}"
+    );
+    let results = tool_messages(&model.requests()[5]);
+    assert_eq!(results[0], r#"echo {"x":1}"#);
+    assert!(results[1].starts_with("[Same result"), "{}", results[1]);
+    assert!(
+        results[2..].iter().all(|r| !r.contains("already failed")),
+        "{results:?}"
+    );
+}
+
+#[tokio::test]
+async fn a_tool_failing_again_and_again_ends_the_turn() {
+    let script = (0..7)
+        .map(|_| Reply::Calls(vec![("flaky", "{}".into())]))
+        .chain([Reply::Text("unreached")])
+        .collect();
+    let model = FakeModel::new("fake", script);
+    let (node, _) = node_with("streak", vec![model.clone()], vec![]);
+    node.register(Arc::new(Flaky::default()));
+    let s = node.open_session(None, None, None).unwrap();
+    let turn = node.run_turn(&s, "go").await.unwrap();
+    assert_eq!((turn.reason.as_str(), turn.steps), ("stuck", 6));
+    let results = tool_messages(&model.requests()[5]);
+    assert!(!results[1].contains("in a row"), "{}", results[1]);
+    assert!(
+        results[2].contains("3 failed flaky calls in a row"),
+        "{}",
+        results[2]
+    );
+}
+
+/// Pi's loop: no guard, no prefix.  Every result reaches the model as the
+/// tool said it, and only `max_steps` ends the turn early.
+#[tokio::test]
+async fn with_the_guards_off_every_result_goes_back_plain() {
+    let script = (0..4)
+        .map(|_| Reply::Calls(vec![("fail", r#"{"a":1}"#.into())]))
+        .chain((0..7).map(|_| Reply::Calls(vec![("flaky", "{}".into())])))
+        .chain((0..2).map(|_| Reply::Calls(vec![("echo", r#"{"x":1}"#.into())])))
+        .chain([Reply::Text("done")])
+        .collect();
+    let model = FakeModel::new("fake", script);
+    let (node, _) = node_with("noguards", vec![model.clone()], vec![]);
+    node.register(Arc::new(Fail));
+    node.register(Arc::new(Flaky::default()));
+    node.register(echo("echo", "echoes"));
+    let off = json!({
+        "guards": {"repeats": false, "streak_note": 0, "stuck_after": 0, "streak_stuck": 0},
+        "error_prefix": false
+    });
+    let s = node.open_session(None, None, Some(off)).unwrap();
+    let turn = node.run_turn(&s, "go").await.unwrap();
+    assert_eq!((turn.reason.as_str(), turn.steps), ("done", 14));
+    let results = tool_messages(model.requests().last().unwrap());
+    assert_eq!(results[..4], ["no luck"; 4]);
+    assert!(
+        results[4..11]
+            .iter()
+            .enumerate()
+            .all(|(i, r)| *r == format!("{i} tests failed")),
+        "{results:?}"
+    );
+    assert_eq!(results[11..], [r#"echo {"x":1}"#; 2]);
+}
+
+#[tokio::test]
+async fn each_guard_turns_off_alone() {
+    let script = (0..4)
+        .map(|_| Reply::Calls(vec![("fail", r#"{"a":1}"#.into())]))
+        .chain([Reply::Text("done")])
+        .chain((0..4).map(|_| Reply::Calls(vec![("flaky", "{}".into())])))
+        .chain([Reply::Text("done")])
+        .collect();
+    let model = FakeModel::new("fake", script);
+    let (node, _) = node_with("oneguard", vec![model.clone()], vec![]);
+    node.register(Arc::new(Fail));
+    node.register(Arc::new(Flaky::default()));
+    let cfg = json!({"guards": {"stuck_after": 0}});
+    let s = node.open_session(None, None, Some(cfg)).unwrap();
+    let turn = node.run_turn(&s, "go").await.unwrap();
+    assert_eq!(
+        turn.reason, "done",
+        "no stuck stop, and the streak stop is at 6"
+    );
+    let results = tool_messages(&model.requests()[4]);
+    assert_eq!(results[0], "error: no luck");
+    assert!(results[1..].iter().all(|r| r.contains("already failed")));
+    let cfg = json!({"guards": {"streak_note": 0}});
+    let s = node.open_session(None, None, Some(cfg)).unwrap();
+    node.run_turn(&s, "go").await.unwrap();
+    let results = tool_messages(model.requests().last().unwrap());
+    assert_eq!(results.len(), 4);
+    assert!(
+        results.iter().all(|r| !r.contains("in a row")),
+        "{results:?}"
+    );
+}
+
+#[tokio::test]
+async fn tool_text_and_order_shape_what_the_model_reads() {
+    let model = FakeModel::new("fake", vec![Reply::Text("a"), Reply::Text("b")]);
+    let (node, _) = node_with("tooltext", vec![model.clone()], vec![]);
+    for name in ["mid", "alpha", "zeta"] {
+        node.register(echo(name, "its own words"));
+    }
+    let schema = json!({"type": "object", "properties": {"q": {"type": "string"}}});
+    let cfg = json!({
+        "tool_order": ["zeta", "alpha", "not-registered"],
+        "tool_text": {"alpha": {"description": "new words", "input_schema": schema}}
+    });
+    let shaped = node.open_session(None, None, Some(cfg)).unwrap();
+    node.run_turn(&shaped, "go").await.unwrap();
+    let plain = node.open_session(None, None, None).unwrap();
+    node.run_turn(&plain, "go").await.unwrap();
+    let names = |r: &ChatRequest| r.tools.iter().map(|t| t.name.clone()).collect::<Vec<_>>();
+    let reqs = model.requests();
+    assert_eq!(names(&reqs[0]), ["zeta", "alpha", "mid"]);
+    assert_eq!(reqs[0].tools[1].description, "new words");
+    assert_eq!(reqs[0].tools[1].input_schema, schema);
+    assert_eq!(reqs[0].tools[2].description, "its own words");
+    assert_eq!(names(&reqs[1]), ["alpha", "mid", "zeta"]);
+    assert_eq!(reqs[1].tools[0].description, "its own words");
+}
+
+#[tokio::test]
+async fn a_resumed_session_keeps_its_error_prefix_setting() {
+    let dir = temp_dir("resume-plain");
+    let first = FakeModel::new("fake", vec![Reply::Calls(vec![("fail", "{}".into())])]);
+    let cfg = json!({"error_prefix": false, "max_steps": 1});
+    let node = fixed_node(&dir, first, false);
+    node.register(Arc::new(Fail));
+    let s = node
+        .open_session(Some("p1".into()), None, Some(cfg.clone()))
+        .unwrap();
+    assert_eq!(node.run_turn(&s, "hi").await.unwrap().reason, "max_steps");
+    drop(node);
+    let second = FakeModel::new("fake", vec![Reply::Text("ok")]);
+    let node = fixed_node(&dir, second.clone(), false);
+    node.register(Arc::new(Fail));
+    let s = node.resume_session("p1", None, Some(cfg)).unwrap();
+    node.run_turn(&s, "again").await.unwrap();
+    assert_eq!(tool_messages(&second.requests()[0]), ["no luck"]);
 }

@@ -1,0 +1,725 @@
+//! The built `thumbs` binary end to end, against a scripted fake
+//! OpenAI-compatible server: a tokio listener that answers each chat
+//! completion with the next canned SSE stream and keeps what it was sent.
+
+use std::path::{Path, PathBuf};
+use std::process::{Output, Stdio};
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+use futures_util::{SinkExt, StreamExt};
+use serde_json::{Value, json};
+use thumbs_proto::{ClientMsg, EventKind, ServerMsg, to_line};
+use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
+use tokio::net::{TcpListener, TcpStream};
+use tokio::process::{Child, Command};
+use tokio::time::timeout;
+use tokio_tungstenite::tungstenite::Message;
+
+const BIN: &str = env!("CARGO_BIN_EXE_thumbs");
+const WAIT: Duration = Duration::from_secs(30);
+
+enum Reply {
+    Text(&'static str),
+    Call(String, Value),
+}
+
+/// A fake model server.  Replies run in order; past the end it says "(done)".
+struct Fake {
+    url: String,
+    seen: Arc<Mutex<Vec<Value>>>,
+}
+
+impl Fake {
+    async fn start(script: Vec<Reply>) -> Fake {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}/v1", listener.local_addr().unwrap());
+        let seen = Arc::new(Mutex::new(Vec::new()));
+        let log = seen.clone();
+        tokio::spawn(async move {
+            let mut script = script.into_iter();
+            loop {
+                let (mut sock, _) = listener.accept().await.unwrap();
+                let body = read_body(&mut sock).await;
+                log.lock().unwrap().push(body);
+                let reply = script.next().unwrap_or(Reply::Text("(done)"));
+                sock.write_all(sse(reply).as_bytes()).await.unwrap();
+                let _ = sock.shutdown().await;
+            }
+        });
+        Fake { url, seen }
+    }
+
+    fn requests(&self) -> Vec<Value> {
+        self.seen.lock().unwrap().clone()
+    }
+}
+
+async fn read_body(sock: &mut TcpStream) -> Value {
+    let mut buf = Vec::new();
+    let mut chunk = [0u8; 8192];
+    loop {
+        let n = sock.read(&mut chunk).await.unwrap();
+        assert!(n > 0, "client hung up mid-request");
+        buf.extend_from_slice(&chunk[..n]);
+        let Some(end) = buf.windows(4).position(|w| w == b"\r\n\r\n") else {
+            continue;
+        };
+        let head = String::from_utf8_lossy(&buf[..end]).to_ascii_lowercase();
+        let len: usize = head
+            .lines()
+            .find_map(|l| l.strip_prefix("content-length:"))
+            .map_or(0, |v| v.trim().parse().unwrap());
+        while buf.len() < end + 4 + len {
+            let n = sock.read(&mut chunk).await.unwrap();
+            buf.extend_from_slice(&chunk[..n]);
+        }
+        return serde_json::from_slice(&buf[end + 4..end + 4 + len]).unwrap();
+    }
+}
+
+fn sse(reply: Reply) -> String {
+    let mut events = Vec::new();
+    let finish = match reply {
+        Reply::Text(t) => {
+            let (a, b) = t.split_at(t.len() / 2);
+            for part in [a, b] {
+                events.push(json!({"choices": [{"index": 0, "delta": {"content": part}}]}));
+            }
+            "stop"
+        }
+        Reply::Call(name, args) => {
+            events.push(json!({"choices": [{"index": 0, "delta": {"tool_calls": [{
+                "index": 0, "id": "call_1", "type": "function",
+                "function": {"name": name, "arguments": args.to_string()}
+            }]}}]}));
+            "tool_calls"
+        }
+    };
+    events.push(json!({"choices": [{"index": 0, "delta": {}, "finish_reason": finish}]}));
+    events.push(json!({"choices": [], "usage": {
+        "prompt_tokens": 100, "completion_tokens": 10,
+        "prompt_tokens_details": {"cached_tokens": 40}
+    }}));
+    let mut body: String = events.iter().map(|e| format!("data: {e}\n\n")).collect();
+    body.push_str("data: [DONE]\n\n");
+    format!("HTTP/1.1 200 OK\r\ncontent-type: text/event-stream\r\nconnection: close\r\n\r\n{body}")
+}
+
+/// A scratch directory with a working dir, a trace dir and a config file.
+struct Scratch {
+    root: PathBuf,
+}
+
+impl Scratch {
+    fn new(name: &str, config: &str) -> Scratch {
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let root =
+            std::env::temp_dir().join(format!("thumbs-e2e-{name}-{}-{nanos}", std::process::id()));
+        std::fs::create_dir_all(root.join("work")).unwrap();
+        std::fs::write(root.join("config.toml"), config).unwrap();
+        Scratch { root }
+    }
+    fn work(&self) -> PathBuf {
+        self.root.join("work")
+    }
+    fn traces(&self) -> PathBuf {
+        self.root.join("traces")
+    }
+    /// `thumbs` with this scratch's config and trace dir, and the model
+    /// pointed at `fake`.
+    fn cmd(&self, fake: Option<&Fake>, args: &[&str]) -> Command {
+        let mut c = Command::new(BIN);
+        c.arg("--config")
+            .arg(self.root.join("config.toml"))
+            .arg("--trace-dir")
+            .arg(self.traces());
+        let mut model = vec![];
+        if let Some(f) = fake {
+            model = vec![
+                "--base-url".to_string(),
+                f.url.clone(),
+                "--model".into(),
+                "fake".into(),
+            ];
+        }
+        let sub = args[0];
+        c.args(&args[..1]);
+        if matches!(sub, "run" | "node") {
+            c.args(&model).arg("--cwd").arg(self.work());
+        }
+        c.args(&args[1..]).kill_on_drop(true);
+        c
+    }
+    async fn out(&self, fake: Option<&Fake>, args: &[&str]) -> Output {
+        let o = timeout(WAIT, self.cmd(fake, args).output())
+            .await
+            .expect("thumbs took too long")
+            .unwrap();
+        assert!(
+            o.status.success(),
+            "thumbs {args:?} failed: {}\n{}",
+            String::from_utf8_lossy(&o.stdout),
+            String::from_utf8_lossy(&o.stderr)
+        );
+        o
+    }
+    async fn text(&self, args: &[&str]) -> String {
+        String::from_utf8(self.out(None, args).await.stdout).unwrap()
+    }
+}
+
+fn tool_names(req: &Value) -> Vec<String> {
+    req["tools"]
+        .as_array()
+        .map(|ts| {
+            ts.iter()
+                .map(|t| t["function"]["name"].as_str().unwrap().to_string())
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+fn roles(req: &Value) -> Vec<String> {
+    req["messages"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|m| m["role"].as_str().unwrap().to_string())
+        .collect()
+}
+
+#[tokio::test]
+async fn run_json_calls_a_tool_and_the_trace_commands_read_it() {
+    let fake = Fake::start(vec![
+        Reply::Call("bash".into(), json!({"command": "echo hi > out.txt"})),
+        Reply::Text("all done"),
+    ])
+    .await;
+    let s = Scratch::new("run", "");
+    let o = s
+        .out(
+            Some(&fake),
+            &["run", "--json", "--tools", "pi", "make", "out.txt"],
+        )
+        .await;
+    let r: Value = serde_json::from_slice(&o.stdout).unwrap();
+    assert_eq!(r["text"], "all done");
+    assert_eq!(r["reason"], "done");
+    assert_eq!(r["steps"], 2);
+    assert_eq!(r["tokens_in"], 200);
+    assert_eq!(r["tokens_out"], 20);
+    assert_eq!(r["cached"], 80);
+    assert!(r["ms"].is_u64());
+    let session = r["session"].as_str().unwrap().to_string();
+    assert!(Path::new(r["trace"].as_str().unwrap()).is_file());
+    assert_eq!(
+        std::fs::read_to_string(s.work().join("out.txt")).unwrap(),
+        "hi\n"
+    );
+    let stderr = String::from_utf8_lossy(&o.stderr);
+    assert!(stderr.contains("> bash"), "{stderr}");
+    assert!(stderr.contains("all done"), "{stderr}");
+
+    let reqs = fake.requests();
+    assert_eq!(reqs.len(), 2);
+    assert_eq!(tool_names(&reqs[0]), ["bash", "edit", "read", "write"]);
+    assert_eq!(reqs[0]["messages"][1]["content"], "make out.txt");
+    assert_eq!(roles(&reqs[1]), ["system", "user", "assistant", "tool"]);
+
+    let ls = s.text(&["trace", "ls"]).await;
+    assert!(ls.contains(&session), "{ls}");
+    let calls = s.text(&["trace", "calls", &session]).await;
+    assert!(calls.contains("bash"), "{calls}");
+    let show = s.text(&["trace", "show"]).await;
+    assert!(
+        show.contains("tool.called") || show.contains("bash"),
+        "{show}"
+    );
+    let trace = std::fs::read_to_string(r["trace"].as_str().unwrap()).unwrap();
+    let called = trace
+        .lines()
+        .map(|l| serde_json::from_str::<Value>(l).unwrap())
+        .find(|e| e["kind"] == "tool.called")
+        .unwrap();
+    let why = s
+        .text(&["trace", "why", &session, &called["seq"].to_string()])
+        .await;
+    assert!(why.contains("make out.txt"), "{why}");
+    let stats = s.text(&["trace", "stats"]).await;
+    assert!(stats.contains("bash"), "{stats}");
+    let hits = s
+        .text(&["trace", "search", "echo hi", "--kind", "tool.called"])
+        .await;
+    assert!(hits.contains(&session), "{hits}");
+    let page = s.text(&["trace", "html", &session]).await;
+    let html = std::fs::read_to_string(page.trim()).unwrap();
+    assert!(html.contains("<html") && html.contains("bash"));
+    let index = s.text(&["trace", "html"]).await;
+    assert!(index.trim().ends_with("index.html"));
+}
+
+#[tokio::test]
+async fn continue_resumes_the_conversation_from_the_trace() {
+    let fake = Fake::start(vec![
+        Reply::Call("write".into(), json!({"path": "a.txt", "content": "one"})),
+        Reply::Text("wrote it"),
+        Reply::Text("it says one"),
+    ])
+    .await;
+    let s = Scratch::new("continue", "");
+    s.out(
+        Some(&fake),
+        &["run", "--tools", "pi", "--session", "task1", "write a.txt"],
+    )
+    .await;
+    let o = s
+        .out(
+            Some(&fake),
+            &[
+                "run",
+                "--tools",
+                "pi",
+                "--json",
+                "--continue",
+                "--session",
+                "task1",
+                "what does it say?",
+            ],
+        )
+        .await;
+    let r: Value = serde_json::from_slice(&o.stdout).unwrap();
+    assert_eq!(r["session"], "task1");
+    assert_eq!(r["text"], "it says one");
+    assert_eq!(r["steps"], 1);
+
+    let reqs = fake.requests();
+    let third = &reqs[2];
+    assert_eq!(
+        roles(third),
+        ["system", "user", "assistant", "tool", "assistant", "user"]
+    );
+    let msgs = third["messages"].as_array().unwrap();
+    assert_eq!(msgs[0], reqs[0]["messages"][0], "same system prompt");
+    assert_eq!(msgs[1]["content"], "write a.txt");
+    assert_eq!(msgs[4]["content"], "wrote it");
+    assert_eq!(msgs[5]["content"], "what does it say?");
+    assert_eq!(tool_names(third), tool_names(&reqs[0]));
+
+    let trace = std::fs::read_to_string(s.traces().join("task1.jsonl")).unwrap();
+    let kinds: Vec<String> = trace
+        .lines()
+        .map(|l| serde_json::from_str::<Value>(l).unwrap()["kind"].to_string())
+        .collect();
+    assert_eq!(kinds.iter().filter(|k| *k == "\"turn.started\"").count(), 2);
+    assert_eq!(
+        kinds.iter().filter(|k| *k == "\"session.opened\"").count(),
+        1
+    );
+
+    let o = s
+        .out(Some(&fake), &["run", "--continue", "--json", "and now?"])
+        .await;
+    let r: Value = serde_json::from_slice(&o.stdout).unwrap();
+    assert_eq!(r["session"], "task1", "--continue alone takes the newest");
+}
+
+/// Reads lines from a child's stdout as server messages.
+struct Lines {
+    inner: tokio::io::Lines<BufReader<tokio::process::ChildStdout>>,
+}
+
+impl Lines {
+    async fn next(&mut self) -> ServerMsg {
+        let line = timeout(WAIT, self.inner.next_line())
+            .await
+            .expect("no message from the node")
+            .unwrap()
+            .expect("the node closed stdout");
+        serde_json::from_str(&line).unwrap_or_else(|e| panic!("{e}: {line}"))
+    }
+}
+
+#[tokio::test]
+async fn node_stdio_speaks_the_protocol_and_exits_when_stdin_closes() {
+    let fake = Fake::start(vec![
+        Reply::Call("bash".into(), json!({"command": "echo from-stdio"})),
+        Reply::Text("hello there"),
+    ])
+    .await;
+    let s = Scratch::new("stdio", "");
+    let mut child = s
+        .cmd(Some(&fake), &["node", "--stdio"])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::inherit())
+        .spawn()
+        .unwrap();
+    let mut stdin = child.stdin.take().unwrap();
+    let mut lines = Lines {
+        inner: BufReader::new(child.stdout.take().unwrap()).lines(),
+    };
+    let send = |m: ClientMsg| format!("{}\n", to_line(&m));
+    stdin
+        .write_all(
+            send(ClientMsg::Hello {
+                client: "test".into(),
+                filter: None,
+            })
+            .as_bytes(),
+        )
+        .await
+        .unwrap();
+    assert!(
+        matches!(lines.next().await, ServerMsg::Welcome { sessions, .. } if sessions[0].id == "main")
+    );
+    stdin.write_all(b"not json\n").await.unwrap();
+    assert!(matches!(lines.next().await, ServerMsg::Error { .. }));
+    stdin
+        .write_all(
+            send(ClientMsg::Attach {
+                session: "main".into(),
+                from: 0,
+            })
+            .as_bytes(),
+        )
+        .await
+        .unwrap();
+    let mut kinds = vec![];
+    loop {
+        match lines.next().await {
+            ServerMsg::Event(e) => kinds.push(e.kind.name()),
+            ServerMsg::Live { .. } => break,
+            m => panic!("unexpected {m:?}"),
+        }
+    }
+    assert_eq!(kinds, ["session.opened"]);
+    stdin
+        .write_all(
+            send(ClientMsg::Say {
+                session: "main".into(),
+                text: "hi".into(),
+            })
+            .as_bytes(),
+        )
+        .await
+        .unwrap();
+    let mut text = String::new();
+    loop {
+        let ServerMsg::Event(e) = lines.next().await else {
+            continue;
+        };
+        kinds.push(e.kind.name());
+        match e.kind {
+            EventKind::TextDelta { text: t } => text.push_str(&t),
+            EventKind::TurnEnded { reason, .. } => {
+                assert_eq!(reason, "done");
+                break;
+            }
+            _ => {}
+        }
+    }
+    assert_eq!(text, "hello there");
+    for k in [
+        "inbox.received",
+        "turn.started",
+        "model.called",
+        "tool.called",
+        "tool.returned",
+        "text.delta",
+        "message",
+    ] {
+        assert!(kinds.contains(&k), "no {k} in {kinds:?}");
+    }
+    assert_eq!(tool_names(&fake.requests()[0]).len(), 16);
+    drop(stdin);
+    let status = timeout(WAIT, child.wait()).await.unwrap().unwrap();
+    assert!(status.success());
+}
+
+async fn http_node(s: &Scratch, fake: &Fake) -> (Child, String) {
+    let mut child = s
+        .cmd(Some(fake), &["node", "--listen", "127.0.0.1:0"])
+        .stdout(Stdio::piped())
+        .stderr(Stdio::inherit())
+        .spawn()
+        .unwrap();
+    let mut out = BufReader::new(child.stdout.take().unwrap()).lines();
+    let first = timeout(WAIT, out.next_line())
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+    let ws = first
+        .split_whitespace()
+        .find_map(|w| w.strip_prefix("ws://"))
+        .map(|w| format!("ws://{}", w.trim_end_matches([')', ','])))
+        .unwrap_or_else(|| panic!("no ws url in {first:?}"));
+    tokio::spawn(async move { while let Ok(Some(_)) = out.next_line().await {} });
+    (child, ws)
+}
+
+type Ws = tokio_tungstenite::WebSocketStream<tokio_tungstenite::MaybeTlsStream<TcpStream>>;
+
+async fn ws_send(ws: &mut Ws, m: ClientMsg) {
+    ws.send(Message::Text(to_line(&m).into())).await.unwrap();
+}
+
+async fn ws_next(ws: &mut Ws) -> ServerMsg {
+    loop {
+        let frame = timeout(WAIT, ws.next())
+            .await
+            .expect("no frame from the node")
+            .unwrap()
+            .unwrap();
+        if let Message::Text(t) = frame {
+            return serde_json::from_str(&t).unwrap();
+        }
+    }
+}
+
+async fn ws_client(url: &str) -> Ws {
+    let (mut ws, _) = tokio_tungstenite::connect_async(url).await.unwrap();
+    ws_send(
+        &mut ws,
+        ClientMsg::Hello {
+            client: "test".into(),
+            filter: None,
+        },
+    )
+    .await;
+    assert!(matches!(ws_next(&mut ws).await, ServerMsg::Welcome { .. }));
+    ws_send(
+        &mut ws,
+        ClientMsg::Attach {
+            session: "main".into(),
+            from: 0,
+        },
+    )
+    .await;
+    while !matches!(ws_next(&mut ws).await, ServerMsg::Live { .. }) {}
+    ws
+}
+
+/// Every event up to and including the turn's end.
+async fn until_turn_ends(ws: &mut Ws) -> Vec<thumbs_proto::Event> {
+    let mut events = vec![];
+    loop {
+        if let ServerMsg::Event(e) = ws_next(ws).await {
+            let end = matches!(e.kind, EventKind::TurnEnded { .. });
+            events.push(e);
+            if end {
+                return events;
+            }
+        }
+    }
+}
+
+#[tokio::test]
+async fn two_websocket_clients_see_the_same_events_in_the_same_order() {
+    let fake = Fake::start(vec![
+        Reply::Call("ls".into(), json!({})),
+        Reply::Text("listed the directory for you"),
+    ])
+    .await;
+    let s = Scratch::new("ws", "");
+    std::fs::write(s.work().join("seen.txt"), "x").unwrap();
+    let (_node, url) = http_node(&s, &fake).await;
+    let mut a = ws_client(&url).await;
+    let mut b = ws_client(&url).await;
+    ws_send(
+        &mut b,
+        ClientMsg::Say {
+            session: "main".into(),
+            text: "list it".into(),
+        },
+    )
+    .await;
+    let (ea, eb) = tokio::join!(until_turn_ends(&mut a), until_turn_ends(&mut b));
+    assert_eq!(ea, eb);
+    assert!(ea.iter().any(|e| e.kind.name() == "text.delta"));
+    let returned = ea
+        .iter()
+        .find_map(|e| match &e.kind {
+            EventKind::ToolReturned { preview, .. } => Some(preview.clone()),
+            _ => None,
+        })
+        .unwrap();
+    assert!(returned.contains("seen.txt"), "{returned}");
+
+    let spec: thumbs_proto::ToolSpec = serde_json::from_value(json!({
+        "name": "shout", "description": "upper-cases its input",
+        "input_schema": {"type": "object"}
+    }))
+    .unwrap();
+    ws_send(
+        &mut a,
+        ClientMsg::ToolsPut {
+            spec,
+            source: thumbs_proto::ToolSource::Command {
+                command: "tr a-z A-Z".into(),
+            },
+        },
+    )
+    .await;
+    let tools = loop {
+        if let ServerMsg::Tools { tools } = ws_next(&mut a).await {
+            break tools;
+        }
+    };
+    let shout = tools.iter().find(|t| t.name == "shout").unwrap();
+    assert_eq!(shout.source, "script");
+}
+
+fn mcp_echo() -> PathBuf {
+    let profile_dir = Path::new(BIN).parent().unwrap();
+    let target = profile_dir.parent().unwrap();
+    let release = profile_dir.file_name().unwrap() == "release";
+    let mut c = std::process::Command::new(std::env::var("CARGO").unwrap_or("cargo".into()));
+    c.args(["build", "-q", "-p", "thumbs-mcp", "--example", "mcp_echo"])
+        .env("CARGO_TARGET_DIR", target);
+    if release {
+        c.arg("--release");
+    }
+    let status = c.status().unwrap();
+    assert!(status.success(), "building mcp_echo failed");
+    profile_dir.join("examples/mcp_echo")
+}
+
+#[tokio::test]
+async fn an_mcp_server_from_the_config_is_listed_and_callable() {
+    let echo = mcp_echo();
+    let config = format!(
+        "[[mcp]]\nname = \"echo\"\ncommand = {:?}\n",
+        echo.display().to_string()
+    );
+    let s = Scratch::new("mcp", &config);
+    let tools = s.text(&["tools"]).await;
+    let name = tools
+        .lines()
+        .filter_map(|l| l.split_whitespace().next())
+        .find(|n| n.contains("echo"))
+        .unwrap_or_else(|| panic!("no echo tool in\n{tools}"))
+        .to_string();
+    assert!(tools.contains("mcp:echo"), "{tools}");
+    let probe = s.text(&["mcp", "probe", "echo"]).await;
+    assert!(probe.contains(&name), "{probe}");
+
+    let fake = Fake::start(vec![
+        Reply::Call(name.clone(), json!({"text": "ping-through-mcp"})),
+        Reply::Text("echoed"),
+    ])
+    .await;
+    let o = s
+        .out(Some(&fake), &["run", "--json", "echo something"])
+        .await;
+    let r: Value = serde_json::from_slice(&o.stdout).unwrap();
+    assert_eq!(r["text"], "echoed");
+    let reqs = fake.requests();
+    assert!(tool_names(&reqs[0]).contains(&name));
+    let tool_msg = reqs[1]["messages"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|m| m["role"] == "tool")
+        .unwrap();
+    assert!(
+        tool_msg["content"]
+            .as_str()
+            .unwrap()
+            .contains("ping-through-mcp"),
+        "{tool_msg}"
+    );
+}
+
+#[tokio::test]
+async fn a_profile_swaps_the_model() {
+    let fake = Fake::start(vec![Reply::Text("from the profile")]).await;
+    let config = format!(
+        "[model]\nbase_url = \"http://127.0.0.1:9/v1\"\nmodel = \"nowhere\"\n\n[profiles.fake.model]\nbase_url = {:?}\nmodel = \"profiled\"\n",
+        fake.url
+    );
+    let s = Scratch::new("profile", &config);
+    let o = timeout(
+        WAIT,
+        s.cmd(None, &["run", "--profile", "fake", "--json", "hi"])
+            .output(),
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    assert!(o.status.success(), "{}", String::from_utf8_lossy(&o.stderr));
+    let r: Value = serde_json::from_slice(&o.stdout).unwrap();
+    assert_eq!(r["text"], "from the profile");
+    assert_eq!(fake.requests()[0]["model"], "profiled");
+}
+
+/// One build runs Pi's prompt, tool text and edit from an ablation file,
+/// with text files kept beside the config rather than in the tree.
+#[tokio::test]
+async fn an_ablation_config_swaps_the_prompt_tool_text_and_edit() {
+    let fake = Fake::start(vec![
+        Reply::Call(
+            "edit".into(),
+            json!({"path": "a.txt", "oldText": "one", "newText": "two"}),
+        ),
+        Reply::Text("gave up"),
+    ])
+    .await;
+    let s = Scratch::new(
+        "ablation",
+        r#"
+system_prompt_file = "system.txt"
+tool_text_file = "tools.json"
+tool_order = ["read", "bash", "edit", "write"]
+error_prefix = false
+
+[guards]
+repeats = false
+streak_note = 0
+stuck_after = 0
+streak_stuck = 0
+
+[builtins]
+edit = "strict"
+bash_output = "tail"
+"#,
+    );
+    std::fs::write(
+        s.root.join("system.txt"),
+        "other harness\n\n<cwd>\n{cwd}\n</cwd>",
+    )
+    .unwrap();
+    let tools = json!({"edit": {"description": "edit, in other words"}});
+    std::fs::write(s.root.join("tools.json"), tools.to_string()).unwrap();
+    std::fs::write(s.work().join("a.txt"), "one").unwrap();
+    s.out(Some(&fake), &["run", "--tools", "pi", "change it"])
+        .await;
+    let reqs = fake.requests();
+    let work = s.work().canonicalize().unwrap();
+    assert_eq!(
+        reqs[0]["messages"][0]["content"],
+        format!("other harness\n\n<cwd>\n{}\n</cwd>", work.display())
+    );
+    assert_eq!(tool_names(&reqs[0]), ["read", "bash", "edit", "write"]);
+    let edit = &reqs[0]["tools"][2]["function"];
+    assert_eq!(edit["description"], "edit, in other words");
+    assert!(
+        reqs[0]["tools"][1]["function"]["description"]
+            .as_str()
+            .unwrap()
+            .contains("last 2000 lines")
+    );
+    let result = reqs[1]["messages"][3]["content"].as_str().unwrap();
+    assert!(
+        result.starts_with("Validation failed for tool \"edit\":"),
+        "strict edit, no error prefix: {result}"
+    );
+    assert_eq!(
+        std::fs::read_to_string(s.work().join("a.txt")).unwrap(),
+        "one"
+    );
+}

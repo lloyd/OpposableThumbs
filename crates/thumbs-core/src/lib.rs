@@ -8,13 +8,17 @@ pub mod model;
 pub mod node;
 pub mod prompt;
 pub mod registry;
+mod resume;
 pub mod search;
 mod session;
 pub mod sources;
 pub mod tool;
 pub mod trace;
 
-pub use config::{Loading, ModelConfig, Scope, SessionConfig, StartMode, ToolStart, ToolsConfig};
+pub use config::{
+    BashOutput, Builtins, EditMode, Guards, Loading, ModelConfig, Scope, SessionConfig, StartMode,
+    ToolStart, ToolText, ToolsConfig,
+};
 pub use model::{ChatMessage, ChatRequest, ChatResponse, Model, Role, ToolCall, Usage};
 pub use node::{ModelFactory, Node, NodeOptions, PutHook, TurnSummary};
 pub use search::{SearchRequest, SearchResult, Searcher};

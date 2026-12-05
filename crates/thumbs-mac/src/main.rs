@@ -1,4 +1,4 @@
-use thumbs_mac::{app::App, parse_args};
+use thumbs_mac::{app::App, launch, parse_args};
 
 fn main() -> eframe::Result {
     let (url, session) =
@@ -9,6 +9,12 @@ fn main() -> eframe::Result {
                 std::process::exit(2);
             }
         };
+    // Held until the window closes: dropping it stops a node this app started.
+    let node = launch::ensure_node(&url);
+    let note = node.describe();
+    if !note.is_empty() {
+        eprintln!("thumbs-mac: {note}");
+    }
     let options = eframe::NativeOptions {
         viewport: eframe::egui::ViewportBuilder::default()
             .with_title("Opposable Thumbs")
@@ -16,9 +22,11 @@ fn main() -> eframe::Result {
             .with_min_inner_size([480.0, 420.0]),
         ..Default::default()
     };
-    eframe::run_native(
+    let result = eframe::run_native(
         "Opposable Thumbs",
         options,
-        Box::new(move |cc| Ok(Box::new(App::new(cc, url, session)))),
-    )
+        Box::new(move |cc| Ok(Box::new(App::new(cc, url, session, note)))),
+    );
+    drop(node);
+    result
 }

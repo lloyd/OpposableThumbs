@@ -20,9 +20,10 @@ use tokio::sync::mpsc::{self, UnboundedReceiver, UnboundedSender};
 use tokio_util::sync::CancellationToken;
 
 use crate::config::{Loading, ModelConfig, Scope, SessionConfig, StartMode, ToolStart};
-use crate::model::Model;
+use crate::model::{ChatMessage, Model};
 use crate::prompt;
 use crate::registry::Registry;
+use crate::resume;
 use crate::search::{
     self, AllSearcher, LexicalSearcher, SearchRequest, Searcher, TOOL_CALL, TOOL_SEARCH, is_builtin,
 };
@@ -44,6 +45,11 @@ pub struct NodeOptions {
     /// The `main` session's working directory, and the default for others.
     pub cwd: PathBuf,
     pub model_factory: ModelFactory,
+    /// Opens the `main` session at start, before any tool is registered.  A
+    /// node that registers its tools first sets this false and calls
+    /// `open_main` after, so `main`'s tool list has them (rule 11), and a
+    /// one-shot run leaves it false so no empty `main` trace is left behind.
+    pub main_session: bool,
 }
 
 /// What a headless turn did, for `thumbs run` and bench runners.
@@ -106,10 +112,26 @@ impl Node {
             next_conn: AtomicU64::new(1),
             next_id: AtomicU64::new(1),
         });
-        // `main` opens even when its model can't be built, so clients can
-        // still attach and see the error the first turn reports.
-        node.open(Some(DEFAULT_SESSION.into()), None, None, None, None, false)?;
+        if node.opts.main_session {
+            node.open_main()?;
+        }
         Ok(node)
+    }
+
+    /// Opens the `main` session, where clients land by default.  It opens
+    /// even when its model can't be built, so clients can still attach and
+    /// see the error the first turn reports.
+    pub fn open_main(&self) -> anyhow::Result<SessionId> {
+        let s = self.open(
+            Some(DEFAULT_SESSION.into()),
+            None,
+            None,
+            None,
+            None,
+            false,
+            None,
+        )?;
+        Ok(s.id.clone())
     }
 
     fn arc(&self) -> Arc<Node> {
@@ -186,9 +208,38 @@ impl Node {
         cwd: Option<PathBuf>,
         config: Option<Value>,
     ) -> anyhow::Result<SessionId> {
-        Ok(self.open(id, cwd, config, None, None, true)?.id.clone())
+        Ok(self
+            .open(id, cwd, config, None, None, true, None)?
+            .id
+            .clone())
     }
 
+    /// Reopens a session from its trace in the trace dir, so a new turn
+    /// continues the old conversation and appends to the same trace.  `cwd`
+    /// defaults to the one the session opened with, and `config` layers on
+    /// the node's defaults as for `open_session`.  A session that's already
+    /// open is returned as is.
+    pub fn resume_session(
+        &self,
+        id: &str,
+        cwd: Option<PathBuf>,
+        config: Option<Value>,
+    ) -> anyhow::Result<SessionId> {
+        check_id(id)?;
+        if self.session(id).is_some() {
+            return Ok(id.to_string());
+        }
+        let cfg = self.opts.defaults.merged(config.as_ref())?;
+        let h = resume::load(&self.opts.trace_dir, id, &self.blobs, &cfg)?;
+        let cwd = cwd.or(h.cwd);
+        let history = Some((h.events, h.convo));
+        Ok(self
+            .open(Some(id.into()), cwd, config, None, None, true, history)?
+            .id
+            .clone())
+    }
+
+    #[allow(clippy::too_many_arguments)]
     fn open(
         &self,
         id: Option<String>,
@@ -197,6 +248,7 @@ impl Node {
         parent: Option<SessionId>,
         name: Option<String>,
         strict: bool,
+        history: Option<(Vec<Event>, Vec<ChatMessage>)>,
     ) -> anyhow::Result<Arc<Session>> {
         let mut sessions = self.sessions.lock().unwrap();
         if let Some(id) = &id {
@@ -228,7 +280,7 @@ impl Node {
         if strict && let Err(e) = &model {
             bail!("could not build the model: {e}");
         }
-        let loaded = self.initial_tools(&config.tools.start)?;
+        let loaded = shape_tools(self.initial_tools(&config.tools.start)?, &config);
         let cwd = cwd.unwrap_or_else(|| self.opts.cwd.clone());
         let template = prompt::template(
             config.system_prompt.as_deref(),
@@ -244,7 +296,12 @@ impl Node {
             config: serde_json::to_value(&config)?,
             parent: parent.clone(),
         };
-        let trace = TraceFile::create(&self.opts.trace_dir, &id);
+        let resumed = history.is_some();
+        let trace = if resumed {
+            TraceFile::append(&self.opts.trace_dir, &id)?
+        } else {
+            TraceFile::create(&self.opts.trace_dir, &id)
+        };
         let parts = SessionParts {
             id,
             cwd,
@@ -256,9 +313,12 @@ impl Node {
             system,
             blobs: self.blobs.clone(),
             trace,
+            history,
         };
         let s = Session::start(parts, self.me.clone());
-        s.emit(None, opened);
+        if !resumed {
+            s.emit(None, opened);
+        }
         sessions.push(s.clone());
         Ok(s)
     }
@@ -463,7 +523,15 @@ impl Node {
                 cwd,
                 config,
             } => {
-                let s = self.open(session, cwd.map(PathBuf::from), config, None, None, true)?;
+                let s = self.open(
+                    session,
+                    cwd.map(PathBuf::from),
+                    config,
+                    None,
+                    None,
+                    true,
+                    None,
+                )?;
                 reply(ServerMsg::Opened { session: s.info() });
             }
             ClientMsg::Attach { session, from } => {
@@ -741,6 +809,29 @@ struct Conn {
     filter: Filter,
 }
 
+/// The tool list as the session's config words and orders it.  A stable
+/// sort, so tools `tool_order` doesn't name keep the registry's order.
+fn shape_tools(mut tools: Vec<ToolSpec>, config: &SessionConfig) -> Vec<ToolSpec> {
+    for t in &mut tools {
+        if let Some(text) = config.tool_text.get(&t.name) {
+            if let Some(d) = &text.description {
+                t.description = d.clone();
+            }
+            if let Some(s) = &text.input_schema {
+                t.input_schema = s.clone();
+            }
+        }
+    }
+    let order = &config.tool_order;
+    tools.sort_by_key(|t| {
+        order
+            .iter()
+            .position(|n| *n == t.name)
+            .unwrap_or(order.len())
+    });
+    tools
+}
+
 fn not_loaded(s: &Session, name: &str) -> String {
     if s.has_tool_call() {
         format!(
@@ -835,6 +926,7 @@ impl Host for Node {
             Some(p.id.clone()),
             Some(name.into()),
             true,
+            None,
         )?;
         p.emit(
             None,

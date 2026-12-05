@@ -37,7 +37,7 @@ impl OpenAiModel {
             headers.insert(AUTHORIZATION, http::secret(&format!("Bearer {key}"))?);
         }
         Ok(OpenAiModel {
-            client: http::client()?,
+            client: http::client(s.proxy.as_deref())?,
             url: format!("{base_url}/chat/completions"),
             base_url,
             model: s.model.clone(),

@@ -8,7 +8,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use serde_json::Value;
-use thumbs_core::{Tool, ToolResult};
+use thumbs_core::{Builtins, Tool, ToolResult};
 use thumbs_proto::ToolSpec;
 
 mod agent;
@@ -32,11 +32,19 @@ pub use search::{Find, Grep, Ls};
 
 /// Pi's four: read, write, edit and bash.  The E1 baseline.
 pub fn pi_tools() -> Vec<Arc<dyn Tool>> {
+    pi_tools_with(&Builtins::default())
+}
+
+/// Pi's four, edit and bash behaving as `b` says.
+pub fn pi_tools_with(b: &Builtins) -> Vec<Arc<dyn Tool>> {
     vec![
         Arc::new(Read),
         Arc::new(Write),
-        Arc::new(Edit),
-        Arc::new(Bash::default()),
+        Arc::new(Edit { mode: b.edit }),
+        Arc::new(Bash {
+            output: b.bash_output,
+            ..Default::default()
+        }),
     ]
 }
 
@@ -56,7 +64,11 @@ pub fn agent_tools() -> Vec<Arc<dyn Tool>> {
 }
 
 pub fn all() -> Vec<Arc<dyn Tool>> {
-    let mut tools = pi_tools();
+    all_with(&Builtins::default())
+}
+
+pub fn all_with(b: &Builtins) -> Vec<Arc<dyn Tool>> {
+    let mut tools = pi_tools_with(b);
     tools.extend(readonly_tools());
     tools.extend(agent_tools());
     tools

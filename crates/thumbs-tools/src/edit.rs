@@ -1,51 +1,56 @@
 //! `edit`: exact text replacement, one block or several.  Most failed edits
 //! from small models are an `oldText` that's slightly off, so the errors say
-//! where the text nearly matched instead of only that it didn't.
+//! where the text nearly matched instead of only that it didn't.  That, and
+//! guessing what a malformed call meant, is `EditMode::Lenient`; `Strict` is
+//! Pi's edit, so an ablation can measure what the leniency is worth.
+
+use std::path::Path;
 
 use async_trait::async_trait;
 use serde_json::{Value, json};
-use thumbs_core::{Tool, ToolCx, ToolResult};
+use thumbs_core::{EditMode, Tool, ToolCx, ToolResult};
 use thumbs_proto::ToolSpec;
 
 use crate::{Args, builtin, finish, resolve};
 
-pub struct Edit;
+#[derive(Default)]
+pub struct Edit {
+    pub mode: EditMode,
+}
 
 #[async_trait]
 impl Tool for Edit {
     fn spec(&self) -> ToolSpec {
         builtin(
             "edit",
-            "Change part of a file by exact text replacement. oldText must match exactly one \
-             place in the file, whitespace and newlines included; add surrounding lines until \
-             it does. For several changes to one file, pass edits instead: each is matched \
+            "Change part of a file by exact text replacement. Each edits[].oldText must match \
+             exactly one place in the file, whitespace and newlines included; add surrounding \
+             lines until it does. Batch changes to one file in one call: every edit is matched \
              against the original file, and they must not overlap.",
             json!({
                 "type": "object",
                 "properties": {
                     "path": {"type": "string", "description": "File to edit, relative to the working directory or absolute"},
-                    "oldText": {"type": "string", "description": "The exact text to replace"},
-                    "newText": {"type": "string", "description": "The text to put in its place"},
                     "edits": {
                         "type": "array",
-                        "description": "Several replacements in one call, instead of oldText and newText",
+                        "description": "One or more replacements, each matched against the original file",
                         "items": {
                             "type": "object",
                             "properties": {
-                                "oldText": {"type": "string"},
-                                "newText": {"type": "string"}
+                                "oldText": {"type": "string", "description": "The exact text to replace"},
+                                "newText": {"type": "string", "description": "The text to put in its place"}
                             },
                             "required": ["oldText", "newText"]
                         }
                     }
                 },
-                "required": ["path"]
+                "required": ["path", "edits"]
             }),
         )
     }
 
     async fn call(&self, cx: ToolCx, input: Value) -> ToolResult {
-        finish(edit(&cx, input).await)
+        finish(edit(&cx, input, self.mode == EditMode::Strict).await)
     }
 }
 
@@ -54,6 +59,14 @@ struct Change {
     old: String,
     new: String,
 }
+
+/// Small models drop `path` when the change is the whole file, then send the
+/// same call again, so the error shows the full shape.
+const NO_PATH: &str = "Missing `path`: the file to change.";
+
+/// The whole call, for errors about its shape.
+const SHAPE: &str = "Call edit as {\"path\": \"<file>\", \"edits\": [{\"oldText\": \"<exact text now \
+in the file>\", \"newText\": \"<replacement>\"}]}.";
 
 /// The first of these key pairs a model used.  Pi's names come first; the
 /// others are what models trained on other harnesses tend to send.
@@ -65,8 +78,8 @@ const KEYS: [(&str, &str); 3] = [
 
 fn one_change(v: &Value) -> Option<Result<Change, String>> {
     KEYS.iter().find_map(|(o, n)| {
-        let old = v.get(*o)?;
-        Some(match (old.as_str(), v.get(*n).and_then(Value::as_str)) {
+        let (old, new) = (v.get(*o), v.get(*n));
+        Some(match (old?.as_str(), new.and_then(Value::as_str)) {
             (Some(old), Some(new)) => Ok(Change {
                 old: old.into(),
                 new: new.into(),
@@ -77,16 +90,27 @@ fn one_change(v: &Value) -> Option<Result<Change, String>> {
     })
 }
 
+/// A change with only the new text: the model meant to replace the whole
+/// file, which is write's job, and it should hear that rather than "no
+/// changes".
+fn only_new(v: &Value) -> bool {
+    KEYS.iter()
+        .any(|(o, n)| v.get(*o).is_none() && v.get(*n).is_some())
+}
+
+const ONLY_NEW: &str = "has newText but no oldText. edit replaces text that is already in \
+the file; to replace the whole file, call write with path and content.";
+
 /// Accepts `edits` as an array, a single object or a JSON string of either,
 /// plus a top-level oldText/newText pair, because models send all of them.
 fn changes(args: &Args) -> Result<Vec<Change>, String> {
     let mut out = Vec::new();
-    if let Some(edits) = args.get("edits") {
+    if let Some((key, edits)) = edits_value(args) {
         let parsed;
         let edits = match edits {
             Value::String(s) => {
                 parsed = serde_json::from_str::<Value>(s).map_err(|_| {
-                    "`edits` must be a list of {oldText, newText} objects".to_string()
+                    format!("`{key}` must be a list of {{oldText, newText}} objects")
                 })?;
                 &parsed
             }
@@ -95,28 +119,174 @@ fn changes(args: &Args) -> Result<Vec<Change>, String> {
         let list = match edits {
             Value::Array(a) => a.iter().collect(),
             v @ Value::Object(_) => vec![v],
-            _ => return Err("`edits` must be a list of {oldText, newText} objects".into()),
+            _ => {
+                return Err(format!(
+                    "`{key}` must be a list of {{oldText, newText}} objects"
+                ));
+            }
         };
         for (i, e) in list.into_iter().enumerate() {
             match one_change(e) {
                 Some(c) => out.push(c.map_err(|m| format!("edits[{i}]: {m}"))?),
+                None if only_new(e) => return Err(format!("edits[{i}] {ONLY_NEW}")),
                 None => return Err(format!("edits[{i}] needs oldText and newText strings")),
             }
         }
     }
-    if let Some(c) = one_change(&args.0) {
-        out.push(c?);
+    match one_change(&args.0) {
+        Some(c) => out.push(c?),
+        None if out.is_empty() && only_new(&args.0) => return Err(format!("The call {ONLY_NEW}")),
+        None => {}
     }
     if out.is_empty() {
-        return Err("Give oldText and newText, or edits: a list of {oldText, newText}".into());
+        return Err(format!("No changes given. {SHAPE}"));
     }
     Ok(out)
 }
 
-async fn edit(cx: &ToolCx, input: Value) -> Result<String, String> {
+/// The list of changes: `edits`, or another key holding something shaped
+/// like it.  Small models rename the list (`edit`, `edit_items`, `changes`)
+/// and then resend the same call, so guessing beats a fourth failed call.
+fn edits_value(args: &Args) -> Option<(&str, &Value)> {
+    if let Some(v) = args.get("edits") {
+        return Some(("edits", v));
+    }
+    fn shaped(v: &Value) -> bool {
+        let change = |e: &Value| one_change(e).is_some() || only_new(e);
+        match v {
+            Value::Array(a) => a.iter().all(change),
+            Value::Object(_) => change(v),
+            Value::String(s) => serde_json::from_str::<Value>(s).is_ok_and(|v| shaped(&v)),
+            _ => false,
+        }
+    }
+    args.0
+        .as_object()?
+        .iter()
+        .find(|(k, v)| k.as_str() != "path" && shaped(v))
+        .map(|(k, v)| (k.as_str(), v))
+}
+
+/// The call as Pi takes it: `path` and an `edits` array of oldText/newText
+/// strings, or Pi's plain validation error with the arguments it got.
+fn strict_call(args: &Args) -> Result<(String, Vec<Change>), String> {
+    let mut problems = Vec::new();
+    let path = match args.0.get("path") {
+        Some(Value::String(p)) => Some(p.clone()),
+        Some(_) => {
+            problems.push("path: must be string".to_string());
+            None
+        }
+        None => {
+            problems.push("must have required property 'path'".to_string());
+            None
+        }
+    };
+    let mut changes = Vec::new();
+    match args.0.get("edits") {
+        Some(Value::Array(edits)) => {
+            for (i, e) in edits.iter().enumerate() {
+                let text = |key: &str| match e.get(key) {
+                    Some(Value::String(t)) => Ok(t.clone()),
+                    Some(_) => Err(format!("edits/{i}/{key}: must be string")),
+                    None => Err(format!("edits/{i}: must have required property '{key}'")),
+                };
+                match (text("oldText"), text("newText")) {
+                    (Ok(old), Ok(new)) => changes.push(Change { old, new }),
+                    (a, b) => problems.extend([a.err(), b.err()].into_iter().flatten()),
+                }
+            }
+        }
+        Some(_) => problems.push("edits: must be array".into()),
+        None => problems.push("must have required property 'edits'".into()),
+    }
+    match path {
+        Some(p) if problems.is_empty() => Ok((p, changes)),
+        _ => Err(format!(
+            "Validation failed for tool \"edit\":\n{}\n\nReceived arguments:\n{}",
+            problems
+                .iter()
+                .map(|p| format!("  - {p}"))
+                .collect::<Vec<_>>()
+                .join("\n"),
+            serde_json::to_string_pretty(&args.0).unwrap_or_default()
+        )),
+    }
+}
+
+/// The path when the model put it inside the edits instead of beside them.
+fn item_path(args: &Args) -> Option<&str> {
+    let (_, edits) = edits_value(args)?;
+    let first = match edits {
+        Value::Array(a) => a.first()?,
+        v => v,
+    };
+    first
+        .get("path")
+        .and_then(Value::as_str)
+        .filter(|p| !p.trim().is_empty())
+}
+
+/// With no path at all, the one file under the working directory that holds
+/// every oldText, if there is exactly one.  The model has said precisely what
+/// it wants changed, so a unique match is safer than a bounce: small models
+/// tend to resend the same pathless call.
+fn guess_path(root: &Path, olds: &[String]) -> Option<String> {
+    const MAX_FILES: usize = 500;
+    const MAX_BYTES: u64 = 1 << 20;
+    let mut found = None;
+    let files = crate::search::walk(root)
+        .filter_map(Result::ok)
+        .filter(|e| e.depth() <= 4 && e.file_type().is_some_and(|t| t.is_file()))
+        .filter(|e| !e.path().components().any(|c| c.as_os_str() == "target"))
+        .take(MAX_FILES);
+    for e in files {
+        if e.metadata().map_or(true, |m| m.len() > MAX_BYTES) {
+            continue;
+        }
+        let Ok(text) = std::fs::read_to_string(e.path()) else {
+            continue;
+        };
+        if olds.iter().all(|o| text.contains(o.as_str())) {
+            if found.is_some() {
+                return None;
+            }
+            found = Some(crate::search::relative(root, e.path()));
+        }
+    }
+    found
+}
+
+/// The file and the changes, read leniently: a path inside the edits, or
+/// the one file holding every oldText, when the call has none.
+async fn lenient_call(cx: &ToolCx, args: &Args) -> Result<(String, Vec<Change>), String> {
+    let changes = changes(args)?;
+    let shown = match args.opt_str("path")?.filter(|p| !p.trim().is_empty()) {
+        Some(p) => p.to_string(),
+        None => match item_path(args) {
+            Some(p) => p.to_string(),
+            None => {
+                let root = cx.cwd.clone();
+                let olds: Vec<String> = changes.iter().map(|c| c.old.clone()).collect();
+                tokio::task::spawn_blocking(move || guess_path(&root, &olds))
+                    .await
+                    .ok()
+                    .flatten()
+                    .ok_or_else(|| format!("{NO_PATH} {SHAPE}"))?
+            }
+        },
+    };
+    Ok((shown, changes))
+}
+
+async fn edit(cx: &ToolCx, input: Value, strict: bool) -> Result<String, String> {
     let args = Args::new(input)?;
-    let shown = args.str("path")?;
-    let changes = changes(&args)?;
+    let (shown, changes) = if strict {
+        strict_call(&args)?
+    } else {
+        lenient_call(cx, &args).await?
+    };
+    let shown = shown.as_str();
     if cx.cancel.is_cancelled() {
         return Err("Operation aborted".into());
     }
@@ -142,7 +312,7 @@ async fn edit(cx: &ToolCx, input: Value) -> Result<String, String> {
     } else {
         body.to_string()
     };
-    let (new_text, lines) = apply(&text, &changes, shown)?;
+    let (new_text, lines) = apply(&text, &changes, shown, strict)?;
     let new_text = if crlf {
         new_text.replace('\n', "\r\n")
     } else {
@@ -177,9 +347,22 @@ fn line_of(text: &str, byte: usize) -> usize {
 }
 
 /// Applies every change against the original text, returning the result and
-/// the line each change starts on in the new text.
-fn apply(text: &str, changes: &[Change], shown: &str) -> Result<(String, Vec<usize>), String> {
+/// the line each change starts on in the new text.  `strict` matches and
+/// fails as Pi does: no squeezed match, and no near misses in the errors.
+fn apply(
+    text: &str,
+    changes: &[Change],
+    shown: &str,
+    strict: bool,
+) -> Result<(String, Vec<usize>), String> {
     let many = changes.len() > 1;
+    let which = |i: usize| {
+        if many {
+            format!("edits[{i}]")
+        } else {
+            "the text".to_string()
+        }
+    };
     let name = |i: usize| {
         if many {
             format!("edits[{i}].oldText")
@@ -187,7 +370,7 @@ fn apply(text: &str, changes: &[Change], shown: &str) -> Result<(String, Vec<usi
             "oldText".to_string()
         }
     };
-    let mut loose: Option<Loose> = None;
+    let mut loose: [Option<Loose>; 2] = [None, None];
     let mut spans: Vec<(usize, usize, usize)> = Vec::new();
     for (i, c) in changes.iter().enumerate() {
         let old = c.old.replace("\r\n", "\n");
@@ -201,19 +384,35 @@ fn apply(text: &str, changes: &[Change], shown: &str) -> Result<(String, Vec<usi
         let span = match exact.as_slice() {
             [at] => (*at, at + old.len()),
             [] => {
-                let l = loose.get_or_insert_with(|| Loose::new(text));
-                let want = Loose::new(&old).text;
-                let found: Vec<usize> = l.text.match_indices(&want).map(|(at, _)| at).collect();
-                match found.as_slice() {
-                    [at] => l.original_span(*at, want.len()),
-                    [] => return Err(not_found(text, &old, &name(i), shown)),
-                    many => {
-                        let at: Vec<usize> =
-                            many.iter().map(|&b| l.original_span(b, 1).0).collect();
-                        return Err(duplicates(text, &at, &name(i), shown));
+                let mut span = None;
+                let passes = if strict { 1 } else { 2 };
+                for (l, squeeze) in loose.iter_mut().zip([false, true]).take(passes) {
+                    let l = l.get_or_insert_with(|| Loose::new(text, squeeze));
+                    let want = Loose::new(&old, squeeze).text;
+                    let found: Vec<usize> = l.text.match_indices(&want).map(|(at, _)| at).collect();
+                    match found.as_slice() {
+                        [at] => {
+                            span = Some(l.original_span(*at, want.len()));
+                            break;
+                        }
+                        [] => {}
+                        found if strict => {
+                            return Err(pi_duplicates(found.len(), &which(i), many, shown));
+                        }
+                        many => {
+                            let at: Vec<usize> =
+                                many.iter().map(|&b| l.original_span(b, 1).0).collect();
+                            return Err(duplicates(text, &at, &name(i), shown));
+                        }
                     }
                 }
+                match span {
+                    Some(span) => span,
+                    None if strict => return Err(pi_not_found(&which(i), many, shown)),
+                    None => return Err(not_found(text, &old, &name(i), shown)),
+                }
             }
+            found if strict => return Err(pi_duplicates(found.len(), &which(i), many, shown)),
             many => return Err(duplicates(text, many, &name(i), shown)),
         };
         spans.push((span.0, span.1, i));
@@ -248,6 +447,10 @@ fn apply(text: &str, changes: &[Change], shown: &str) -> Result<(String, Vec<usi
 /// Text with trailing whitespace dropped from each line and typographic
 /// quotes, dashes and spaces made plain, remembering where each byte came
 /// from.  Pi falls back to the same kind of match when the exact one fails.
+/// `squeeze` also drops whitespace after each line's indentation: small
+/// models (and some servers' tool-call parsers) add or lose a space inside a
+/// line, as in `"" .join`, and then repeat the same failing edit.  Keeping
+/// the indentation means a block is never matched at the wrong depth.
 struct Loose {
     text: String,
     /// For each byte of `text`, the span of the original char it came from.
@@ -255,14 +458,19 @@ struct Loose {
 }
 
 impl Loose {
-    fn new(original: &str) -> Self {
+    fn new(original: &str, squeeze: bool) -> Self {
         let mut text = String::with_capacity(original.len());
         let mut from = Vec::with_capacity(original.len());
         let mut base = 0;
         for line in original.split_inclusive('\n') {
             let body = line.strip_suffix('\n').unwrap_or(line);
+            let mut indented = false;
             for (at, ch) in body.trim_end().char_indices() {
                 let plain = plain(ch);
+                if squeeze && indented && plain.is_whitespace() {
+                    continue;
+                }
+                indented |= !plain.is_whitespace();
                 let span = (base + at, base + at + ch.len_utf8());
                 for _ in 0..plain.len_utf8() {
                     from.push(span);
@@ -307,6 +515,28 @@ fn duplicates(text: &str, at: &[usize], name: &str, shown: &str) -> String {
          more of the surrounding lines so it's unique.",
         at.len(),
         and_list(&lines)
+    )
+}
+
+/// Pi's words for an oldText that isn't in the file.
+fn pi_not_found(which: &str, many: bool, shown: &str) -> String {
+    let old = if many { "The oldText" } else { "The old text" };
+    format!(
+        "Could not find {which} in {shown}. {old} must match exactly including all whitespace \
+         and newlines."
+    )
+}
+
+/// Pi's words for an oldText in more than one place.
+fn pi_duplicates(n: usize, which: &str, many: bool, shown: &str) -> String {
+    let rule = if many {
+        "Each oldText must be unique"
+    } else {
+        "The text must be unique"
+    };
+    format!(
+        "Found {n} occurrences of {which} in {shown}. {rule}. Please provide more context to \
+         make it unique."
     )
 }
 
@@ -402,7 +632,15 @@ mod tests {
     use std::path::Path;
 
     async fn run(dir: &Path, input: Value) -> ToolResult {
-        Edit.call(cx(dir), input).await
+        Edit::default().call(cx(dir), input).await
+    }
+
+    async fn strict(dir: &Path, input: Value) -> ToolResult {
+        Edit {
+            mode: EditMode::Strict,
+        }
+        .call(cx(dir), input)
+        .await
     }
 
     fn file(dir: &Path, text: &str) {
@@ -531,6 +769,180 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn ignores_spaces_inside_a_line_but_not_indentation() {
+        let d = tempfile::tempdir().unwrap();
+        file(d.path(), "def f(c):\n    out.append(\"\".join(c))\n");
+        let r = run(
+            d.path(),
+            json!({"path": "f.rs", "oldText": "    out.append(\"\" .join(c))", "newText": "    pass"}),
+        )
+        .await;
+        assert!(r.ok, "{}", r.content);
+        assert_eq!(read(d.path()), "def f(c):\n    pass\n");
+        let r = run(
+            d.path(),
+            json!({"path": "f.rs", "oldText": "  pass", "newText": "x"}),
+        )
+        .await;
+        assert!(
+            r.ok,
+            "a substring at any depth still matches: {}",
+            r.content
+        );
+        file(d.path(), "if a:\n    b = 1\n");
+        let r = run(
+            d.path(),
+            json!({"path": "f.rs", "oldText": "if a:\nb = 1", "newText": "x"}),
+        )
+        .await;
+        assert!(!r.ok, "a block at the wrong depth must not match");
+    }
+
+    #[tokio::test]
+    async fn a_renamed_list_of_edits_still_applies() {
+        let d = tempfile::tempdir().unwrap();
+        file(d.path(), "a b c");
+        for (key, from, to) in [("edit_items", "a", "x"), ("edit", "b", "y")] {
+            let r = run(
+                d.path(),
+                json!({"path": "f.rs", key: [{"oldText": from, "newText": to}]}),
+            )
+            .await;
+            assert!(r.ok, "{key}: {}", r.content);
+        }
+        assert_eq!(read(d.path()), "x y c");
+        let r = run(d.path(), json!({"path": "f.rs", "edit": []})).await;
+        assert!(r.content.contains("\"edits\": ["), "{}", r.content);
+    }
+
+    #[tokio::test]
+    async fn new_text_alone_points_to_write_and_an_inner_path_is_used() {
+        let d = tempfile::tempdir().unwrap();
+        file(d.path(), "a b c");
+        let r = run(
+            d.path(),
+            json!({"edit": [{"newText": "whole file", "path": "f.rs"}]}),
+        )
+        .await;
+        assert!(r.content.contains("call write"), "{}", r.content);
+        let r = run(d.path(), json!({"path": "f.rs", "newText": "whole file"})).await;
+        assert!(r.content.contains("call write"), "{}", r.content);
+        let r = run(
+            d.path(),
+            json!({"path": "", "edits": [{"oldText": "b", "newText": "y", "path": "f.rs"}]}),
+        )
+        .await;
+        assert!(r.ok, "{}", r.content);
+        assert_eq!(read(d.path()), "a y c");
+    }
+
+    #[tokio::test]
+    async fn a_missing_path_is_the_one_file_holding_the_old_text() {
+        let d = tempfile::tempdir().unwrap();
+        file(d.path(), "fn a() {}\n");
+        fs::create_dir(d.path().join("src")).unwrap();
+        fs::write(d.path().join("src/other.rs"), "fn b() {}\n").unwrap();
+        let r = run(
+            d.path(),
+            json!({"edits": [{"oldText": "fn b()", "newText": "fn c()"}]}),
+        )
+        .await;
+        assert!(r.ok && r.content.contains("src/other.rs"), "{}", r.content);
+        assert_eq!(
+            fs::read_to_string(d.path().join("src/other.rs")).unwrap(),
+            "fn c() {}\n"
+        );
+        let r = run(
+            d.path(),
+            json!({"edits": [{"oldText": "fn ", "newText": "x"}]}),
+        )
+        .await;
+        assert!(!r.ok, "two files match, so no guess: {}", r.content);
+    }
+
+    #[tokio::test]
+    async fn a_missing_path_shows_the_whole_call() {
+        let d = tempfile::tempdir().unwrap();
+        let r = run(
+            d.path(),
+            json!({"edits": [{"oldText": "a", "newText": "b"}]}),
+        )
+        .await;
+        assert!(!r.ok);
+        assert!(r.content.contains("\"path\": \"<file>\""), "{}", r.content);
+    }
+
+    #[tokio::test]
+    async fn strict_takes_only_the_schema_and_answers_as_pi_does() {
+        let d = tempfile::tempdir().unwrap();
+        file(d.path(), "a b c\nx = 1\nx = 1\ns = \u{201C}q\u{201D}   \n");
+        let ok = json!({"path": "f.rs", "edits": [{"oldText": "a b", "newText": "A B"}]});
+        assert!(strict(d.path(), ok).await.ok);
+        for bad in [
+            json!({"path": "f.rs", "oldText": "c", "newText": "C"}),
+            json!({"path": "f.rs", "edit": [{"oldText": "c", "newText": "C"}]}),
+            json!({"path": "f.rs", "edits": {"oldText": "c", "newText": "C"}}),
+            json!({"edits": [{"oldText": "c", "newText": "C", "path": "f.rs"}]}),
+            json!({"path": "f.rs", "edits": [{"newText": "C"}]}),
+        ] {
+            let r = strict(d.path(), bad.clone()).await;
+            assert!(!r.ok, "{bad}");
+            assert!(
+                r.content
+                    .starts_with("Validation failed for tool \"edit\":\n  - ")
+                    && r.content.contains("\n\nReceived arguments:\n{"),
+                "{}",
+                r.content
+            );
+        }
+        let r = strict(
+            d.path(),
+            json!({"path": "f.rs", "edits": [{"newText": "C"}]}),
+        )
+        .await;
+        assert!(
+            r.content
+                .contains("edits/0: must have required property 'oldText'")
+        );
+        let r = strict(d.path(), json!({"edits": []})).await;
+        assert!(r.content.contains("must have required property 'path'"));
+        let one = |old: &str| json!({"path": "f.rs", "edits": [{"oldText": old, "newText": "z"}]});
+        let r = strict(d.path(), one("A  B")).await;
+        assert_eq!(
+            r.content,
+            "Could not find the text in f.rs. The old text must match exactly including all \
+             whitespace and newlines.",
+            "no squeezed match and no near miss"
+        );
+        let r = strict(d.path(), one("x = 1")).await;
+        assert_eq!(
+            r.content,
+            "Found 2 occurrences of the text in f.rs. The text must be unique. Please provide \
+             more context to make it unique."
+        );
+        let two = json!({"path": "f.rs", "edits": [
+            {"oldText": "A B", "newText": "a"}, {"oldText": "nope", "newText": "b"}
+        ]});
+        let r = strict(d.path(), two).await;
+        assert!(
+            r.content
+                .starts_with("Could not find edits[1] in f.rs. The oldText")
+        );
+        assert!(
+            strict(d.path(), one("s = \"q\"")).await.ok,
+            "Pi's fuzzy match is kept"
+        );
+        assert_eq!(read(d.path()), "A B c\nx = 1\nx = 1\nz   \n");
+    }
+
+    #[test]
+    fn squeeze_keeps_indentation_and_maps_back() {
+        let l = Loose::new("  a  =  b\n", true);
+        assert_eq!(l.text, "  a=b\n");
+        assert_eq!(l.original_span(2, 3), (2, 9));
+    }
+
+    #[tokio::test]
     async fn keeps_crlf_and_bom() {
         let d = tempfile::tempdir().unwrap();
         file(d.path(), "\u{feff}a\r\nb\r\nc\r\n");
@@ -576,7 +988,7 @@ mod tests {
             r.content
         );
         let r = run(d.path(), json!({"path": "f.rs"})).await;
-        assert!(r.content.contains("oldText and newText"), "{}", r.content);
+        assert!(r.content.starts_with("No changes given"), "{}", r.content);
         let r = run(d.path(), json!({"path": "f.rs", "oldText": "a"})).await;
         assert!(r.content.contains("`newText`"), "{}", r.content);
         assert_eq!(read(d.path()), "abcdef");
@@ -584,7 +996,7 @@ mod tests {
 
     #[test]
     fn loose_maps_back_to_original_bytes() {
-        let l = Loose::new("a\u{2014}b  \nc");
+        let l = Loose::new("a\u{2014}b  \nc", false);
         assert_eq!(l.text, "a-b\nc");
         assert_eq!(l.original_span(1, 1), (1, 4));
         assert_eq!(l.original_span(0, 4), (0, 8));

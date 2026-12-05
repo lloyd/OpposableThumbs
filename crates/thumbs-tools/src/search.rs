@@ -62,7 +62,7 @@ impl PathGlob {
     }
 }
 
-fn walk(root: &Path) -> ignore::Walk {
+pub(crate) fn walk(root: &Path) -> ignore::Walk {
     ignore::WalkBuilder::new(root)
         .hidden(false)
         .require_git(false)
@@ -71,7 +71,7 @@ fn walk(root: &Path) -> ignore::Walk {
         .build()
 }
 
-fn relative(root: &Path, path: &Path) -> String {
+pub(crate) fn relative(root: &Path, path: &Path) -> String {
     let rel = path.strip_prefix(root).unwrap_or(path);
     rel.components()
         .map(|c| c.as_os_str().to_string_lossy())

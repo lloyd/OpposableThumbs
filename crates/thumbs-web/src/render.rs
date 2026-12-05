@@ -5,7 +5,11 @@
 
 use std::fmt::Write;
 
+use serde_json::Value;
 use thumbs_proto::{Event, EventKind, SessionInfo, SessionState};
+
+use crate::clock::clock;
+use crate::md::{self, Block, Inline, Line};
 
 pub fn esc(s: &str) -> String {
     let mut out = String::with_capacity(s.len());
@@ -65,6 +69,120 @@ fn dom_id(call_id: &str) -> String {
     format!("t-{clean}")
 }
 
+fn inline_html(s: &str) -> String {
+    let mut out = String::new();
+    for run in md::inline(s) {
+        match run {
+            Inline::Plain(t) => out.push_str(&esc(t)),
+            Inline::Code(t) => {
+                let _ = write!(out, "<code>{}</code>", esc(t));
+            }
+            Inline::Bold(t) => {
+                let _ = write!(out, "<strong>{}</strong>", esc(t));
+            }
+        }
+    }
+    out
+}
+
+/// Model text as HTML: code fences become `<pre>` blocks, and the prose
+/// keeps its line breaks because bubbles are `pre-wrap`.
+pub fn markdown(text: &str) -> String {
+    let mut out = String::new();
+    for block in md::blocks(text) {
+        match block {
+            Block::Text(t) => {
+                let lines: Vec<String> = t
+                    .lines()
+                    .map(|l| match md::line(l) {
+                        Line::Heading(h) => format!("<strong class=h>{}</strong>", inline_html(h)),
+                        Line::Bullet(indent, item) => {
+                            format!("{}\u{2022} {}", esc(indent), inline_html(item))
+                        }
+                        Line::Plain(p) => inline_html(p),
+                    })
+                    .collect();
+                let _ = write!(out, "<div class=p>{}</div>", lines.join("\n"));
+            }
+            Block::Code { lang, body, .. } => {
+                let label = if lang.is_empty() {
+                    String::new()
+                } else {
+                    format!("<span class=lang>{}</span>", esc(lang))
+                };
+                let _ = write!(out, "<pre class=code>{label}{}</pre>", esc(body));
+            }
+        }
+    }
+    out
+}
+
+/// The interesting part of a tool's arguments on one line: the command for
+/// bash, the path for read, and so on.
+pub fn args_summary(args: &str) -> String {
+    let value: Option<Value> = serde_json::from_str(args).ok();
+    let picked = value.as_ref().and_then(|v| v.as_object()).and_then(|o| {
+        [
+            "command",
+            "path",
+            "file_path",
+            "pattern",
+            "query",
+            "looking_for",
+            "name",
+            "text",
+        ]
+        .iter()
+        .find_map(|k| o.get(*k).and_then(|v| v.as_str()))
+        .or_else(|| o.values().find_map(|v| v.as_str()))
+    });
+    let flat = picked
+        .unwrap_or(args)
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ");
+    cut(&flat, 140)
+}
+
+fn cut(s: &str, max: usize) -> String {
+    if s.chars().count() <= max {
+        return s.to_string();
+    }
+    let mut out: String = s.chars().take(max - 1).collect();
+    out.push('\u{2026}');
+    out
+}
+
+/// Arguments as indented JSON when they parse, as sent when they don't.
+fn args_pretty(args: &str) -> String {
+    serde_json::from_str::<Value>(args)
+        .ok()
+        .and_then(|v| serde_json::to_string_pretty(&v).ok())
+        .unwrap_or_else(|| args.to_string())
+}
+
+/// Which endpoint a session talks to, from its `session.opened` config:
+/// the profile when the node names one, the client kind and the host.
+pub fn endpoint(config: &Value) -> String {
+    let model = &config["model"];
+    let host = model["base_url"]
+        .as_str()
+        .map(|u| {
+            let u = u.split_once("://").map_or(u, |(_, rest)| rest);
+            u.split('/').next().unwrap_or(u).to_string()
+        })
+        .unwrap_or_default();
+    [
+        config["profile"].as_str().map(|p| format!("profile {p}")),
+        model["kind"].as_str().map(String::from),
+        Some(host).filter(|h| !h.is_empty()),
+    ]
+    .into_iter()
+    .flatten()
+    .collect::<Vec<_>>()
+    .join(" \u{b7} ")
+}
+
 const BASE_CSS: &str = r#"
 :root{--bg:#f7f7f5;--panel:#fff;--ink:#1d1d1f;--muted:#6e6e73;--line:#e5e5ea;
 --accent:#3a63d8;--accent-soft:#e8eefc;--user:#3a63d8;--ok:#1f8f4e;--warn:#b25d00;--bad:#c62828;
@@ -114,28 +232,48 @@ pub fn chat_page(session: &str) -> String {
 const COMPOSE_CSS: &str = r#"
 body{background:var(--panel)}
 form{display:flex;align-items:center;gap:10px;max-width:860px;margin:0 auto;padding:16px 20px}
+#mode{display:none;font-size:12px;font-weight:650;padding:3px 9px;border-radius:999px;background:var(--accent-soft);color:var(--accent);white-space:nowrap}
+#mode::after{content:"working \b7  Enter steers"}
 input[type=text]{flex:1;font:inherit;padding:10px 14px;border:1px solid var(--line);border-radius:12px;background:var(--bg);outline:none}
 input[type=text]:focus{border-color:var(--accent);background:#fff;box-shadow:0 0 0 3px var(--accent-soft)}
-label{font-size:13px;color:var(--muted);display:flex;align-items:center;gap:4px;white-space:nowrap}
+label{font-size:13px;color:var(--muted);display:flex;align-items:center;gap:4px;white-space:nowrap;padding:4px 8px;border-radius:8px}
+label:has(input:checked){background:#fdecea;color:var(--bad);font-weight:600}
 button{font:inherit;font-weight:550;padding:9px 16px;border-radius:10px;border:1px solid var(--accent);background:var(--accent);color:#fff;cursor:pointer}
-button.ghost{background:transparent;color:var(--muted);border-color:var(--line)}
+button .steer{display:none}
+button.ghost{background:transparent;color:var(--muted);border-color:var(--line);display:none}
 button.ghost:hover{color:var(--bad);border-color:var(--bad)}
 "#;
 
-/// The composer.  Submitting it reloads only its own frame, which clears the
-/// input and leaves the transcript streaming.
-pub fn compose_page(session: &str) -> String {
-    let body = format!(
-        "<form method=post action=\"/say\">\
+/// The composer, a live document so it can switch to steering while the
+/// session works.  Submitting it reloads only its own frame, which clears
+/// the input and leaves the transcript streaming.
+pub fn compose_head(session: &str) -> String {
+    format!(
+        "<!doctype html><html><head><meta charset=utf-8><style>{BASE_CSS}{COMPOSE_CSS}</style></head><body>{}\
+         <form method=post action=\"/say\">\
+         <span id=mode></span>\
          <input type=hidden name=session value=\"{}\">\
          <input type=text name=text placeholder=\"Message the agent\" autocomplete=off autofocus required>\
-         <label title=\"Interrupt the model call in progress\"><input type=checkbox name=urgent>urgent</label>\
-         <button type=submit>Send</button>\
+         <label title=\"Cut off the model call in progress so the agent reads this now\"><input type=checkbox name=urgent>urgent</label>\
+         <button type=submit><span class=send>Send</span><span class=steer>Steer</span></button>\
          <button type=submit class=ghost formaction=\"/cancel\" formnovalidate>Stop</button>\
-         </form>",
+         </form>\n",
+        padding(),
         esc(session)
-    );
-    page("composer", COMPOSE_CSS, &body)
+    )
+}
+
+/// Restyles the composer for the session's state: while it works, the send
+/// button steers, and the mode badge and Stop button show.
+pub fn compose_update(working: bool) -> String {
+    let (show, hide) = if working {
+        ("inline-block", "none")
+    } else {
+        ("none", "inline")
+    };
+    format!(
+        "<style>#mode,button.ghost,button .steer{{display:{show}}}button .send{{display:{hide}}}</style>\n"
+    )
 }
 
 /// Browsers hold back rendering a streamed document until they've seen a
@@ -148,6 +286,7 @@ const STATUS_CSS: &str = r#"
 body{background:transparent;font-size:13px;color:var(--muted);display:flex;align-items:center;gap:10px;height:30px;overflow:hidden;white-space:nowrap}
 .sess{font-weight:600;color:var(--ink)}
 #model{font-family:var(--mono);font-size:12px}
+#endpoint{font-size:12px;color:var(--muted);overflow:hidden;text-overflow:ellipsis}
 #state{padding:2px 10px;border-radius:999px;background:var(--line);color:var(--muted);font-weight:550}
 #state::after{content:"connecting"}
 "#;
@@ -155,21 +294,22 @@ body{background:transparent;font-size:13px;color:var(--muted);display:flex;align
 pub fn status_head(session: &str) -> String {
     format!(
         "<!doctype html><html><head><meta charset=utf-8><style>{BASE_CSS}{STATUS_CSS}</style></head><body>{}\
-         <span class=sess>{}</span><span id=model></span><span id=state></span>\n",
+         <span class=sess>{}</span><span id=state></span><span id=model></span><span id=endpoint></span>\n",
         padding(),
         esc(session)
     )
 }
 
-pub fn status_update(model: &str, state: Option<SessionState>) -> String {
+pub fn status_update(model: &str, endpoint: &str, state: Option<SessionState>) -> String {
     let (label, bg, fg) = match state {
         Some(SessionState::Working) => ("working", "var(--accent-soft)", "var(--accent)"),
         Some(SessionState::Idle) => ("idle", "#e6f4ea", "var(--ok)"),
         None => ("no session", "#fdecea", "var(--bad)"),
     };
     format!(
-        "<style>#model::after{{content:{}}}#state{{background:{bg};color:{fg}}}#state::after{{content:{}}}</style>\n",
+        "<style>#model::after{{content:{}}}#endpoint::after{{content:{}}}#state{{background:{bg};color:{fg}}}#state::after{{content:{}}}</style>\n",
         css_str(model),
+        css_str(endpoint),
         css_str(label)
     )
 }
@@ -179,9 +319,17 @@ body{background:var(--bg)}
 .scroll{height:100vh;overflow:auto;display:flex;flex-direction:column-reverse}
 .log,#typing{width:100%;max-width:860px;margin:0 auto;padding:0 20px}
 .log{padding-top:20px}
-.msg{display:flex;margin:10px 0}
+.msg{display:flex;align-items:flex-end;gap:8px;margin:10px 0}
 .msg .bubble{max-width:78%;padding:10px 14px;border-radius:16px;white-space:pre-wrap;overflow-wrap:anywhere;box-shadow:0 1px 1px rgba(0,0,0,.04)}
-.msg.user{justify-content:flex-end}
+.msg .at{font-size:11px;color:var(--muted);opacity:0;transition:opacity .15s;padding-bottom:4px;white-space:nowrap}
+.msg:hover .at{opacity:1}
+.msg.user{flex-direction:row-reverse}
+.bubble .p{white-space:pre-wrap}
+.bubble code{font:13px var(--mono);background:rgba(0,0,0,.06);padding:1px 5px;border-radius:5px}
+.msg.user .bubble code{background:rgba(255,255,255,.2)}
+.bubble pre.code{position:relative;margin:8px 0;padding:10px 12px;background:#1f2329;color:#e6e6e6;border-radius:10px;font:12.5px/1.5 var(--mono);white-space:pre;overflow-x:auto}
+.bubble pre.code .lang{position:absolute;top:4px;right:8px;font-size:10.5px;color:#9aa0a6;text-transform:lowercase}
+.bubble .h{font-size:15.5px}
 .msg.user .bubble{background:var(--user);color:#fff;border-bottom-right-radius:4px}
 .msg.assistant .bubble{background:var(--panel);border:1px solid var(--line);border-bottom-left-radius:4px}
 .msg.ask .bubble{background:#fff8e6;border:1px solid #f0d9a8}
@@ -192,8 +340,9 @@ body{background:var(--bg)}
 .tool summary::before{content:"\25B8";color:var(--muted)}
 .tool[open] summary::before{content:"\25BE"}
 .tool .name{font-weight:650;color:var(--accent)}
-.tool .args{color:var(--muted);overflow:hidden;text-overflow:ellipsis}
-.tool .st{margin-left:auto;font-size:11px;color:var(--warn)}
+.tool .args{color:var(--ink);overflow:hidden;text-overflow:ellipsis}
+.tool .st{margin-left:auto;font-size:11px;color:var(--warn);animation:b 1.2s infinite}
+.tool .first{color:var(--muted);overflow:hidden;text-overflow:ellipsis}
 .tool pre{margin:0;padding:8px 10px;border-top:1px solid var(--line);white-space:pre-wrap;overflow-wrap:anywhere;max-height:320px;overflow:auto;background:#fafafa;border-radius:0 0 10px 10px}
 .tool.ret{margin-left:18px}
 .tool.ret.ok .name{color:var(--ok)}
@@ -239,14 +388,19 @@ fn typing(on: bool) -> String {
     )
 }
 
-fn bubble(class: &str, from: Option<&str>, text: &str) -> String {
+/// One chat bubble.  `html` is already escaped; the time shows on hover.
+fn bubble(class: &str, from: Option<&str>, html: &str, time: Option<&str>) -> String {
     let from = from
         .map(|f| format!("<span class=from>{}</span>", esc(f)))
         .unwrap_or_default();
-    format!(
-        "<div class=\"msg {class}\"><div class=bubble>{from}{}</div></div>\n",
-        esc(text)
-    )
+    let (title, at) = match time {
+        Some(t) => (
+            format!(" title=\"{}\"", esc(t)),
+            format!("<span class=at>{}</span>", esc(t)),
+        ),
+        None => (String::new(), String::new()),
+    };
+    format!("<div class=\"msg {class}\"{title}><div class=bubble>{from}{html}</div>{at}</div>\n")
 }
 
 fn tokens(n: u64) -> String {
@@ -276,15 +430,26 @@ fn bytes(n: u64) -> String {
 /// Turns a session's events into transcript HTML, one fragment per event.
 #[derive(Default)]
 pub struct Transcript {
+    /// Seconds east of UTC for the times shown beside messages.
+    pub offset: i64,
     /// An assistant bubble is open and taking `text.delta` spans.
     open: bool,
     /// The streamed bubble the next assistant message repeats (rule 14), by
     /// number, with the text it got.
     streamed: Option<(u32, String)>,
     bubbles: u32,
+    /// A turn is running, so user input that arrives now is a steer.
+    working: bool,
 }
 
 impl Transcript {
+    pub fn new(offset: i64) -> Transcript {
+        Transcript {
+            offset,
+            ..Transcript::default()
+        }
+    }
+
     pub fn event(&mut self, e: &Event) -> String {
         let mut out = String::new();
         if let EventKind::TextDelta { text } = &e.kind {
@@ -309,14 +474,15 @@ impl Transcript {
             && let Some((n, so_far)) = self.streamed.take()
         {
             out.push_str(&self.close());
-            if so_far.trim() == text.trim() {
+            if so_far.trim() == text.trim() && !md::has_markup(text) {
                 return out;
             }
-            // Deltas from before this page attached are gone, so the finished
-            // message replaces the partial bubble.
+            // The streamed bubble shows raw text, and deltas from before this
+            // page attached are gone, so the finished message replaces it.
             let _ = write!(out, "<style>#d{n}{{display:none}}</style>");
         }
-        let body = self.fragment(&e.kind);
+        let time = clock(&e.at, self.offset);
+        let body = self.fragment(&e.kind, time.as_deref());
         if body.is_empty() {
             return out;
         }
@@ -333,7 +499,7 @@ impl Transcript {
         }
     }
 
-    fn fragment(&mut self, kind: &EventKind) -> String {
+    fn fragment(&mut self, kind: &EventKind, time: Option<&str>) -> String {
         match kind {
             EventKind::SessionOpened { model, cwd, .. } => {
                 format!(
@@ -344,6 +510,7 @@ impl Transcript {
             }
             EventKind::TurnStarted {} => {
                 self.streamed = None;
+                self.working = true;
                 typing(true)
             }
             EventKind::TurnEnded {
@@ -355,34 +522,48 @@ impl Transcript {
                 cached,
             } => {
                 self.streamed = None;
+                self.working = false;
                 let cache = if *cached > 0 {
                     format!(" ({} cached)", tokens(*cached))
                 } else {
                     String::new()
                 };
+                let at = time.map(|t| format!(" · {t}")).unwrap_or_default();
                 format!(
-                    "{}<div class=turn>{} · {} step{} · {} · {} in{cache} / {} out</div>\n",
+                    "{}<div class=turn>{} · {} step{} · {} · {} in{cache} / {} out{}</div>\n",
                     typing(false),
                     esc(reason),
                     steps,
                     if *steps == 1 { "" } else { "s" },
                     duration(*ms),
                     tokens(*tokens_in),
-                    tokens(*tokens_out)
+                    tokens(*tokens_out),
+                    esc(&at)
                 )
             }
             EventKind::Message { role, text, from } => {
-                let class = if role == "user" { "user" } else { "assistant" };
-                bubble(class, from.as_deref(), text)
-            }
-            EventKind::Ask { text } => bubble("ask", Some("question"), text),
-            EventKind::InboxReceived { from, text, urgent } => {
-                let label = if *urgent {
-                    format!("{from} · urgent")
+                if role == "user" {
+                    let from = from.as_deref().filter(|f| *f != "user");
+                    bubble("user", from, &esc(text), time)
                 } else {
-                    from.clone()
-                };
-                bubble("user", Some(&label), text)
+                    bubble("assistant", from.as_deref(), &markdown(text), time)
+                }
+            }
+            EventKind::Ask { text } => bubble("ask", Some("question"), &markdown(text), time),
+            EventKind::InboxReceived { from, text, urgent } => {
+                // The user's own words need no name; anyone else's do, and a
+                // message that lands mid-turn says it steered.
+                let mut tags: Vec<&str> = Vec::new();
+                if from != "user" {
+                    tags.push(from);
+                }
+                if *urgent {
+                    tags.push("urgent");
+                } else if self.working {
+                    tags.push("steer");
+                }
+                let label = (!tags.is_empty()).then(|| tags.join(" · "));
+                bubble("user", label.as_deref(), &esc(text), time)
             }
             EventKind::ToolCalled {
                 call_id,
@@ -391,32 +572,38 @@ impl Transcript {
                 args,
                 ..
             } => format!(
-                "<details class=tool id=\"{}\"><summary><span class=name>{}@{version}</span>\
+                "<details class=tool id=\"{}\"><summary><span class=name title=\"version {version}\">{}</span>\
                  <span class=args>{}</span><span class=st>running</span></summary><pre>{}</pre></details>\n",
                 dom_id(call_id),
                 esc(tool),
-                esc(args),
-                esc(args)
+                esc(&args_summary(args)),
+                esc(&args_pretty(args))
             ),
             EventKind::ToolReturned {
                 call_id,
-                tool,
                 ok,
                 ms,
                 preview,
                 bytes: n,
                 ..
-            } => format!(
-                "<style>#{} .st{{display:none}}</style><details class=\"tool ret {}\"><summary>\
-                 <span class=name>{} {}</span><span class=args>{} · {}</span></summary><pre>{}</pre></details>\n",
-                dom_id(call_id),
-                if *ok { "ok" } else { "fail" },
-                if *ok { "\u{21b3}" } else { "\u{2717}" },
-                esc(tool),
-                duration(*ms),
-                bytes(*n),
-                esc(preview)
-            ),
+            } => {
+                let first = preview.lines().find(|l| !l.trim().is_empty()).unwrap_or("");
+                format!(
+                    "<style>#{} .st{{display:none}}</style><details class=\"tool ret {}\"><summary>\
+                     <span class=name>{}</span><span class=args>{} · {}</span><span class=first>{}</span></summary><pre>{}</pre></details>\n",
+                    dom_id(call_id),
+                    if *ok { "ok" } else { "fail" },
+                    if *ok {
+                        "\u{21b3} ok"
+                    } else {
+                        "\u{2717} failed"
+                    },
+                    duration(*ms),
+                    bytes(*n),
+                    esc(&cut(first.trim(), 80)),
+                    esc(preview)
+                )
+            }
             EventKind::ToolSearched {
                 looking_for,
                 goal,
@@ -617,7 +804,74 @@ mod tests {
             bytes: 5120,
         }));
         assert!(call.contains("id=\"t-call_1\""));
+        assert!(
+            call.contains("<span class=args>a</span>"),
+            "the path, not the JSON"
+        );
         assert!(ret.contains("#t-call_1 .st{display:none}"));
         assert!(ret.contains("5.0 KB"));
+        assert!(ret.contains("<span class=first>fn main</span>"));
+    }
+
+    #[test]
+    fn markdown_makes_code_blocks_and_inline_marks() {
+        let html = markdown("Try **this**:\n```sh\nls -l <dir>\n```\n* `big.txt` wins");
+        assert!(html.contains("<strong>this</strong>"));
+        assert!(html.contains("<pre class=code><span class=lang>sh</span>ls -l &lt;dir&gt;</pre>"));
+        assert!(html.contains("\u{2022} <code>big.txt</code> wins"));
+    }
+
+    #[test]
+    fn a_streamed_message_with_markup_is_redrawn_rendered() {
+        let mut t = Transcript::default();
+        t.event(&ev(EventKind::TextDelta {
+            text: "use `ls`".into(),
+        }));
+        let full = t.event(&ev(EventKind::Message {
+            role: "assistant".into(),
+            text: "use `ls`".into(),
+            from: None,
+        }));
+        assert!(full.contains("#d1{display:none}"));
+        assert!(full.contains("<code>ls</code>"));
+    }
+
+    #[test]
+    fn user_words_are_unlabelled_and_steers_say_so() {
+        let mut t = Transcript::new(-8 * 3600);
+        let said = |t: &mut Transcript, urgent| {
+            t.event(&Event {
+                at: "2026-12-05T05:12:24.535Z".into(),
+                ..ev(EventKind::InboxReceived {
+                    from: "user".into(),
+                    text: "hi".into(),
+                    urgent,
+                })
+            })
+        };
+        let idle = said(&mut t, false);
+        assert!(!idle.contains("class=from"), "{idle}");
+        assert!(idle.contains("<span class=at>21:12:24</span>"));
+        t.event(&ev(EventKind::TurnStarted {}));
+        assert!(said(&mut t, false).contains("<span class=from>steer</span>"));
+        assert!(said(&mut t, true).contains("<span class=from>urgent</span>"));
+        let agent = t.event(&ev(EventKind::InboxReceived {
+            from: "agent:helper".into(),
+            text: "done".into(),
+            urgent: false,
+        }));
+        assert!(agent.contains("agent:helper · steer"));
+    }
+
+    #[test]
+    fn composer_and_status_follow_the_state() {
+        assert!(
+            compose_update(true).contains("#mode,button.ghost,button .steer{display:inline-block}")
+        );
+        assert!(compose_update(false).contains("button .send{display:inline}"));
+        let config = serde_json::json!({"model": {"kind": "openai", "base_url": "http://127.0.0.1:8080/v1"}});
+        assert_eq!(endpoint(&config), "openai \u{b7} 127.0.0.1:8080");
+        let config = serde_json::json!({"profile": "haiku", "model": {"kind": "anthropic"}});
+        assert_eq!(endpoint(&config), "profile haiku \u{b7} anthropic");
     }
 }

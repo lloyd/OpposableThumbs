@@ -1,6 +1,7 @@
 //! Draws an [`App`].  Reads state and never changes it.
 
 use crate::app::{App, Conn, Entry, args_summary, compact, seconds, stats_line};
+use crate::md::{self, Inline};
 use ratatui::Frame;
 use ratatui::layout::{Constraint, Layout, Position, Rect};
 use ratatui::style::{Color, Modifier, Style};
@@ -44,20 +45,30 @@ fn transcript(app: &App, f: &mut Frame, area: Rect) {
 fn entry_lines<'a>(app: &App, e: &'a Entry) -> Vec<Line<'a>> {
     let dim = Style::new().fg(Color::DarkGray);
     let mut out = match e {
-        Entry::User { from, text } => {
-            let who = from
-                .as_deref()
-                .map(|f| format!("[{f}] "))
-                .unwrap_or_default();
-            prefixed(
+        Entry::User {
+            from,
+            text,
+            tag,
+            at,
+        } => {
+            let who = [from.as_deref(), tag.as_deref()]
+                .into_iter()
+                .flatten()
+                .map(|w| format!("[{w}] "))
+                .collect::<String>();
+            let mut lines = prefixed(
                 "› ",
                 who,
                 text,
                 Style::new().fg(Color::Cyan).add_modifier(Modifier::BOLD),
-            )
+            );
+            if let (Some(at), Some(last)) = (at, lines.last_mut()) {
+                last.push_span(Span::styled(format!("  {at}"), dim));
+            }
+            lines
         }
         Entry::Assistant { text, streaming } => {
-            let mut lines: Vec<Line> = text.lines().map(Line::raw).collect();
+            let mut lines = markdown(text);
             if *streaming {
                 match lines.last_mut() {
                     Some(l) => l.push_span(Span::styled("▌", dim)),
@@ -132,6 +143,61 @@ fn entry_lines<'a>(app: &App, e: &'a Entry) -> Vec<Line<'a>> {
     out
 }
 
+fn inline_spans(s: &str, base: Style) -> Vec<Span<'static>> {
+    md::inline(s)
+        .into_iter()
+        .map(|run| match run {
+            Inline::Plain(t) => Span::styled(t.to_string(), base),
+            Inline::Code(t) => Span::styled(t.to_string(), base.fg(Color::Yellow)),
+            Inline::Bold(t) => Span::styled(t.to_string(), base.add_modifier(Modifier::BOLD)),
+        })
+        .collect()
+}
+
+/// Model text with code fences set off in a gutter and inline marks styled.
+pub fn markdown(text: &str) -> Vec<Line<'static>> {
+    let mut out: Vec<Line<'static>> = Vec::new();
+    let gutter = Style::new().fg(Color::DarkGray);
+    for (i, block) in md::blocks(text).into_iter().enumerate() {
+        if i > 0 {
+            out.push(Line::raw(""));
+        }
+        match block {
+            md::Block::Text(t) => {
+                for l in t.lines() {
+                    out.push(match md::line(l) {
+                        md::Line::Heading(h) => Line::from(inline_spans(
+                            h,
+                            Style::new().add_modifier(Modifier::BOLD | Modifier::UNDERLINED),
+                        )),
+                        md::Line::Bullet(indent, item) => {
+                            let mut spans = vec![
+                                Span::raw(indent.to_string()),
+                                Span::styled("• ", Style::new().fg(Color::Cyan)),
+                            ];
+                            spans.extend(inline_spans(item, Style::new()));
+                            Line::from(spans)
+                        }
+                        md::Line::Plain(p) => Line::from(inline_spans(p, Style::new())),
+                    });
+                }
+            }
+            md::Block::Code { lang, body, .. } => {
+                let label = if lang.is_empty() { "code" } else { lang };
+                out.push(Line::styled(format!("┌ {label}"), gutter));
+                for l in body.lines() {
+                    out.push(Line::from(vec![
+                        Span::styled("│ ", gutter),
+                        Span::styled(l.to_string(), Style::new().fg(Color::LightYellow)),
+                    ]));
+                }
+                out.push(Line::styled("└", gutter));
+            }
+        }
+    }
+    out
+}
+
 /// The first line carries the marker and sender, the rest of a multi-line
 /// message hangs under it.
 fn prefixed<'a>(mark: &'static str, who: String, text: &'a str, style: Style) -> Vec<Line<'a>> {
@@ -157,15 +223,19 @@ fn prefixed<'a>(mark: &'static str, who: String, text: &'a str, style: Style) ->
 }
 
 fn status_line(app: &App) -> Line<'static> {
+    const SPIN: [&str; 10] = ["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏"];
     let (state, state_color) = match app.state {
-        SessionState::Idle => ("Idle", Color::Green),
-        SessionState::Working => ("Working", Color::Yellow),
+        SessionState::Idle => ("Idle".to_string(), Color::LightGreen),
+        SessionState::Working => (
+            format!("{} Working", SPIN[app.tick as usize % SPIN.len()]),
+            Color::LightYellow,
+        ),
     };
     let (conn, conn_color) = match &app.conn {
-        Conn::Connected if app.live => ("connected".to_string(), Color::Green),
-        Conn::Connected => ("replaying".to_string(), Color::Cyan),
-        Conn::Connecting => ("connecting".to_string(), Color::Yellow),
-        Conn::Disconnected(why) => (format!("disconnected ({why}), retrying"), Color::Red),
+        Conn::Connected if app.live => ("connected".to_string(), Color::LightGreen),
+        Conn::Connected => ("replaying".to_string(), Color::LightCyan),
+        Conn::Connecting => ("connecting".to_string(), Color::LightYellow),
+        Conn::Disconnected(why) => (format!("disconnected ({why}), retrying"), Color::LightRed),
     };
     let sep = || Span::raw(" · ");
     let model = if app.model.is_empty() {
@@ -179,7 +249,15 @@ fn status_line(app: &App) -> Line<'static> {
             Style::new().add_modifier(Modifier::BOLD),
         ),
         sep(),
-        Span::raw(model.to_string()),
+        Span::styled(model.to_string(), Style::new().add_modifier(Modifier::BOLD)),
+    ];
+    if !app.endpoint.is_empty() {
+        spans.push(Span::styled(
+            format!(" ({})", app.endpoint),
+            Style::new().fg(Color::White),
+        ));
+    }
+    spans.extend([
         sep(),
         Span::styled(state, Style::new().fg(state_color)),
         sep(),
@@ -192,7 +270,7 @@ fn status_line(app: &App) -> Line<'static> {
         Span::raw(format!("cached {}%", app.cached_pct())),
         sep(),
         Span::styled(conn, Style::new().fg(conn_color)),
-    ];
+    ]);
     if app.scroll > 0 {
         spans.push(sep());
         spans.push(Span::raw(format!("scrolled {} (End)", app.scroll)));
@@ -201,11 +279,24 @@ fn status_line(app: &App) -> Line<'static> {
 }
 
 fn input_box(app: &App, f: &mut Frame, area: Rect) {
-    let title = match app.state {
-        SessionState::Idle => " say (Enter) · Ctrl-S sessions · Ctrl-O previews · Ctrl-Q quit ",
-        SessionState::Working => " steer (Enter) · urgent (Ctrl-U) · cancel (Esc) ",
+    let block = match app.state {
+        SessionState::Idle => Block::default()
+            .borders(Borders::ALL)
+            .title(" say (Enter) · Ctrl-S sessions · Ctrl-O previews · Ctrl-Q quit "),
+        // While the agent works, typing steers it; the box says so loudly.
+        SessionState::Working => Block::default()
+            .borders(Borders::ALL)
+            .border_style(Style::new().fg(Color::Yellow))
+            .title(Line::from(vec![
+                Span::styled(
+                    " working: Enter steers ",
+                    Style::new().fg(Color::Black).bg(Color::Yellow),
+                ),
+                Span::raw(" · "),
+                Span::styled("Ctrl-U urgent", Style::new().fg(Color::Red)),
+                Span::raw(" (interrupts the model) · Esc cancel "),
+            ])),
     };
-    let block = Block::default().borders(Borders::ALL).title(title);
     let inner = block.inner(area);
     // Keep the end of a long input in view, where the cursor is.
     let width = inner.width.saturating_sub(1) as usize;
@@ -332,7 +423,7 @@ mod tests {
         assert!(s.contains("Working"));
         assert!(s.contains("thinking about it▌"));
         assert!(s.contains("disconnected (refused), retrying"));
-        assert!(s.contains("urgent (Ctrl-U)"));
+        assert!(s.contains("working: Enter steers") && s.contains("Ctrl-U urgent"));
     }
 
     #[test]
@@ -353,6 +444,27 @@ mod tests {
         app.scroll = 30;
         let s = screen(&app, 60, 12);
         assert!(!s.contains("line 40"));
+    }
+
+    #[test]
+    fn code_blocks_get_a_gutter_and_marks_go_away() {
+        let mut app = App::new("main");
+        app.apply(ev(
+            1,
+            EventKind::Message {
+                role: "assistant".into(),
+                text: "Run **this**:\n```sh\nls -l\n```\n* `big.txt`".into(),
+                from: None,
+            },
+        ));
+        let s = screen(&app, 60, 14);
+        assert!(s.contains("Run this:"), "{s}");
+        assert!(
+            s.contains("┌ sh") && s.contains("│ ls -l") && s.contains("└"),
+            "{s}"
+        );
+        assert!(s.contains("• big.txt"), "{s}");
+        assert!(!s.contains("```") && !s.contains("**"), "{s}");
     }
 
     #[test]

@@ -307,3 +307,171 @@ async fn missing_key_env_fails_at_startup() {
     .to_string();
     assert!(err.contains("unknown model kind"));
 }
+
+/// The shape a gateway behind a forward proxy needs: the key from a helper
+/// command, extra headers, and every request sent through the proxy, which
+/// sees the absolute URL of a host it alone can reach.
+#[tokio::test]
+async fn anthropic_through_a_proxy_with_key_from_a_command() {
+    let (proxy, seen) = serve(vec![sse(&[
+        ("message_start", r#"{"type":"message_start","message":{"usage":{"input_tokens":3,"output_tokens":1}}}"#),
+        ("content_block_start", r#"{"type":"content_block_start","index":0,"content_block":{"type":"text","text":""}}"#),
+        ("content_block_delta", r#"{"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":"hi"}}"#),
+        ("message_delta", r#"{"type":"message_delta","delta":{"stop_reason":"end_turn"},"usage":{"output_tokens":2}}"#),
+        ("message_stop", r#"{"type":"message_stop"}"#),
+    ])])
+    .await;
+    let mut headers = std::collections::BTreeMap::new();
+    headers.insert("x-gateway-app".to_string(), "thumbs".to_string());
+    let model = from_settings(&ModelSettings {
+        kind: "anthropic".into(),
+        base_url: "http://gateway.invalid".into(),
+        model: "claude-test".into(),
+        api_key_cmd: Some("echo ak-from-cmd".into()),
+        proxy: Some(proxy),
+        headers,
+        ..Default::default()
+    })
+    .unwrap();
+    let resp = model.complete(&request(), &mut |_: &str| {}).await.unwrap();
+    assert_eq!(resp.text, "hi");
+    assert_eq!(resp.finish, "stop");
+
+    let seen = seen.lock().unwrap();
+    let head = seen[0].head.to_ascii_lowercase();
+    assert!(
+        head.starts_with("post http://gateway.invalid/v1/messages "),
+        "{head}"
+    );
+    assert!(head.contains("x-api-key: ak-from-cmd"), "{head}");
+    assert!(head.contains("x-gateway-app: thumbs"), "{head}");
+}
+
+#[tokio::test]
+async fn failing_key_command_fails_at_startup() {
+    let err = from_settings(&ModelSettings {
+        kind: "anthropic".into(),
+        api_key_cmd: Some("echo 'no credentials' >&2; exit 1".into()),
+        ..Default::default()
+    })
+    .err()
+    .unwrap()
+    .to_string();
+    assert!(
+        err.contains("api_key_cmd") && err.contains("no credentials"),
+        "{err}"
+    );
+}
+
+/// A Claude 5.5 turn that thinks (text omitted, signature kept) and calls a
+/// tool, then the next request: it carries the thinking back.  When the
+/// server refuses that, the client retries once without it and stops
+/// replaying for the session.
+#[tokio::test]
+async fn anthropic_replays_thinking_and_drops_it_when_refused() {
+    let thought = sse(&[
+        (
+            "message_start",
+            r#"{"type":"message_start","message":{"usage":{"input_tokens":4}}}"#,
+        ),
+        (
+            "content_block_start",
+            r#"{"type":"content_block_start","index":0,"content_block":{"type":"thinking","thinking":"","signature":""}}"#,
+        ),
+        (
+            "content_block_delta",
+            r#"{"type":"content_block_delta","index":0,"delta":{"type":"signature_delta","signature":"sig-a"}}"#,
+        ),
+        (
+            "content_block_start",
+            r#"{"type":"content_block_start","index":1,"content_block":{"type":"tool_use","id":"tu1","name":"read","input":{}}}"#,
+        ),
+        (
+            "content_block_delta",
+            r#"{"type":"content_block_delta","index":1,"delta":{"type":"input_json_delta","partial_json":"{\"path\":\"a.rs\"}"}}"#,
+        ),
+        (
+            "message_delta",
+            r#"{"type":"message_delta","delta":{"stop_reason":"tool_use"},"usage":{"output_tokens":3}}"#,
+        ),
+        ("message_stop", r#"{"type":"message_stop"}"#),
+    ]);
+    let done = sse(&[
+        (
+            "content_block_start",
+            r#"{"type":"content_block_start","index":0,"content_block":{"type":"text","text":""}}"#,
+        ),
+        (
+            "content_block_delta",
+            r#"{"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":"Done."}}"#,
+        ),
+        (
+            "message_delta",
+            r#"{"type":"message_delta","delta":{"stop_reason":"end_turn"},"usage":{"output_tokens":2}}"#,
+        ),
+        ("message_stop", r#"{"type":"message_stop"}"#),
+    ]);
+    let refusal = r#"{"type":"error","error":{"type":"invalid_request_error","message":"messages.1.content.0: Invalid `signature` in `thinking` block. The block is bound to a different conversation."}}"#;
+    let refused = format!(
+        "HTTP/1.1 400 Bad Request\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{refusal}",
+        refusal.len()
+    );
+    let (base, seen) = serve(vec![
+        thought.clone(),
+        done.clone(),
+        thought,
+        refused,
+        done.clone(),
+        done,
+    ])
+    .await;
+    let model = from_settings(&ModelSettings {
+        kind: "anthropic".into(),
+        base_url: base,
+        model: "claude-test".into(),
+        ..Default::default()
+    })
+    .unwrap();
+
+    let mut convo = request();
+    let step = async |convo: &mut ChatRequest| {
+        let resp = model.complete(convo, &mut |_: &str| {}).await.unwrap();
+        convo.messages.push(ChatMessage {
+            tool_calls: resp.tool_calls.clone(),
+            ..ChatMessage::new(Role::Assistant, resp.text.clone())
+        });
+        for c in &resp.tool_calls {
+            convo.messages.push(ChatMessage {
+                tool_call_id: Some(c.id.clone()),
+                ..ChatMessage::new(Role::Tool, "fn main() {}")
+            });
+        }
+        resp
+    };
+    step(&mut convo).await;
+    assert_eq!(step(&mut convo).await.text, "Done.");
+    convo.messages.push(ChatMessage::new(Role::User, "again"));
+    step(&mut convo).await;
+    assert_eq!(step(&mut convo).await.text, "Done.");
+    convo
+        .messages
+        .push(ChatMessage::new(Role::User, "once more"));
+    step(&mut convo).await;
+
+    let seen = seen.lock().unwrap();
+    let assistant = |i: usize, turn: usize| seen[i].body["messages"][turn]["content"].clone();
+    assert_eq!(
+        assistant(1, 1),
+        json!([
+            {"type": "thinking", "thinking": "", "signature": "sig-a"},
+            {"type": "tool_use", "id": "tu1", "name": "read", "input": {"path": "a.rs"}},
+        ])
+    );
+    assert_eq!(
+        seen[3].body["messages"][5]["content"][0]["type"],
+        "thinking"
+    );
+    assert_eq!(assistant(4, 1)[0]["type"], "tool_use");
+    assert_eq!(assistant(4, 5)[0]["type"], "tool_use");
+    assert_eq!(assistant(5, 1)[0]["type"], "tool_use");
+}

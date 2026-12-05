@@ -5,18 +5,21 @@
 
 mod anthropic;
 mod http;
+mod key;
 mod openai;
 pub mod sse;
 
 use std::collections::BTreeMap;
 use std::sync::Arc;
 
-use anyhow::{Context, bail};
+use anyhow::bail;
 use serde::{Deserialize, Serialize};
 use thumbs_core::Model;
 
 pub use anthropic::AnthropicModel;
 pub use openai::OpenAiModel;
+
+use key::api_key;
 
 /// How to reach a model.  Mirrors `thumbs_core::config::ModelConfig` field for
 /// field, so the binary converts one to the other.
@@ -24,6 +27,12 @@ pub use openai::OpenAiModel;
 /// `kind` is `openai` or `anthropic`.  An `anthropic` model sends its key as
 /// `x-api-key`, and `anthropic-bearer` sends it as `Authorization: Bearer`,
 /// which is what most gateways in front of the Messages API expect.
+///
+/// The key comes from `api_key_env` (the name of an env var) or `api_key_cmd`
+/// (a shell command that prints it, run once at startup), and an exported env
+/// var wins over the command.  `proxy` sends every request through an HTTP
+/// proxy, for endpoints only reachable that way; without it the usual
+/// `HTTPS_PROXY` / `HTTP_PROXY` / `NO_PROXY` env vars apply.
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
 pub struct ModelSettings {
     #[serde(default = "default_kind")]
@@ -33,9 +42,18 @@ pub struct ModelSettings {
     #[serde(default)]
     pub api_key_env: Option<String>,
     #[serde(default)]
+    pub api_key_cmd: Option<String>,
+    #[serde(default)]
+    pub proxy: Option<String>,
+    #[serde(default)]
     pub temperature: Option<f32>,
     #[serde(default)]
     pub max_tokens: Option<u32>,
+    /// How hard an Anthropic model thinks: `low`, `medium`, `high`, `xhigh`
+    /// or `max`, sent as `output_config.effort`.  Unset leaves the model's own
+    /// default.  OpenAI-compatible servers don't get it.
+    #[serde(default)]
+    pub effort: Option<String>,
     #[serde(default)]
     pub headers: BTreeMap<String, String>,
 }
@@ -52,8 +70,11 @@ impl Default for ModelSettings {
             base_url: "http://127.0.0.1:8080/v1".into(),
             model: "default".into(),
             api_key_env: None,
+            api_key_cmd: None,
+            proxy: None,
             temperature: None,
             max_tokens: None,
+            effort: None,
             headers: BTreeMap::new(),
         }
     }
@@ -67,15 +88,4 @@ pub fn from_settings(s: &ModelSettings) -> anyhow::Result<Arc<dyn Model>> {
         "anthropic-bearer" => Arc::new(AnthropicModel::new(s, true)?),
         other => bail!("unknown model kind {other:?}: use \"openai\" or \"anthropic\""),
     })
-}
-
-/// Reads the key from the env var the config names.  Failing here, at
-/// startup, beats a 401 on the first turn.
-fn api_key(s: &ModelSettings) -> anyhow::Result<Option<String>> {
-    let Some(var) = s.api_key_env.as_deref().filter(|v| !v.is_empty()) else {
-        return Ok(None);
-    };
-    let key = std::env::var(var)
-        .with_context(|| format!("the model config reads its API key from ${var}, which is not set: export it or drop api_key_env"))?;
-    Ok(Some(key))
 }

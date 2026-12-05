@@ -161,6 +161,7 @@ async fn a_live_turn_calls_a_tool() {
         defaults: SessionConfig::default(),
         cwd: std::env::temp_dir(),
         model_factory: factory,
+        main_session: true,
     });
     node.register(Arc::new(Add));
     let s = node.open_session(None, None, None).unwrap();

@@ -83,4 +83,107 @@ Each rule must always hold.  Changing one is an amendment, and Lloyd rules on am
 
 ## How it works
 
-Nothing is built yet.  [`wip/20261204-first-node.md`](wip/20261204-first-node.md) is the first SOW.  It holds the design for the node, the protocol, the loop, the registry, search and the trace, and the order we build them in.  This section grows as that lands.
+The first version is on master: a node with sessions, inboxes and a live registry, Pi's tools plus search, MCP, traces you can read and draw, three UIs and a Python driver for benchmarks.  [`wip/20261204-first-node.md`](wip/20261204-first-node.md) tracks what's left of the first SOW.
+
+### Parts
+
+| Crate | What it is |
+|---|---|
+| `thumbs-proto` | The wire types.  serde and nothing else |
+| `thumbs-core` | The node: sessions, the loop, inboxes, the registry, `tool_search` and `tool_call`, the trace writer, config.  It defines the `Tool`, `Host`, `Model` and `Searcher` traits |
+| `thumbs-model` | Streaming clients for OpenAI-compatible servers and the Anthropic Messages API |
+| `thumbs-tools` | read, write, edit, bash, grep, find, ls (Pi's set, in pure Rust), the agent tools and `tool_put` |
+| `thumbs-mcp` | MCP servers as tools, over stdio or streamable HTTP |
+| `thumbs-trace` | Reading, searching and analysing traces, the HTML pages and the `trace_*` tools the agent uses on itself |
+| `thumbs-web` | The node's HTTP endpoint: the WebSocket transport and a live web UI with no JavaScript |
+| `thumbs-tui` | The terminal client |
+| `thumbs-mac` | The Mac app (egui), and the bundler that builds `OpposableThumbs.app` |
+| `thumbs` | The binary: `node`, `run`, `attach`, `tools`, `trace`, `mcp` |
+| `xtask` | The gate (rule 26) |
+| `bench/` | Python: the Polyglot runner, the token-counting proxy, the Harbor adapter and the `opposablethumbs` driver package |
+
+### Running it
+
+```sh
+cargo build --release -p thumbs -p thumbs-tui -p thumbs-mac
+target/release/thumbs-mac-bundle          # target/OpposableThumbs.app, with the node inside
+```
+
+A local model, through any OpenAI-compatible server.  Gemma 4 on llama.cpp needs `--special`, or its string tool arguments get lost on the way out of the server:
+
+```sh
+llama-server -m gemma-4-e4b-it-q4_k_m.gguf --jinja --special -c 65536 --port 8080 --alias gemma-4-e4b
+```
+
+Then any mix of these, all on the same session (`main`), in lock step:
+
+```sh
+open target/OpposableThumbs.app           # starts a node on 127.0.0.1:7878 if none is running
+target/release/thumbs node                # or start it yourself
+target/release/thumbs-tui                 # the terminal client
+open http://127.0.0.1:7878/               # the web UI
+target/release/thumbs attach --say "hi"   # a plain line client
+```
+
+Typing while the agent works steers it, and urgent cuts off the model call in flight.  `thumbs run --cwd DIR --json "prompt"` runs one turn headless, and `--continue --session ID` picks a session back up from its trace.
+
+### Config
+
+`~/.thumbs/config.toml` (or `--config`) sets the model, the tools, MCP servers and named profiles, and `--profile NAME` switches between them.  A gateway that speaks the Anthropic Messages API looks like this:
+
+```toml
+[model]
+base_url = "http://127.0.0.1:8080/v1"
+model = "gemma-4-e4b"
+
+[profiles.sonnet.model]
+kind = "anthropic"
+base_url = "https://your-gateway.example"
+model = "claude-sonnet-5-5"
+api_key_cmd = "your-credential-helper"    # stdout is the key, like a git credential helper
+
+[[mcp]]
+name = "echo"
+command = "/path/to/an/mcp/server"
+```
+
+`--tools pi` loads exactly read, write, edit and bash (the benchmark baseline), `all` loads every tool, and `search` starts with `tool_search` and `tool_call` alone (rules 10 and 11).
+
+Every way the harness differs from Pi is a key, so one build can run as Pi does and then add back one difference at a time.  Left out, each one keeps the harness as it is.  Here they are set the way Pi works:
+
+```toml
+system_prompt_file = "~/dev/ot-bench/pi-profile/system.txt"  # or system_prompt; {cwd} and {date} get filled in
+tool_text_file = "~/dev/ot-bench/pi-profile/tools.json"      # {"bash": {"description": "...", "input_schema": {...}}}
+tool_order = ["read", "bash", "edit", "write"]
+error_prefix = false        # "error: " in front of a failed tool's output
+
+[guards]                    # 0 turns a count off
+repeats = false             # flag a call that comes back exactly as before
+streak_note = 0             # one tool's failures in a row before "stop and look again"
+stuck_after = 0             # repeats before the turn ends "stuck"
+streak_stuck = 0            # one tool's failures in a row before the turn ends "stuck"
+
+[builtins]
+edit = "strict"             # "lenient" guesses at malformed calls, ignores stray spaces and shows near misses
+bash_output = "tail"        # Pi's last 2000 lines or 50KB, or "head_tail" for the first 60 and last 40
+```
+
+Pi's prompt and tool text aren't ours to commit, so `python3 bench/pi_profile.py` pulls them out of a Pi session into `~/dev/ot-bench/pi-profile/`, and `bench/run_polyglot.py run --agent ot --thumbs-config FILE` runs one ablation into `runs/ot-<file name>-<timestamp>`.
+
+### Traces
+
+Every session writes `~/.thumbs/traces/<session>.jsonl`, with payloads in `blobs/`.  `thumbs trace ls | show | why | calls | stats | search | html` reads them, and a running node serves the pages at `/traces`.  The page for a session has a timeline of every model and tool call, each turn's cost, prompt cache use per call, the tool sequence, the conversation and the causal tree.  The agent reads its own traces with `trace_list`, `trace_search`, `trace_show`, `trace_why` and `trace_stats`.
+
+### Driving it from Python
+
+`bench/python/opposablethumbs` runs `thumbs node --stdio` and speaks the protocol, for benchmark adapters (rule 1).  With `PYTHONPATH=bench/python`:
+
+```python
+import opposablethumbs
+turn = opposablethumbs.run("make the tests pass", cwd="/tmp/task")
+print(turn.text, turn.tokens_in, turn.cached)
+```
+
+### The gate
+
+`cargo xtask check` runs format, clippy, every test and the tree rules, and `.claude/settings.json` runs it before commits and pushes.
