@@ -199,6 +199,30 @@ python3 bench/replay_score.py OUT          # runs each exercise's tests on what 
 
 The history before a point stays as recorded, earlier tool calls included, so a design meets calls to tools it doesn't have.  `--first-change-only` keeps the points with no earlier file-changing call, and earlier `read` results are shown the way the design's own `read` shows them.  A point after a shell command that might have changed files is flagged `impure`, since the rebuild only knows about writes and edits.
 
+### Where it stands against Pi
+
+gemma-4-e4b (Q4_K_M) on llama-server, the 25-task Aider Polyglot subset in `bench/polyglot_subset.txt`, two attempts per task, two runs of each harness side by side at 4 tasks each, default sampling.  thumbs runs with its defaults and `max_tokens = 8192`; Pi 1.8.0 with its own.
+
+| | Pi | thumbs |
+|---|---|---|
+| mean share of tests passed | 0.098 | **0.277** |
+| total tokens | 2.63M | **2.34M** |
+| median CPU seconds per task | 12.1 | **0.25** |
+| peak RSS | 234 MB | **150 MB** |
+| total output tokens | **360k** | 384k |
+| median requests per task | **6** | 7.5 |
+| total wall time | **12,371 s** | 13,362 s |
+
+thumbs passes almost three times as many tests and loses on requests, output tokens and wall time by 7 to 17%.  Its extra requests are mostly work Pi doesn't do: 78 successful edits to Pi's 29 and 38 writes to 6, while Pi ends a turn after most of its 106 failed edits.  Neither harness fully solves a task on this model.
+
+```sh
+llama-server -m gemma-4-e4b-it-q4_k_m.gguf --jinja --special -c 262144 -np 8 --port 8080 --alias gemma-4-e4b
+python3 bench/run_polyglot.py run --agent pi --pi-bin <pi> --subset bench/polyglot_subset.txt --repeat 2 --jobs 4
+python3 bench/run_polyglot.py run --agent ot --thumbs-bin target/release/thumbs --thumbs-config <file with [model] max_tokens = 8192> \
+  --subset bench/polyglot_subset.txt --repeat 2 --jobs 4
+python3 bench/run_polyglot.py compare <pi run dir> <thumbs run dir>
+```
+
 ### Driving it from Python
 
 `bench/python/opposablethumbs` runs `thumbs node --stdio` and speaks the protocol, for benchmark adapters (rule 1).  With `PYTHONPATH=bench/python`:
