@@ -30,7 +30,7 @@ impl HostFns for Stub {
         self.calls.fetch_add(1, Ordering::SeqCst);
         let mut guard = Guard(self.dropped.clone(), false);
         let r = match name {
-            "echo" => Ok(args),
+            "echo" | "http.send" | "log" => Ok(args),
             "delay" => {
                 tokio::time::sleep(Duration::from_millis(args["ms"].as_u64().unwrap_or(0))).await;
                 Ok(args["v"].clone())
@@ -206,7 +206,7 @@ async fn budgets_end_runs_with_their_reason() {
     assert_eq!(r, Err(ScriptError::OutOfBudget(Limit::Memory)));
 
     let (r, stub) = go(
-        "for i = 1, 10 do host_call('echo', i) end",
+        "for i = 1, 10 do http.send{n = i} log('info', i) end",
         Budget {
             requests: 3,
             ..Budget::default()
@@ -214,7 +214,8 @@ async fn budgets_end_runs_with_their_reason() {
     )
     .await;
     assert_eq!(r, Err(ScriptError::OutOfBudget(Limit::Requests)));
-    assert_eq!(stub.calls.load(Ordering::SeqCst), 3);
+    // Three sends and their logs: the fourth send is over budget.
+    assert_eq!(stub.calls.load(Ordering::SeqCst), 6);
 }
 
 #[tokio::test]
@@ -249,7 +250,7 @@ async fn a_cancel_stops_a_run_wherever_it_is() {
 #[tokio::test]
 async fn reports_what_a_run_used() {
     let (r, _) = go(
-        "local s = 0 for i = 1, 1000 do s = s + i end print(s) host_call('echo', 1) return s",
+        "local s = 0 for i = 1, 1000 do s = s + i end print(s) http.send{} host_call('echo', 1) return s",
         Budget::default(),
     )
     .await;

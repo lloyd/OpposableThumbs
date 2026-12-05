@@ -27,15 +27,19 @@ const THREAD_STACK: usize = 4 << 20;
 
 const CALL: i64 = 1;
 const PARALLEL: i64 = 2;
+const DEADLINE: i64 = 3;
+/// The scheduler's own host call, for `deadline`; never reaches `HostFns`.
+const TIMER: &str = "__timer";
 
 /// Turns replies into return values and errors, and hides the raw natives.
 const PRELUDE: &str = r#"
 local host_ = __host
 local parallel_ = __parallel
+local deadline_ = __deadline
 local encode_ = __json_encode
 local decode_ = __json_decode
 local array_mt = __array_mt
-__host = nil __parallel = nil __json_encode = nil __json_decode = nil __array_mt = nil
+__host = nil __parallel = nil __deadline = nil __json_encode = nil __json_decode = nil __array_mt = nil
 
 function host_call(name, req)
   local r = host_(name, req)
@@ -52,6 +56,22 @@ function parallel(fns, opts)
   for i = 1, #fns do out[i] = rs[i].value end
   return out
 end
+
+function deadline(ms, f)
+  local r = deadline_(ms, f)
+  if r.timeout then return nil, "timeout" end
+  if not r.ok then error(r.err, 0) end
+  return r.value
+end
+
+http = { send = function(req) return host_call("http.send", req) end }
+kv = {
+  get = function(key) return host_call("kv.get", {key = key}) end,
+  set = function(key, value) return host_call("kv.set", {key = key, value = value}) end,
+}
+function sleep(ms) return host_call("sleep", {ms = ms}) end
+function now() return host_call("now") end
+function log(level, msg) return host_call("log", {level = level, msg = tostring(msg)}) end
 
 json = {
   encode = encode_,
@@ -80,6 +100,7 @@ pub(crate) async fn run(
     host: Arc<dyn HostFns>,
     budget: Budget,
     cancel: CancellationToken,
+    replay: Option<Vec<Vec<u64>>>,
 ) -> Result<Run, ScriptError> {
     let stop = Arc::new(AtomicU8::new(Stop::Go as u8));
     let (up, mut from_vm) = tmpsc::unbounded_channel();
@@ -91,7 +112,7 @@ pub(crate) async fn run(
         .name("thumbs-script".into())
         .stack_size(THREAD_STACK)
         .spawn(move || {
-            let r = Thread::new(budget, thread_stop, up.clone(), down)
+            let r = Thread::new(budget, thread_stop, up.clone(), down, replay)
                 .and_then(|mut t| t.run(&src, &args));
             let _ = up.send(ToHost::Done(r));
         })
@@ -121,7 +142,14 @@ pub(crate) async fn run(
             msg = from_vm.recv() => match msg {
                 Some(ToHost::Call { id, name, args }) if !stopping => {
                     let host = host.clone();
-                    let h = tasks.spawn(async move { (id, host.call(&name, args).await) });
+                    let h = tasks.spawn(async move {
+                        if name == TIMER {
+                            let ms = args["ms"].as_u64().unwrap_or(0);
+                            tokio::time::sleep(std::time::Duration::from_millis(ms)).await;
+                            return (id, Ok(Json::Null));
+                        }
+                        (id, host.call(&name, args).await)
+                    });
                     aborts.insert(id, h);
                 }
                 Some(ToHost::Call { .. }) => {}
@@ -161,6 +189,8 @@ struct Join {
     remaining: usize,
     fail_fast: bool,
     children: Vec<usize>,
+    /// A `deadline`'s timer: the join holds one branch and races it.
+    timer: Option<u64>,
 }
 
 struct Thread {
@@ -176,6 +206,14 @@ struct Thread {
     pending: HashMap<u64, usize>,
     next_id: u64,
     requests: u32,
+    /// Deadline timers in flight: the branch each one would wake.
+    timers: HashMap<u64, usize>,
+    /// The ids of the replies each wait delivered, in order.
+    batches: Vec<Vec<u64>>,
+    /// When replaying, the batches to deliver, and replies held until their
+    /// batch is complete.
+    replay: Option<VecDeque<Vec<u64>>>,
+    held: HashMap<u64, Result<Json, String>>,
 }
 
 impl Thread {
@@ -184,6 +222,7 @@ impl Thread {
         stop: Arc<AtomicU8>,
         up: tmpsc::UnboundedSender<ToHost>,
         down: mpsc::Receiver<ToVm>,
+        replay: Option<Vec<Vec<u64>>>,
     ) -> Result<Thread, ScriptError> {
         let limits = Limits {
             fuel: budget.fuel,
@@ -202,6 +241,7 @@ impl Thread {
         vm.set_check(|s| s.stop.load(Ordering::Relaxed) == Stop::Go as u8);
         vm.register("__host", host_native);
         vm.register("__parallel", parallel_native);
+        vm.register("__deadline", deadline_native);
         vm.register("__json_encode", encode_native);
         vm.register("__json_decode", decode_native);
         let mt = vm.new_table();
@@ -221,6 +261,10 @@ impl Thread {
             pending: HashMap::new(),
             next_id: 1,
             requests: 0,
+            timers: HashMap::new(),
+            batches: Vec::new(),
+            replay: replay.map(VecDeque::from),
+            held: HashMap::new(),
         })
     }
 
@@ -264,6 +308,7 @@ impl Thread {
             value,
             output,
             used,
+            batches: std::mem::take(&mut self.batches),
         })
     }
 
@@ -303,23 +348,48 @@ impl Thread {
     }
 
     /// Blocks for at least one reply, then takes every reply already here and
-    /// queues their branches in branch order.
+    /// queues their branches in branch order.  A replay instead waits for the
+    /// whole of the next recorded batch, so the script sees the same order.
     fn wait(&mut self) -> Result<(), ScriptError> {
-        let mut msgs = vec![self.down.recv().map_err(|_| ScriptError::Cancelled)?];
-        msgs.extend(self.down.try_iter());
-        let mut replies = Vec::new();
-        for m in msgs {
-            match m {
-                ToVm::Stop => return Err(self.fail("")),
-                ToVm::Reply { id, result } => {
-                    if let Some(b) = self.pending.remove(&id) {
-                        replies.push((b, result));
+        let ids = loop {
+            if let Some(ids) = self.next_batch() {
+                break ids;
+            }
+            let mut msgs = vec![self.down.recv().map_err(|_| ScriptError::Cancelled)?];
+            msgs.extend(self.down.try_iter());
+            for m in msgs {
+                match m {
+                    ToVm::Stop => return Err(self.fail("")),
+                    ToVm::Reply { id, result } => {
+                        if self.pending.contains_key(&id) || self.timers.contains_key(&id) {
+                            self.held.insert(id, result);
+                        }
                     }
                 }
             }
+        };
+        let mut replies: Vec<(usize, u64, Result<Json, String>)> = Vec::new();
+        for id in ids {
+            let Some(result) = self.held.remove(&id) else {
+                continue;
+            };
+            let b = self
+                .pending
+                .get(&id)
+                .or(self.timers.get(&id))
+                .copied()
+                .unwrap();
+            replies.push((b, id, result));
         }
-        replies.sort_by_key(|(b, _)| *b);
-        for (b, result) in replies {
+        replies.sort_by_key(|(b, id, _)| (*b, *id));
+        self.batches
+            .push(replies.iter().map(|(_, id, _)| *id).collect());
+        for (b, id, result) in replies {
+            if self.timers.remove(&id).is_some() {
+                self.timed_out(b)?;
+                continue;
+            }
+            self.pending.remove(&id);
             let t = self.vm.new_table();
             self.vm.pin(t);
             match result {
@@ -344,6 +414,37 @@ impl Thread {
         Ok(())
     }
 
+    /// The replies to deliver now, if any: everything held, or when replaying,
+    /// the next recorded batch once all of it is here.
+    fn next_batch(&mut self) -> Option<Vec<u64>> {
+        if let Some(next) = self.replay.as_ref().and_then(|b| b.front()) {
+            let complete = next.iter().all(|id| self.held.contains_key(id));
+            return if complete {
+                self.replay.as_mut().and_then(VecDeque::pop_front)
+            } else {
+                None
+            };
+        }
+        (!self.held.is_empty()).then(|| self.held.keys().copied().collect())
+    }
+
+    /// A deadline's timer beat its branch: drop the branch, tell the waiter.
+    fn timed_out(&mut self, b: usize) -> Result<(), ScriptError> {
+        let Some(join) = self.joins.remove(&b) else {
+            return Ok(());
+        };
+        for c in join.children {
+            self.abandon(c);
+        }
+        let t = self.vm.new_table();
+        self.vm.pin(t);
+        self.vm
+            .raw_set_str(t, "timeout", Value::TRUE)
+            .map_err(|e| self.fail(e.message()))?;
+        self.ready.push_back((b, vec![t]));
+        Ok(())
+    }
+
     /// Handles a host yield from branch `b`.
     fn request(&mut self, b: usize, vals: &[Value]) -> Result<(), ScriptError> {
         match vals.first().map(|v| v.as_int()) {
@@ -354,9 +455,14 @@ impl Thread {
                     Ok(j) => j,
                     Err(msg) => return self.reply_err(b, &format!("{name}: {msg}")),
                 };
-                self.requests += 1;
-                if self.requests > self.budget.requests {
-                    return Err(ScriptError::OutOfBudget(Limit::Requests));
+                if name.starts_with("__") {
+                    return self.reply_err(b, &format!("no host function {name}"));
+                }
+                if name == "http.send" {
+                    self.requests += 1;
+                    if self.requests > self.budget.requests {
+                        return Err(ScriptError::OutOfBudget(Limit::Requests));
+                    }
                 }
                 let id = self.next_id;
                 self.next_id += 1;
@@ -402,8 +508,41 @@ impl Thread {
                         remaining: n,
                         fail_fast,
                         children,
+                        timer: None,
                     },
                 );
+                Ok(())
+            }
+            Some(DEADLINE) => {
+                let ms = vals[1].to_int().unwrap_or(0).max(0);
+                let f = vals[2];
+                let co = self.vm.new_coroutine(f);
+                self.vm.pin(co);
+                let c = self.branches.len();
+                self.branches.push(Branch {
+                    co,
+                    parent: Some((b, 0)),
+                    alive: true,
+                });
+                let id = self.next_id;
+                self.next_id += 1;
+                self.timers.insert(id, b);
+                let _ = self.up.send(ToHost::Call {
+                    id,
+                    name: TIMER.into(),
+                    args: serde_json::json!({ "ms": ms }),
+                });
+                self.joins.insert(
+                    b,
+                    Join {
+                        results: vec![None],
+                        remaining: 1,
+                        fail_fast: false,
+                        children: vec![c],
+                        timer: Some(id),
+                    },
+                );
+                self.ready.push_back((c, Vec::new()));
                 Ok(())
             }
             _ => Err(ScriptError::Runtime(
@@ -479,6 +618,12 @@ impl Thread {
         join.remaining -= 1;
         if join.remaining == 0 {
             let join = self.joins.remove(&p).unwrap();
+            if let Some(timer) = join.timer {
+                self.timers.remove(&timer);
+                let _ = self.up.send(ToHost::Abandon(timer));
+                self.ready.push_back((p, vec![t]));
+                return Ok(None);
+            }
             let list = self.vm.new_table_with(join.results.len(), 0);
             self.vm.pin(list);
             for (k, v) in join.results.into_iter().enumerate() {
@@ -511,6 +656,10 @@ impl Thread {
             let _ = self.up.send(ToHost::Abandon(id));
         }
         if let Some(join) = self.joins.remove(&b) {
+            if let Some(timer) = join.timer {
+                self.timers.remove(&timer);
+                let _ = self.up.send(ToHost::Abandon(timer));
+            }
             for v in join.results.into_iter().flatten() {
                 self.vm.unpin(v);
             }
@@ -568,6 +717,18 @@ fn parallel_native(vm: &mut Vm<State>, a: Args) -> Result<(), Error> {
     }
     let fail_fast = vm.arg(&a, 1);
     vm.request_host_yield(&[Value::int(PARALLEL), fns, fail_fast])
+}
+
+fn deadline_native(vm: &mut Vm<State>, a: Args) -> Result<(), Error> {
+    let ms = vm.arg(&a, 0);
+    if !ms.is_number() {
+        return Err(vm.arg_error(1, "deadline", "number of milliseconds expected"));
+    }
+    let f = vm.arg(&a, 1);
+    if !f.is_callable_fn() {
+        return Err(vm.arg_error(2, "deadline", "function expected"));
+    }
+    vm.request_host_yield(&[Value::int(DEADLINE), ms, f])
 }
 
 fn encode_native(vm: &mut Vm<State>, a: Args) -> Result<(), Error> {

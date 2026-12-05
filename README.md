@@ -101,7 +101,7 @@ The first version is on master: a node with sessions, inboxes and a live registr
 | `thumbs-model` | Streaming clients for OpenAI-compatible servers and the Anthropic Messages API |
 | `thumbs-tools` | read, write, edit, bash, grep, find, ls (Pi's set, in pure Rust), the edit designs (`edit_lines`, `edit_anchor`, `apply_patch`), the agent tools and `tool_put` |
 | `thumbs-mcp` | MCP servers as tools, over stdio or streamable HTTP |
-| `thumbs-script` | Lua extensions on Lantern: a thread per run, a scheduler that turns host yields into async host calls, `parallel`, JSON across the boundary, and budgets for fuel, wall time, memory and requests |
+| `thumbs-script` | Lua extensions on Lantern: a thread per run, a scheduler that turns host yields into async host calls, `parallel` and `deadline`, JSON across the boundary, and budgets for fuel, wall time, memory and requests.  `Connect` is an adapter's host functions (`http.send`, `sleep`, `now`, `kv`, `log`) behind its manifest's hosts, with secrets redacted and every step an event.  `FakeNet` answers from fixtures, `Recorder` makes them, and `replay` delivers replies in a recorded run's order |
 | `thumbs-trace` | Reading, searching and analysing traces, the HTML pages and the `trace_*` tools the agent uses on itself |
 | `thumbs-web` | The node's HTTP endpoint: the WebSocket transport and a live web UI with no JavaScript |
 | `thumbs-tui` | The terminal client |
