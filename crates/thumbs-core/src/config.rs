@@ -30,6 +30,13 @@ pub struct SessionConfig {
     /// and no text.
     pub on_length: OnLength,
     pub builtins: Builtins,
+    /// A turn whose tool calls include a successful `write` ends right after
+    /// the results, with no model call to sum up.  The model gets no chance
+    /// to go on or say what it did, which suits a bench's one-file task (the
+    /// call after a whole-file write is nearly always a closing reply no one
+    /// reads) and nothing interactive, so it is off unless a profile says.
+    pub end_after_write: bool,
+    pub verify: Verify,
     pub max_steps: u32,
     /// A tool still running after this long hands the model a job handle and
     /// finishes in the background (rule 12).
@@ -51,6 +58,8 @@ impl Default for SessionConfig {
             reasoning: Reasoning::Turn,
             on_length: OnLength::Nudge,
             builtins: Builtins::default(),
+            end_after_write: false,
+            verify: Verify::default(),
             max_steps: 50,
             job_after_ms: 120_000,
             tool_output_limit: 50_000,
@@ -180,6 +189,11 @@ pub struct Guards {
     /// Whether a command that ran and exited nonzero counts as a failure in
     /// a streak.  A failing test run between edits is progress, not a loop.
     pub exit_code_streak: bool,
+    /// In any turn after the session's first, this many failed calls to
+    /// file-changing tools in a row (any other call breaks the run) end the
+    /// turn "stuck".  A retry turn that opens with failed edits rarely
+    /// recovers, and the first turn sometimes does, so it is left alone.
+    pub retry_fail_stop: u32,
 }
 
 impl Default for Guards {
@@ -192,8 +206,56 @@ impl Default for Guards {
             streak_stuck: 6,
             streak_idle_stuck: 4,
             exit_code_streak: false,
+            retry_fail_stop: 0,
         }
     }
+}
+
+/// The harness's own test run, apart from anything the model runs.  After
+/// each call that changes a file it runs `command` in the session's cwd and
+/// reads a score from it, so a turn can end once the tests pass or stop
+/// improving, and leave the files as they were at their best.  The model
+/// never sees these runs: they're bookkeeping, and showing them would be a
+/// different prompt.  Off while `command` is unset.
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
+#[serde(default)]
+pub struct Verify {
+    /// A shell command, run with bash in the session's cwd and the node's
+    /// environment.  Exit 0 is a full pass and ends the turn.
+    pub command: Option<String>,
+    pub score: VerifyScore,
+    pub timeout_secs: u64,
+    /// Once anything passes, this many changes in a row that don't beat the
+    /// best score end the turn.  0 never does.
+    pub stop_after_no_gain: u32,
+    /// At the end of a turn whose files score below the best seen in it,
+    /// put back the files as they were then.
+    pub restore_best: bool,
+}
+
+impl Default for Verify {
+    fn default() -> Self {
+        Verify {
+            command: None,
+            score: VerifyScore::default(),
+            timeout_secs: 120,
+            stop_after_no_gain: 0,
+            restore_best: false,
+        }
+    }
+}
+
+/// How a verify run's output becomes a score from 0 to 1.
+#[derive(Serialize, Deserialize, Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum VerifyScore {
+    /// 1 on exit 0, else 0.
+    Exit,
+    /// Passed over passed plus failed (or errors), from pytest's last
+    /// summary line or else cargo's `test result:` lines.  Exit 0 is still
+    /// 1, and a run with no exit code, such as a timeout, is 0.
+    #[default]
+    Counts,
 }
 
 /// How the built-in tools behave.  Read when the node registers its tools,
@@ -453,6 +515,37 @@ mod tests {
         assert_eq!(keep.reasoning, Reasoning::Keep);
         assert!(d.merged(Some(&json!({"reasoning": "all"}))).is_err());
         assert!(d.merged(Some(&json!({"on_length": "retry"}))).is_err());
+    }
+
+    #[test]
+    fn stop_rules_are_off_until_a_profile_turns_them_on() {
+        let d = SessionConfig::default();
+        assert!(!d.end_after_write && d.guards.retry_fail_stop == 0);
+        assert_eq!(d.verify.command, None);
+        assert!(!d.verify.restore_best && d.verify.stop_after_no_gain == 0);
+        let on = d
+            .merged(Some(&json!({
+                "end_after_write": true,
+                "guards": {"retry_fail_stop": 2},
+                "verify": {"command": "pytest -q", "score": "exit", "stop_after_no_gain": 2, "restore_best": true}
+            })))
+            .unwrap();
+        assert!(on.end_after_write && on.verify.restore_best);
+        assert_eq!(on.guards.retry_fail_stop, 2);
+        assert_eq!(
+            on.guards.stuck_after_fail, 2,
+            "the other guards keep their defaults"
+        );
+        assert_eq!(on.verify.command.as_deref(), Some("pytest -q"));
+        assert_eq!(
+            (on.verify.score, on.verify.stop_after_no_gain),
+            (VerifyScore::Exit, 2)
+        );
+        assert_eq!(on.verify.timeout_secs, 120);
+        assert!(
+            d.merged(Some(&json!({"verify": {"score": "regex"}})))
+                .is_err()
+        );
     }
 
     #[test]

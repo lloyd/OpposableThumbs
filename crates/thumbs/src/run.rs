@@ -32,13 +32,20 @@ pub struct RunArgs {
     /// newest one in the trace dir
     #[arg(long = "continue")]
     pub resume: bool,
+    /// A shell command the harness runs itself after each file change, to
+    /// score the work ([verify] command, such as "pytest -q")
+    #[arg(long)]
+    pub verify: Option<String>,
     /// The prompt.  `-` reads it from stdin.
     #[arg(required = true, num_args = 1..)]
     pub prompt: Vec<String>,
 }
 
 pub async fn run(cf: &ConfigFlags, a: RunArgs) -> anyhow::Result<ExitCode> {
-    let settings = config::load(cf, &a.model)?;
+    let mut settings = config::load(cf, &a.model)?;
+    if let Some(command) = &a.verify {
+        settings.session.verify.command = Some(command.clone());
+    }
     let prompt = prompt(&a.prompt)?;
     let cwd = match &a.cwd {
         Some(d) => config::expand(d)
@@ -123,6 +130,12 @@ async fn narrate(mut rx: tokio::sync::mpsc::UnboundedReceiver<ServerMsg>) {
             } => writeln!(err, "! {preview}"),
             EventKind::JobStarted { job, tool } => writeln!(err, "~ {tool} is now job {job}"),
             EventKind::Error { message } => writeln!(err, "error: {message}"),
+            EventKind::VerifyRan {
+                why, exit, score, ..
+            } => writeln!(err, "= verify ({why}): exit {exit:?}, score {score:.3}"),
+            EventKind::FilesRestored { files, score, .. } => {
+                writeln!(err, "= restored {} at score {score:.3}", files.join(", "))
+            }
             _ => Ok(()),
         };
         let _ = err.flush();

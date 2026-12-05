@@ -94,6 +94,23 @@ pub fn describe(kind: &EventKind) -> String {
         }
         EventKind::AgentSpawned { name, session } => format!("agent {name} spawned as {session}"),
         EventKind::Error { message } => format!("ERROR {}", clip(message, 100)),
+        EventKind::VerifyRan {
+            why,
+            exit,
+            passed,
+            failed,
+            score,
+            best,
+            ms,
+            ..
+        } => format!(
+            "verify ({why})  exit={}  {passed} passed {failed} failed  score={score:.3} best={best:.3}  {}",
+            exit.map_or("none".into(), |c| c.to_string()),
+            human_ms(*ms)
+        ),
+        EventKind::FilesRestored { files, score, from } => {
+            format!("restored {} ({from:.3} -> {score:.3})", files.join(", "))
+        }
     }
 }
 

@@ -180,6 +180,22 @@ text = "pi"                 # read, write, edit (strict) and bash answer in Pi's
 
 Left out, OT sends thinking back within a turn (`reasoning = "turn"`, about what Gemma 4's chat template renders unless llama.cpp asks it to preserve thinking, which it does by default).  That keeps old turns' thinking out of the context, and costs a prompt cache miss at each new turn, back to the start of the last one.  It also nudges once when a reply is all thinking, ends a turn on the second identical failure with nothing changed between (`stuck_after_fail = 2`) or on four failures in a row with nothing changed (`streak_idle_stuck = 4`), and has the three edit switches on.  Its tools answer in its own words (`text = "thumbs"`).  A turn a guard ends says which in its reason (`stuck: streak_idle_stuck`), and each `tool.returned` says whether the call changed files or ran a command.
 
+Three more switches end a turn sooner or keep its best work.  They're off unless a profile turns them on, since each trades the model's own judgement for a bench's:
+
+```toml
+end_after_write = false     # a successful write ends the turn, with no closing reply
+[guards]
+retry_fail_stop = 0         # in a turn after the session's first, this many failed file-changing calls in a row end it
+[verify]                    # the harness runs the tests itself after each file change; off while command is unset
+command = "pytest -q"       # or `thumbs run --verify CMD`; run with bash in the session's cwd
+score = "counts"            # passed over passed plus failed, from pytest's last summary line or cargo's `test result:` lines; "exit" is 1 on exit 0, else 0
+timeout_secs = 120
+stop_after_no_gain = 0      # once anything passes, this many changes in a row that don't beat the best end the turn
+restore_best = false        # a turn that ends below its best score puts back the files it had then
+```
+
+Exit 0 from the verify command ends the turn, and a timeout scores 0.  A cancel or an urgent message stops a verify run, as it would a model call, and a stopped run scores nothing, so the turn's end scores the files again before it decides on a restore.  A cancelled turn is never restored, since a cancel means stop touching things.  The model never sees a verify run: each is a `verify.ran` event, and a restore is `files.restored`.  Their turns end `done: end_after_write`, `stuck: retry_fail_stop`, `done: verify passed` or `done: stop_after_no_gain`.  `bench/run_polyglot.py run --ot-verify` has thumbs call back into the bench (`run_polyglot.py verify`), which scores the work the way the bench will: with the exercise's own tests in place of whatever the model did to its copies, and cargo's `--no-fail-fast` for partial credit.
+
 Pi's prompt and tool text aren't ours to commit, so `python3 bench/pi_profile.py` pulls them out of a Pi session into `~/dev/ot-bench/pi-profile/`, and `bench/run_polyglot.py run --agent ot --thumbs-config FILE` runs one ablation into `runs/ot-<file name>-<timestamp>`.
 
 ### Traces

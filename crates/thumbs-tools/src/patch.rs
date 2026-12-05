@@ -13,7 +13,7 @@ use thumbs_core::{Tool, ToolCx, ToolResult};
 use thumbs_proto::ToolSpec;
 
 use crate::numbered::{LineStyle, Text};
-use crate::{Args, builtin, finish, resolve};
+use crate::{Args, builtin, finish_change, resolve};
 
 pub struct ApplyPatch;
 
@@ -40,7 +40,7 @@ impl Tool for ApplyPatch {
     }
 
     async fn call(&self, cx: ToolCx, input: Value) -> ToolResult {
-        finish(apply_patch(&cx, input).await)
+        finish_change(apply_patch(&cx, input).await)
     }
 }
 

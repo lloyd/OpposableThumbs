@@ -407,6 +407,8 @@ fn outcome(reason: Option<&str>) -> String {
         Some("done") => ("done", "✓ done".to_string()),
         Some("error") => ("error", "✕ error".to_string()),
         Some("cancelled") => ("quiet", "◼ cancelled".to_string()),
+        // A stop rule that ends a turn on good news (`done: verify passed`).
+        Some(r) if r.starts_with("done: ") => ("done", format!("✓ {r}")),
         Some(r) => ("warn", format!("▲ {r}")),
     };
     let why = if reason.is_none() {

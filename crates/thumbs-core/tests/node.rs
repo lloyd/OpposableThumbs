@@ -1642,3 +1642,522 @@ async fn a_resumed_session_keeps_its_reasoning() {
     node.run_turn(&s, "again").await.unwrap();
     assert_eq!(reasonings(&second), [["thought"]]);
 }
+
+/// `write` as the stop rules see it: writes `content` to `path` in the
+/// session's cwd, and fails without `content`.
+struct FileWrite;
+
+#[async_trait]
+impl Tool for FileWrite {
+    fn spec(&self) -> ToolSpec {
+        spec("write", "writes a whole file")
+    }
+    async fn call(&self, cx: ToolCx, input: Value) -> ToolResult {
+        let (Some(path), Some(content)) = (input["path"].as_str(), input["content"].as_str())
+        else {
+            return ToolResult::err("write needs path and content");
+        };
+        match std::fs::write(cx.cwd.join(path), content) {
+            Ok(()) => ToolResult::ok(format!("wrote {path}")).with(Effect::Changed),
+            Err(e) => ToolResult::err(e.to_string()),
+        }
+    }
+}
+
+/// `edit` that never finds its oldText, saying so in words that change
+/// with the input, so only the new rule (not a repeat guard) can stop it.
+struct MissEdit;
+
+#[async_trait]
+impl Tool for MissEdit {
+    fn spec(&self) -> ToolSpec {
+        spec("edit", "edits a file")
+    }
+    async fn call(&self, _cx: ToolCx, input: Value) -> ToolResult {
+        ToolResult::err(format!("oldText {} not found", input["oldText"]))
+    }
+}
+
+fn write_call(path: &str, content: &str) -> Reply {
+    let args = json!({"path": path, "content": content}).to_string();
+    Reply::Calls(vec![("write", args)])
+}
+
+fn miss(n: u32) -> Reply {
+    Reply::Calls(vec![("edit", json!({"oldText": n}).to_string())])
+}
+
+fn stop_node(name: &str, model: &Arc<FakeModel>, cfg: Value) -> (Arc<Node>, String, PathBuf) {
+    let (node, _) = node_with(name, vec![model.clone()], vec![]);
+    node.register(Arc::new(FileWrite));
+    node.register(Arc::new(MissEdit));
+    node.register(Arc::new(Breaker));
+    node.register(echo("read", "reads"));
+    node.register(Arc::new(Echo {
+        spec: spec("slow", "takes a while"),
+        delay: Duration::from_millis(500),
+    }));
+    let cwd = temp_dir(&format!("{name}-cwd"));
+    std::fs::create_dir_all(&cwd).unwrap();
+    let s = node
+        .open_session(None, Some(cwd.clone()), Some(cfg))
+        .unwrap();
+    (node, s, cwd)
+}
+
+#[tokio::test]
+async fn a_successful_write_ends_the_turn_when_asked() {
+    let script = || {
+        vec![
+            Reply::Calls(vec![("write", json!({"path": "a.txt"}).to_string())]),
+            write_call("a.txt", "done"),
+            Reply::Text("I wrote a.txt"),
+        ]
+    };
+    let model = FakeModel::new("fake", script());
+    let cfg = json!({"end_after_write": true});
+    let (node, s, cwd) = stop_node("after-write", &model, cfg);
+    let turn = node.run_turn(&s, "go").await.unwrap();
+    assert_eq!(
+        (turn.reason.as_str(), turn.steps, turn.text.as_str()),
+        ("done: end_after_write", 2, ""),
+        "a failed write doesn't end it, a good one does, with no summary call"
+    );
+    assert_eq!(model.requests().len(), 2);
+    assert_eq!(std::fs::read_to_string(cwd.join("a.txt")).unwrap(), "done");
+    let events = node.events(&s).unwrap();
+    let ended = events.iter().rev().find_map(|e| match &e.kind {
+        EventKind::TurnEnded { reason, .. } => Some(reason.clone()),
+        _ => None,
+    });
+    assert_eq!(ended.as_deref(), Some("done: end_after_write"));
+
+    let model = FakeModel::new("fake", script());
+    let (node, s, _) = stop_node("after-write-off", &model, json!({}));
+    let turn = node.run_turn(&s, "go").await.unwrap();
+    assert_eq!(
+        (turn.reason.as_str(), turn.steps),
+        ("done", 3),
+        "off by default"
+    );
+}
+
+#[tokio::test]
+async fn failed_edits_in_a_row_end_a_retry_turn_but_not_the_first() {
+    let model = FakeModel::new(
+        "fake",
+        vec![
+            miss(1),
+            miss(2),
+            miss(3),
+            Reply::Text("first turn ends on its own"),
+            miss(4),
+            Reply::Calls(vec![("read", "{}".into())]),
+            miss(5),
+            miss(6),
+            Reply::Text("unreached"),
+        ],
+    );
+    let cfg = json!({"guards": {"retry_fail_stop": 2}});
+    let (node, s, _) = stop_node("retry-fail", &model, cfg);
+    let turn = node.run_turn(&s, "go").await.unwrap();
+    assert_eq!((turn.reason.as_str(), turn.steps), ("done", 4));
+    let turn = node.run_turn(&s, "the tests still fail").await.unwrap();
+    assert_eq!(
+        (turn.reason.as_str(), turn.steps),
+        ("stuck: retry_fail_stop", 4),
+        "a read between two misses breaks the run"
+    );
+
+    let model = FakeModel::new(
+        "fake",
+        vec![
+            miss(1),
+            Reply::Text("ok"),
+            miss(2),
+            miss(3),
+            Reply::Text("ok"),
+        ],
+    );
+    let (node, s, _) = stop_node("retry-fail-off", &model, json!({}));
+    node.run_turn(&s, "go").await.unwrap();
+    let turn = node.run_turn(&s, "again").await.unwrap();
+    assert_eq!(
+        (turn.reason.as_str(), turn.steps),
+        ("done", 3),
+        "off by default"
+    );
+}
+
+#[tokio::test]
+async fn a_resumed_session_knows_its_next_turn_is_a_retry() {
+    let dir = temp_dir("retry-resume");
+    let cwd = temp_dir("retry-resume-cwd");
+    std::fs::create_dir_all(&cwd).unwrap();
+    let cfg = json!({"guards": {"retry_fail_stop": 2}});
+    let open = |model: Arc<FakeModel>| {
+        let node = fixed_node(&dir, model, false);
+        node.register(Arc::new(MissEdit));
+        node
+    };
+    let node = open(FakeModel::new(
+        "fake",
+        vec![miss(1), miss(2), Reply::Text("ok")],
+    ));
+    let s = node
+        .open_session(Some("rr".into()), Some(cwd.clone()), Some(cfg.clone()))
+        .unwrap();
+    assert_eq!(node.run_turn(&s, "go").await.unwrap().reason, "done");
+    drop(node);
+    let node = open(FakeModel::new(
+        "fake",
+        vec![miss(3), miss(4), Reply::Text("no")],
+    ));
+    let s = node.resume_session("rr", None, Some(cfg)).unwrap();
+    let turn = node.run_turn(&s, "again").await.unwrap();
+    assert_eq!(
+        (turn.reason.as_str(), turn.steps),
+        ("stuck: retry_fail_stop", 2)
+    );
+}
+
+fn verify_events(events: &[Event]) -> Vec<(String, Option<i32>, f64)> {
+    events
+        .iter()
+        .filter_map(|e| match &e.kind {
+            EventKind::VerifyRan {
+                why, exit, score, ..
+            } => Some((why.clone(), *exit, *score)),
+            _ => None,
+        })
+        .collect()
+}
+
+fn restored(events: &[Event]) -> Vec<(Vec<String>, f64, f64)> {
+    events
+        .iter()
+        .filter_map(|e| match &e.kind {
+            EventKind::FilesRestored { files, score, from } => Some((files.clone(), *score, *from)),
+            _ => None,
+        })
+        .collect()
+}
+
+#[tokio::test]
+async fn verify_ends_the_turn_on_a_full_pass_and_the_model_never_sees_it() {
+    let model = FakeModel::new(
+        "fake",
+        vec![
+            write_call("out.txt", "nope"),
+            write_call("out.txt", "PASS"),
+            Reply::Text("unreached"),
+        ],
+    );
+    let cfg = json!({"verify": {
+        "command": "echo VERIFY-SAYS; grep -q PASS out.txt",
+        "score": "exit"
+    }});
+    let (node, s, _) = stop_node("verify-pass", &model, cfg);
+    let turn = node.run_turn(&s, "go").await.unwrap();
+    assert_eq!(
+        (turn.reason.as_str(), turn.steps),
+        ("done: verify passed", 2)
+    );
+    let events = node.events(&s).unwrap();
+    assert_eq!(
+        verify_events(&events),
+        [
+            ("change".into(), Some(1), 0.0),
+            ("change".into(), Some(0), 1.0)
+        ],
+        "no baseline when nothing reads it"
+    );
+    for req in model.requests() {
+        let all = serde_json::to_string(&req).unwrap();
+        assert!(!all.contains("VERIFY-SAYS"), "{all}");
+    }
+}
+
+#[tokio::test]
+async fn verify_stops_after_changes_that_dont_help_and_restores_the_best() {
+    let model = FakeModel::new(
+        "fake",
+        vec![
+            write_call("out.txt", "2 failed, 2 passed in 0.1s"),
+            write_call("out.txt", "3 failed, 1 passed in 0.1s"),
+            write_call("out.txt", "4 failed, 0 passed in 0.1s"),
+            Reply::Text("unreached"),
+        ],
+    );
+    let cfg = json!({"verify": {
+        "command": "cat out.txt; exit 1",
+        "stop_after_no_gain": 2,
+        "restore_best": true
+    }});
+    let (node, s, cwd) = stop_node("verify-best", &model, cfg);
+    std::fs::write(cwd.join("out.txt"), "3 failed, 1 passed in 0.1s").unwrap();
+    let turn = node.run_turn(&s, "go").await.unwrap();
+    assert_eq!(
+        (turn.reason.as_str(), turn.steps),
+        ("done: stop_after_no_gain", 3)
+    );
+    let events = node.events(&s).unwrap();
+    let runs: Vec<(String, f64)> = verify_events(&events)
+        .into_iter()
+        .map(|(why, _, score)| (why, score))
+        .collect();
+    assert_eq!(
+        runs,
+        [
+            ("start".into(), 0.25),
+            ("change".into(), 0.5),
+            ("change".into(), 0.25),
+            ("change".into(), 0.0)
+        ]
+    );
+    assert_eq!(restored(&events), [(vec!["out.txt".to_string()], 0.5, 0.0)]);
+    assert_eq!(
+        std::fs::read_to_string(cwd.join("out.txt")).unwrap(),
+        "2 failed, 2 passed in 0.1s"
+    );
+    let kinds = kinds(&events);
+    let n = kinds.len();
+    assert_eq!(kinds[n - 2..], ["files.restored", "turn.ended"]);
+}
+
+#[tokio::test]
+async fn a_turn_that_only_makes_things_worse_ends_where_it_began() {
+    let model = FakeModel::new(
+        "fake",
+        vec![
+            write_call("out.txt", "4 failed, 0 passed in 0.1s"),
+            Reply::Calls(vec![("read", "{}".into())]),
+            Reply::Text("done"),
+        ],
+    );
+    let cfg = json!({"verify": {"command": "cat out.txt; exit 1", "restore_best": true}});
+    let (node, s, cwd) = stop_node("verify-worse", &model, cfg);
+    std::fs::write(cwd.join("out.txt"), "1 failed, 1 passed in 0.1s").unwrap();
+    let turn = node.run_turn(&s, "go").await.unwrap();
+    assert_eq!(turn.reason, "done", "stop_after_no_gain = 0 never stops");
+    let events = node.events(&s).unwrap();
+    assert_eq!(restored(&events), [(vec!["out.txt".to_string()], 0.5, 0.0)]);
+    assert_eq!(
+        std::fs::read_to_string(cwd.join("out.txt")).unwrap(),
+        "1 failed, 1 passed in 0.1s"
+    );
+}
+
+/// A shell command that breaks the work, as a model's `sed -i` might.
+struct Breaker;
+
+#[async_trait]
+impl Tool for Breaker {
+    fn spec(&self) -> ToolSpec {
+        spec("bash", "runs a command")
+    }
+    async fn call(&self, cx: ToolCx, input: Value) -> ToolResult {
+        let out = input["out"]
+            .as_str()
+            .unwrap_or("2 failed, 0 passed in 0.1s");
+        std::fs::write(cx.cwd.join("out.txt"), out).unwrap();
+        ToolResult::ok("ran").with(Effect::Ran)
+    }
+}
+
+#[tokio::test]
+async fn a_command_since_the_last_run_gets_the_files_scored_again_at_the_end() {
+    let model = FakeModel::new(
+        "fake",
+        vec![
+            Reply::Calls(vec![("bash", "{}".into())]),
+            Reply::Text("done"),
+        ],
+    );
+    let cfg = json!({"verify": {"command": "cat out.txt; exit 1", "restore_best": true}});
+    let (node, s, cwd) = stop_node("verify-stale", &model, cfg);
+    std::fs::write(cwd.join("out.txt"), "1 failed, 1 passed in 0.1s").unwrap();
+    let turn = node.run_turn(&s, "go").await.unwrap();
+    assert_eq!(turn.reason, "done");
+    let events = node.events(&s).unwrap();
+    let whys: Vec<String> = verify_events(&events).into_iter().map(|v| v.0).collect();
+    assert_eq!(whys, ["start", "end"]);
+    assert_eq!(restored(&events).len(), 1);
+    assert_eq!(
+        std::fs::read_to_string(cwd.join("out.txt")).unwrap(),
+        "1 failed, 1 passed in 0.1s"
+    );
+}
+
+#[tokio::test]
+async fn a_write_beside_a_job_still_running_doesnt_end_the_turn() {
+    let model = FakeModel::new(
+        "fake",
+        vec![
+            Reply::Calls(vec![
+                (
+                    "write",
+                    json!({"path": "a.txt", "content": "x"}).to_string(),
+                ),
+                ("slow", "{}".into()),
+            ]),
+            Reply::Text("waiting on the job"),
+        ],
+    );
+    let cfg = json!({"end_after_write": true, "job_after_ms": 50});
+    let (node, s, _) = stop_node("after-write-job", &model, cfg);
+    let turn = node.run_turn(&s, "go").await.unwrap();
+    assert_eq!((turn.reason.as_str(), turn.steps), ("done", 2));
+}
+
+#[tokio::test]
+async fn a_command_that_fixes_the_files_after_a_worse_change_isnt_undone() {
+    let fixed = "0 failed, 4 passed in 0.1s";
+    let model = FakeModel::new(
+        "fake",
+        vec![
+            write_call("out.txt", "2 failed, 2 passed in 0.1s"),
+            write_call("out.txt", "3 failed, 1 passed in 0.1s"),
+            Reply::Calls(vec![("bash", json!({"out": fixed}).to_string())]),
+            Reply::Text("done"),
+        ],
+    );
+    let cfg = json!({"verify": {"command": "cat out.txt; exit 1", "restore_best": true}});
+    let (node, s, cwd) = stop_node("verify-bash-fix", &model, cfg);
+    std::fs::write(cwd.join("out.txt"), "3 failed, 1 passed in 0.1s").unwrap();
+    assert_eq!(node.run_turn(&s, "go").await.unwrap().reason, "done");
+    let events = node.events(&s).unwrap();
+    let runs: Vec<(String, f64)> = verify_events(&events)
+        .into_iter()
+        .map(|(why, _, score)| (why, score))
+        .collect();
+    assert_eq!(
+        runs,
+        [
+            ("start".into(), 0.25),
+            ("change".into(), 0.5),
+            ("change".into(), 0.25),
+            ("end".into(), 1.0)
+        ],
+        "the end scores the files again even when the last run was below the best"
+    );
+    assert!(restored(&events).is_empty());
+    assert_eq!(std::fs::read_to_string(cwd.join("out.txt")).unwrap(), fixed);
+}
+
+#[tokio::test]
+async fn a_verify_run_that_times_out_scores_zero_and_the_best_comes_back() {
+    let model = FakeModel::new(
+        "fake",
+        vec![write_call("out.txt", "hang"), Reply::Text("done")],
+    );
+    let cfg = json!({"verify": {
+        "command": "grep -q hang out.txt && sleep 30; cat out.txt; exit 1",
+        "timeout_secs": 1,
+        "restore_best": true
+    }});
+    let (node, s, cwd) = stop_node("verify-timeout", &model, cfg);
+    std::fs::write(cwd.join("out.txt"), "3 failed, 1 passed in 0.1s").unwrap();
+    assert_eq!(node.run_turn(&s, "go").await.unwrap().reason, "done");
+    let events = node.events(&s).unwrap();
+    assert_eq!(
+        verify_events(&events),
+        [
+            ("start".into(), Some(1), 0.25),
+            ("change".into(), None, 0.0)
+        ]
+    );
+    assert_eq!(
+        restored(&events),
+        [(vec!["out.txt".to_string()], 0.25, 0.0)]
+    );
+    assert_eq!(
+        std::fs::read_to_string(cwd.join("out.txt")).unwrap(),
+        "3 failed, 1 passed in 0.1s"
+    );
+}
+
+/// A verify command that stalls on worse work while `hang` exists, after
+/// saying so.
+const STALLS: &str = "test -e hang && grep -q worse out.txt && { touch started; sleep 30; }; \
+     cat out.txt; exit 1";
+
+async fn started(cwd: &std::path::Path) {
+    for _ in 0..1000 {
+        if cwd.join("started").exists() {
+            return;
+        }
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    panic!("verify never started");
+}
+
+#[tokio::test]
+async fn an_urgent_steer_doesnt_wait_for_a_verify_run() {
+    let model = FakeModel::new(
+        "fake",
+        vec![write_call("out.txt", "worse"), Reply::Text("steered")],
+    );
+    let cfg = json!({"verify": {"command": STALLS, "restore_best": true}});
+    let (node, s, cwd) = stop_node("verify-steer", &model, cfg);
+    std::fs::write(cwd.join("out.txt"), "1 failed, 1 passed in 0.1s").unwrap();
+    std::fs::write(cwd.join("hang"), "").unwrap();
+    let t0 = std::time::Instant::now();
+    let turn = {
+        let (node, s) = (node.clone(), s.clone());
+        tokio::spawn(async move { node.run_turn(&s, "go").await.unwrap() })
+    };
+    started(&cwd).await;
+    std::fs::remove_file(cwd.join("hang")).unwrap();
+    node.steer(&s, "stop and look", "user", true).unwrap();
+    let turn = turn.await.unwrap();
+    assert!(t0.elapsed() < Duration::from_secs(20));
+    assert_eq!((turn.reason.as_str(), turn.steps), ("done", 2));
+    let last = model.requests().pop().unwrap();
+    assert!(
+        serde_json::to_string(&last)
+            .unwrap()
+            .contains("stop and look")
+    );
+    let events = node.events(&s).unwrap();
+    let whys: Vec<(String, Option<i32>)> = verify_events(&events)
+        .into_iter()
+        .map(|(why, exit, _)| (why, exit))
+        .collect();
+    assert_eq!(
+        whys,
+        [
+            ("start".into(), Some(1)),
+            ("change".into(), None),
+            ("end".into(), Some(1))
+        ],
+        "a stopped run leaves the files unscored, so the end scores them"
+    );
+    assert_eq!(restored(&events).len(), 1);
+}
+
+#[tokio::test]
+async fn a_cancel_during_verify_ends_the_turn_cancelled_and_leaves_the_files() {
+    let model = FakeModel::new(
+        "fake",
+        vec![write_call("out.txt", "worse"), Reply::Text("unreached")],
+    );
+    let cfg = json!({"end_after_write": true, "verify": {"command": STALLS, "restore_best": true}});
+    let (node, s, cwd) = stop_node("verify-cancel", &model, cfg);
+    std::fs::write(cwd.join("out.txt"), "1 failed, 1 passed in 0.1s").unwrap();
+    std::fs::write(cwd.join("hang"), "").unwrap();
+    let turn = {
+        let (node, s) = (node.clone(), s.clone());
+        tokio::spawn(async move { node.run_turn(&s, "go").await.unwrap() })
+    };
+    started(&cwd).await;
+    node.cancel(&s).unwrap();
+    let turn = turn.await.unwrap();
+    assert_eq!((turn.reason.as_str(), turn.steps), ("cancelled", 1));
+    let events = node.events(&s).unwrap();
+    assert!(restored(&events).is_empty());
+    assert_eq!(
+        std::fs::read_to_string(cwd.join("out.txt")).unwrap(),
+        "worse"
+    );
+}

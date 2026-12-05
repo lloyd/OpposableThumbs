@@ -57,7 +57,12 @@ Agents:
         session and the retry continues it; otherwise the retry is a fresh
         run whose prompt carries the first prompt and the test output.
         --thumbs-config picks the config file, which is how an experiment
-        differs from the baseline (rule 16).
+        differs from the baseline (rule 16).  --ot-verify passes `thumbs
+        run --verify` a call back into this script (`verify`), so thumbs
+        scores each change itself the way the bench will: with the
+        exercise's own tests, whatever the model did to its copies, and
+        SCORE_CMDS for partial credit.  [verify] in the config says what
+        thumbs does with the score.
 
 Ablations: every way ot differs from Pi is a config key (system_prompt_file,
 tool_text_file, tool_order, error_prefix, [guards], [builtins]), so one
@@ -93,6 +98,7 @@ import json
 import os
 import queue
 import re
+import shlex
 import shutil
 import signal
 import socket
@@ -218,13 +224,7 @@ class Exercise:
         for t in self.tests:
             shutil.copy(os.path.join(self.src, t), os.path.join(workdir, t))
         started = time.monotonic()
-        ok, out = run_capture(TEST_CMDS[self.lang], workdir, env, timeout)
-        scored = out
-        if not ok and self.lang in SCORE_CMDS:
-            scored = run_capture(SCORE_CMDS[self.lang], workdir, env, timeout)[1]
-        result = scoring.score(self.lang, scored, [os.path.join(self.src, t) for t in self.tests])
-        if ok:
-            result.update({"tests_total": result["tests_passed"], "partial": 1.0})
+        ok, out, _, result = self.run_tests(workdir, env, timeout)
         # macOS temp dirs show up under /private too, depending on who prints them.
         for path in sorted({os.path.realpath(workdir), workdir}, key=len, reverse=True):
             out = out.replace(path + "/", "").replace(path, ".")
@@ -233,6 +233,48 @@ class Exercise:
         out = "\n".join(l for l in out.splitlines() if "Blocking waiting for file lock" not in l)
         clipped = clip(out)
         return ok, clipped, time.monotonic() - started, result
+
+    def run_tests(self, workdir, env, timeout):
+        """Run the tests as they stand: (ok, output, the output scored, score)."""
+        ok, out = run_capture(TEST_CMDS[self.lang], workdir, env, timeout)
+        scored = out
+        if not ok and self.lang in SCORE_CMDS:
+            scored = run_capture(SCORE_CMDS[self.lang], workdir, env, timeout)[1]
+        result = scoring.score(self.lang, scored, [os.path.join(self.src, t) for t in self.tests])
+        if ok:
+            result.update({"tests_total": result["tests_passed"], "partial": 1.0})
+        return ok, out, scored, result
+
+    def verify(self, workdir, env, timeout=None):
+        """Score the work in workdir as test() will, for `thumbs run --verify`.  The exercise's
+        own tests go in for the run and the model's copies come back after, so the model never
+        sees the swap.  A verify killed partway leaves the originals, which test() puts back
+        anyway.  Returns (ok, the output scored, score)."""
+        mine = {}
+        for t in self.tests:
+            path = os.path.join(workdir, t)
+            with open(os.path.join(self.src, t), "rb") as f:
+                original = f.read()
+            try:
+                with open(path, "rb") as f:
+                    current = f.read()
+            except FileNotFoundError:
+                current = None
+            if current != original:
+                mine[path] = current
+                os.makedirs(os.path.dirname(path), exist_ok=True)
+                with open(path, "wb") as f:
+                    f.write(original)
+        try:
+            ok, _, scored, result = self.run_tests(workdir, env, timeout)
+        finally:
+            for path, current in mine.items():
+                if current is None:
+                    os.remove(path)
+                else:
+                    with open(path, "wb") as f:
+                        f.write(current)
+        return ok, scored, result
 
     def keep(self, workdir, dest):
         """Copy the solution files to dest, keeping their paths inside the exercise."""
@@ -357,6 +399,22 @@ def tally(calls):
 UNKNOWN_USAGE = {"requests": None, "prompt_tokens": None, "completion_tokens": None, "cached_tokens": None}
 
 
+def kill_session(sid):
+    """SIGKILL every process in session sid.  Killing the agent's process group misses the
+    groups it made itself (thumbs runs each command and verify run in its own, so it can
+    stop them), and those would go on running in a workdir that's about to go."""
+    try:
+        out = subprocess.run(["ps", "-A", "-o", "pid="], capture_output=True, text=True).stdout
+    except OSError:
+        return
+    for pid in (int(p) for p in out.split()):
+        try:
+            if pid != os.getpid() and os.getsid(pid) == sid:
+                os.kill(pid, signal.SIGKILL)
+        except OSError:
+            pass
+
+
 def run_measured(argv, cwd, env, timeout, log_prefix):
     """Run one agent turn; return wall time, CPU time, peak RSS, exit status and whether it timed out."""
     started = time.monotonic()
@@ -372,6 +430,7 @@ def run_measured(argv, cwd, env, timeout, log_prefix):
             if stopped or time.monotonic() - started > timeout:
                 timed_out = not stopped
                 os.killpg(proc.pid, signal.SIGKILL)
+                kill_session(proc.pid)
                 pid, status, usage = os.wait4(proc.pid, 0)
                 break
             time.sleep(0.1)
@@ -380,6 +439,7 @@ def run_measured(argv, cwd, env, timeout, log_prefix):
         os.killpg(proc.pid, signal.SIGKILL)
     except ProcessLookupError:
         pass
+    kill_session(proc.pid)
     rss = usage.ru_maxrss if sys.platform == "darwin" else usage.ru_maxrss * 1024
     return {
         "wall_s": round(time.monotonic() - started, 2),
@@ -477,6 +537,9 @@ class OtAgent:
         self.base_url = base_url
         self.has_key = bool(args.api_key_cmd)
         self.config = args.thumbs_config
+        # Wrappers that build their own args predate the flag.
+        self.verify = getattr(args, "ot_verify", False)
+        self.repo = os.path.abspath(getattr(args, "repo", "") or "")
         self.trace_dir = os.path.join(run_dir, "ot-traces")
         self.run_name = os.path.basename(run_dir)
         self.first = {}
@@ -490,6 +553,8 @@ class OtAgent:
             raise SystemExit(f"{self.bin} run has no --kind flag, so it can't use --kind {self.kind}")
         if self.has_key and "--api-key-env" not in self.flags:
             raise SystemExit(f"{self.bin} run has no --api-key-env flag, so it can't use --api-key-cmd")
+        if self.verify and "--verify" not in self.flags:
+            raise SystemExit(f"{self.bin} run has no --verify flag, so it can't use --ot-verify")
 
     def version(self):
         try:
@@ -519,6 +584,8 @@ class OtAgent:
             argv += ["--max-tokens", str(MAX_TOKENS)]
         if "--trace-dir" in self.flags:
             argv += ["--trace-dir", self.trace_dir]
+        if self.verify:
+            argv += ["--verify", verify_command(self.repo, task)]
         if attempt == 1:
             self.first[task] = prompt
             if self.can_continue():
@@ -557,6 +624,23 @@ def agent_env(agent, args, key):
     if key:
         env[KEY_ENV] = key
     return env
+
+
+def verify_command(repo, task):
+    """The `thumbs run --verify` command for a task key (name, or name.rN)."""
+    name = re.sub(r"\.r\d+$", "", task)
+    return shlex.join([sys.executable, os.path.abspath(__file__), "verify", "--repo", repo, name])
+
+
+def cmd_verify(args):
+    """Score the current directory's work for thumbs' [verify]: the scored test output, then a
+    summary in pytest's form, which thumbs reads ahead of cargo's lines.  Exit 0 is a full pass."""
+    started = time.monotonic()
+    ok, scored, result = Exercise(args.repo, args.task).verify(os.getcwd(), os.environ)
+    passed, total = result["tests_passed"], result["tests_total"]
+    print(scored)
+    print(f"== {max(total - passed, 0)} failed, {passed} passed in {time.monotonic() - started:.2f}s ==")
+    sys.exit(0 if ok else 1)
 
 
 def test_env(args):
@@ -815,7 +899,7 @@ def cmd_run(args):
                 "command": " ".join(redact_argv(sys.argv)), "started": stamp}
         if args.agent == "ot":
             meta.update({"thumbs_bin": agent.bin, "thumbs_config": args.thumbs_config,
-                         "continues": agent.can_continue()})
+                         "continues": agent.can_continue(), "ot_verify": args.ot_verify})
         with open(os.path.join(run_dir, "meta.json"), "w") as f:
             json.dump(meta, f, indent=2)
         print(f"run dir {run_dir}", flush=True)
@@ -865,6 +949,8 @@ def main():
     run.add_argument("--pi-model", help="Pi's model id for --pi-provider (default --model)")
     run.add_argument("--thumbs-bin", help="default: the newest target/*/release/thumbs in this repo")
     run.add_argument("--thumbs-config", help="config file for thumbs run (an experiment or ablation, rule 16)")
+    run.add_argument("--ot-verify", action="store_true",
+                     help="have thumbs run --verify score each change as the bench will, for [verify] in the config")
     run.add_argument("--label", help="names the run dir <agent>-<label>-<timestamp> "
                      "(default for ot: the --thumbs-config file's name)")
 
@@ -873,6 +959,10 @@ def main():
     rescore.add_argument("--repo", default=repo)
     rescore.add_argument("--venv", default=venv)
     rescore.add_argument("--jobs", type=int, default=4)
+
+    verify = sub.add_parser("verify", help="score the work in the current directory, for thumbs run --verify")
+    verify.add_argument("task", help="e.g. python/bowling")
+    verify.add_argument("--repo", default=repo)
 
     sub.add_parser("subset", help="print the subset pick").add_argument("--repo", default=repo)
     sub.add_parser("summary", help="summarize a run dir or results.jsonl").add_argument("results")
@@ -885,6 +975,8 @@ def main():
         cmd_run(args)
     elif args.cmd == "rescore":
         cmd_rescore(args)
+    elif args.cmd == "verify":
+        cmd_verify(args)
     elif args.cmd == "subset":
         print("\n".join(make_subset(args.repo)))
     elif args.cmd == "compare":

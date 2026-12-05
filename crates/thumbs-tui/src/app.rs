@@ -378,6 +378,16 @@ impl App {
             EventKind::AgentSpawned { name, session } => {
                 self.note(format!("agent {name} spawned as session {session}"), false)
             }
+            EventKind::VerifyRan {
+                why, exit, score, ..
+            } => self.note(
+                format!("verify ({why}): exit {exit:?}, score {score:.3}"),
+                false,
+            ),
+            EventKind::FilesRestored { files, score, .. } => self.note(
+                format!("restored {} at score {score:.3}", files.join(", ")),
+                false,
+            ),
             EventKind::Error { message } => self.note(message, true),
         }
     }
