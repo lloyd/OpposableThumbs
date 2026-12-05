@@ -214,6 +214,11 @@ pub struct Builtins {
     /// the nearest region when oldText isn't found, and the lines around
     /// each place when it matches more than one.
     pub edit_context: bool,
+    /// In lenient mode, an edit whose one change has newText and no oldText
+    /// replaces the whole file, inferring a missing path when only one file
+    /// fits.  Small models send that shape for a rewrite, and bouncing it to
+    /// write costs a model call each time.
+    pub edit_whole: bool,
     /// Whose words the tools answer in.  The node reads it at dispatch too,
     /// for Pi's wording of calls that never reach a tool.
     pub text: ToolWords,
@@ -227,6 +232,7 @@ impl Default for Builtins {
             edit_applied: true,
             edit_aliases: true,
             edit_context: true,
+            edit_whole: false,
             text: ToolWords::default(),
         }
     }
@@ -421,7 +427,9 @@ mod tests {
         );
         assert!(!d.guards.exit_code_streak);
         let b = &d.builtins;
-        assert!(b.edit_applied && b.edit_aliases && b.edit_context);
+        assert!(b.edit_applied && b.edit_aliases && b.edit_context && !b.edit_whole);
+        let on = d.merged(Some(&json!({"builtins": {"edit_whole": true}})));
+        assert!(on.unwrap().builtins.edit_whole);
         let old = d
             .merged(Some(&json!({
                 "reasoning": "drop",

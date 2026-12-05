@@ -19,6 +19,8 @@ pub struct MockHost {
     pub emitted: Mutex<Vec<EventKind>>,
     pub sessions: Mutex<Vec<SessionInfo>>,
     pub fail_send: bool,
+    /// Where `trace_dir` points, `/tmp/traces` if unset.
+    pub trace_dir: Option<PathBuf>,
 }
 
 pub fn session(
@@ -91,7 +93,9 @@ impl Host for MockHost {
     }
 
     fn trace_dir(&self) -> PathBuf {
-        PathBuf::from("/tmp/traces")
+        self.trace_dir
+            .clone()
+            .unwrap_or_else(|| PathBuf::from("/tmp/traces"))
     }
 }
 

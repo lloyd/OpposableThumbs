@@ -25,6 +25,8 @@ pub struct Edit {
     pub aliases: bool,
     /// `builtins.edit_context`
     pub context: bool,
+    /// `builtins.edit_whole`
+    pub whole: bool,
 }
 
 impl Edit {
@@ -34,6 +36,7 @@ impl Edit {
             applied: b.edit_applied,
             aliases: b.edit_aliases,
             context: b.edit_context,
+            whole: b.edit_whole,
         }
     }
 
@@ -162,6 +165,45 @@ fn only_new(v: &Value, aliases: bool) -> bool {
     }
     KEYS.iter()
         .any(|(o, n)| v.get(*o).is_none() && v.get(*n).is_some())
+}
+
+/// The newText of a call whose one change has no oldText, which with
+/// `builtins.edit_whole` is the whole new file.  Several changes with one
+/// like that stay an error: there's no telling what the model meant.
+fn whole_text(args: &Args, aliases: bool) -> Option<String> {
+    let alone = |v: &Value| one_change(v, aliases).is_none() && only_new(v, aliases);
+    let top_change = one_change(&args.0, aliases).is_some() || only_new(&args.0, aliases);
+    let parsed;
+    let item = match edits_value(args, aliases) {
+        None => &args.0,
+        Some((_, v)) => {
+            let list = match v {
+                Value::String(s) => {
+                    parsed = serde_json::from_str::<Value>(s).ok()?;
+                    &parsed
+                }
+                v => v,
+            };
+            match list {
+                Value::Array(a) if a.is_empty() => &args.0,
+                Value::Array(a) if a.len() == 1 && !top_change => &a[0],
+                v @ Value::Object(_) if !top_change => v,
+                _ => return None,
+            }
+        }
+    };
+    if !alone(item) {
+        return None;
+    }
+    let keys: Vec<&str> = if aliases {
+        NEW_KEYS.to_vec()
+    } else {
+        KEYS.iter().map(|(_, n)| *n).collect()
+    };
+    keys.iter()
+        .find_map(|k| item.get(*k))
+        .and_then(Value::as_str)
+        .map(String::from)
 }
 
 const ONLY_NEW: &str = "has newText but no oldText. edit replaces text that is already in \
@@ -302,7 +344,7 @@ fn item_path(args: &Args, aliases: bool) -> Option<&str> {
 
 /// The path a JSON object names, under `path` or, with aliases, any of
 /// `PATH_KEYS`.
-fn path_in(v: &Value, aliases: bool) -> Option<&str> {
+pub(crate) fn path_in(v: &Value, aliases: bool) -> Option<&str> {
     let keys = if aliases {
         &PATH_KEYS[..]
     } else {
@@ -351,31 +393,41 @@ async fn lenient_call(
     aliases: bool,
 ) -> Result<(String, Vec<Change>), String> {
     let changes = changes(args, aliases)?;
+    let shown = match given_path(args, aliases)? {
+        Some(p) => p,
+        None => {
+            let root = cx.cwd.clone();
+            let olds: Vec<String> = changes.iter().map(|c| c.old.clone()).collect();
+            tokio::task::spawn_blocking(move || guess_path(&root, &olds))
+                .await
+                .ok()
+                .flatten()
+                .ok_or_else(|| format!("{NO_PATH} {SHAPE}"))?
+        }
+    };
+    Ok((shown, changes))
+}
+
+/// The path the call names: beside the edits, under another name, or
+/// inside them.
+fn given_path(args: &Args, aliases: bool) -> Result<Option<String>, String> {
     let top = match args.opt_str("path")?.filter(|p| !p.trim().is_empty()) {
         Some(p) => Some(p),
         None => path_in(&args.0, aliases),
     };
-    let shown = match top {
-        Some(p) => p.to_string(),
-        None => match item_path(args, aliases) {
-            Some(p) => p.to_string(),
-            None => {
-                let root = cx.cwd.clone();
-                let olds: Vec<String> = changes.iter().map(|c| c.old.clone()).collect();
-                tokio::task::spawn_blocking(move || guess_path(&root, &olds))
-                    .await
-                    .ok()
-                    .flatten()
-                    .ok_or_else(|| format!("{NO_PATH} {SHAPE}"))?
-            }
-        },
-    };
-    Ok((shown, changes))
+    Ok(top.or_else(|| item_path(args, aliases)).map(String::from))
 }
 
 /// The result text, and whether the file changed.
 async fn edit(cx: &ToolCx, input: Value, tool: &Edit) -> Result<(String, bool), String> {
     let args = Args::new(input)?;
+    if tool.whole
+        && !tool.strict()
+        && let Some(new) = whole_text(&args, tool.aliases)
+    {
+        let given = given_path(&args, tool.aliases)?;
+        return crate::edit_whole::replace(cx, given, &new, format!("{NO_PATH} {SHAPE}")).await;
+    }
     let (shown, changes) = if tool.strict() {
         strict_call(&args)?
     } else {

@@ -151,6 +151,7 @@ pub fn recorded_tools(config: &Value) -> HashMap<String, Arc<dyn Tool>> {
             EditMode::Lenient
         },
         text,
+        edit_whole: config["builtins"]["edit_whole"].as_bool().unwrap_or(false),
         ..Default::default()
     };
     let mut tools = thumbs_tools::pi_tools_with(&b);

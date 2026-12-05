@@ -354,6 +354,7 @@ bash_output = "tail"
 edit_applied = false
 edit_aliases = false
 edit_context = false
+edit_whole = false
 text = "pi"
 "#;
         let path = d.join("ablation.toml");
@@ -387,7 +388,7 @@ text = "pi"
         assert_eq!((g.stuck_after_fail, g.streak_idle_stuck), (0, 0));
         assert!(g.exit_code_streak);
         let b = &s.builtins;
-        assert!(!b.edit_applied && !b.edit_aliases && !b.edit_context);
+        assert!(!b.edit_applied && !b.edit_aliases && !b.edit_context && !b.edit_whole);
         assert_eq!(b.text, thumbs_core::ToolWords::Pi);
         let missing = settings(
             "system_prompt_file = \"nope.txt\"",
