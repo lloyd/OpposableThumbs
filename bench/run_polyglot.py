@@ -540,9 +540,16 @@ class OtAgent:
 AGENTS = {"pi": PiAgent, "ot": OtAgent}
 
 
+# Test output the same from run to run, for both harnesses and the bench's own test
+# runs: cargo runs tests on threads that finish in any order, and Python prints sets
+# in a hash order that changes per process.  The model reads that output, so without
+# this a cached screen diverges whenever a test run is in the history.
+REPEATABLE = {"CARGO_TERM_COLOR": "never", "RUST_TEST_THREADS": "1", "PYTHONHASHSEED": "0"}
+
+
 def agent_env(agent, args, key):
     venv_bin = os.path.join(args.venv, "bin")
-    env = {**agent.env(), "PATH": venv_bin + os.pathsep + os.environ["PATH"], "CARGO_TERM_COLOR": "never"}
+    env = {**agent.env(), "PATH": venv_bin + os.pathsep + os.environ["PATH"], **REPEATABLE}
     env.pop(KEY_ENV, None)
     if key:
         env[KEY_ENV] = key
@@ -551,7 +558,7 @@ def agent_env(agent, args, key):
 
 def test_env(args):
     venv_bin = os.path.join(args.venv, "bin")
-    env = {**os.environ, "PATH": venv_bin + os.pathsep + os.environ["PATH"], "CARGO_TERM_COLOR": "never"}
+    env = {**os.environ, "PATH": venv_bin + os.pathsep + os.environ["PATH"], **REPEATABLE}
     env.pop(KEY_ENV, None)
     return env
 
