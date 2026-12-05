@@ -8,8 +8,8 @@ use std::time::Duration;
 use async_trait::async_trait;
 use serde_json::{Value, json};
 use thumbs_core::{
-    ChatRequest, ChatResponse, Model, ModelFactory, Node, NodeOptions, Role, SessionConfig, Tool,
-    ToolCall, ToolCx, ToolResult, Usage,
+    ChatRequest, ChatResponse, Effect, Model, ModelFactory, Node, NodeOptions, Role, SessionConfig,
+    Tool, ToolCall, ToolCx, ToolResult, Usage,
 };
 use thumbs_proto::{ClientMsg, Event, EventKind, ServerMsg, ToolSource, ToolSpec};
 
@@ -17,6 +17,10 @@ enum Reply {
     Text(&'static str),
     Calls(Vec<(&'static str, String)>),
     Slow(Duration, Box<Reply>),
+    /// The reply, with this reasoning before it.
+    Think(&'static str, Box<Reply>),
+    /// Text that ran into the output limit.
+    Cut(&'static str),
 }
 
 struct FakeModel {
@@ -55,9 +59,24 @@ impl Model for FakeModel {
             .unwrap()
             .pop_front()
             .unwrap_or(Reply::Text("(script ran out)"));
-        while let Reply::Slow(d, inner) = reply {
-            tokio::time::sleep(d).await;
-            reply = *inner;
+        let mut reasoning = String::new();
+        let mut finish = "stop";
+        loop {
+            reply = match reply {
+                Reply::Slow(d, inner) => {
+                    tokio::time::sleep(d).await;
+                    *inner
+                }
+                Reply::Think(r, inner) => {
+                    reasoning = r.into();
+                    *inner
+                }
+                Reply::Cut(t) => {
+                    finish = "length";
+                    Reply::Text(t)
+                }
+                r => break reply = r,
+            };
         }
         let usage = Usage {
             prompt: 100,
@@ -78,7 +97,7 @@ impl Model for FakeModel {
                     })
                     .collect(),
             ),
-            Reply::Slow(..) => unreachable!(),
+            _ => unreachable!(),
         };
         if !text.is_empty() {
             on_delta(&text);
@@ -87,8 +106,9 @@ impl Model for FakeModel {
             text,
             tool_calls,
             usage,
-            finish: "stop".into(),
+            finish: finish.into(),
             ttft_ms: 1,
+            reasoning,
         })
     }
 }
@@ -945,9 +965,12 @@ async fn a_repeated_failing_call_is_called_out_then_ends_the_turn() {
     );
     let (node, _) = node_with("repeat", vec![model.clone()], vec![]);
     node.register(Arc::new(Fail));
-    let s = node.open_session(None, None, None).unwrap();
+    let s = node.open_session(None, None, Some(old_guards())).unwrap();
     let turn = node.run_turn(&s, "go").await.unwrap();
-    assert_eq!((turn.reason.as_str(), turn.steps), ("stuck", 4));
+    assert_eq!(
+        (turn.reason.as_str(), turn.steps),
+        ("stuck: stuck_after", 4)
+    );
     let results = tool_messages(&model.requests()[3]);
     assert_eq!(results.len(), 3);
     assert_eq!(results[0], "error: no luck");
@@ -962,6 +985,11 @@ async fn a_repeated_failing_call_is_called_out_then_ends_the_turn() {
         "the stuck call's result stays in the conversation"
     );
     assert!(!last[4].contains("already failed"), "{}", last[4]);
+}
+
+/// The guards as they were before `stuck_after_fail` and `streak_idle_stuck`.
+fn old_guards() -> Value {
+    json!({"guards": {"stuck_after_fail": 0, "streak_idle_stuck": 0}})
 }
 
 /// Fails with a different message every time, like tests rerun after a fix.
@@ -1020,9 +1048,12 @@ async fn a_tool_failing_again_and_again_ends_the_turn() {
     let model = FakeModel::new("fake", script);
     let (node, _) = node_with("streak", vec![model.clone()], vec![]);
     node.register(Arc::new(Flaky::default()));
-    let s = node.open_session(None, None, None).unwrap();
+    let s = node.open_session(None, None, Some(old_guards())).unwrap();
     let turn = node.run_turn(&s, "go").await.unwrap();
-    assert_eq!((turn.reason.as_str(), turn.steps), ("stuck", 6));
+    assert_eq!(
+        (turn.reason.as_str(), turn.steps),
+        ("stuck: streak_stuck", 6)
+    );
     let results = tool_messages(&model.requests()[5]);
     assert!(!results[1].contains("in a row"), "{}", results[1]);
     assert!(
@@ -1048,7 +1079,8 @@ async fn with_the_guards_off_every_result_goes_back_plain() {
     node.register(Arc::new(Flaky::default()));
     node.register(echo("echo", "echoes"));
     let off = json!({
-        "guards": {"repeats": false, "streak_note": 0, "stuck_after": 0, "streak_stuck": 0},
+        "guards": {"repeats": false, "streak_note": 0, "stuck_after": 0, "streak_stuck": 0,
+                   "stuck_after_fail": 0, "streak_idle_stuck": 0},
         "error_prefix": false
     });
     let s = node.open_session(None, None, Some(off)).unwrap();
@@ -1078,7 +1110,7 @@ async fn each_guard_turns_off_alone() {
     let (node, _) = node_with("oneguard", vec![model.clone()], vec![]);
     node.register(Arc::new(Fail));
     node.register(Arc::new(Flaky::default()));
-    let cfg = json!({"guards": {"stuck_after": 0}});
+    let cfg = json!({"guards": {"stuck_after": 0, "stuck_after_fail": 0, "streak_idle_stuck": 0}});
     let s = node.open_session(None, None, Some(cfg)).unwrap();
     let turn = node.run_turn(&s, "go").await.unwrap();
     assert_eq!(
@@ -1088,7 +1120,7 @@ async fn each_guard_turns_off_alone() {
     let results = tool_messages(&model.requests()[4]);
     assert_eq!(results[0], "error: no luck");
     assert!(results[1..].iter().all(|r| r.contains("already failed")));
-    let cfg = json!({"guards": {"streak_note": 0}});
+    let cfg = json!({"guards": {"streak_note": 0, "streak_idle_stuck": 0}});
     let s = node.open_session(None, None, Some(cfg)).unwrap();
     node.run_turn(&s, "go").await.unwrap();
     let results = tool_messages(model.requests().last().unwrap());
@@ -1143,4 +1175,421 @@ async fn a_resumed_session_keeps_its_error_prefix_setting() {
     let s = node.resume_session("p1", None, Some(cfg)).unwrap();
     node.run_turn(&s, "again").await.unwrap();
     assert_eq!(tool_messages(&second.requests()[0]), ["no luck"]);
+}
+
+#[tokio::test]
+async fn a_failed_call_repeated_once_ends_the_turn() {
+    let model = FakeModel::new(
+        "fake",
+        vec![
+            Reply::Calls(vec![("fail", r#"{"a":1}"#.into())]),
+            Reply::Calls(vec![("fail", r#"{ "a": 1 }"#.into())]),
+            Reply::Text("unreached"),
+        ],
+    );
+    let (node, _) = node_with("repeat2", vec![model.clone()], vec![]);
+    node.register(Arc::new(Fail));
+    let s = node.open_session(None, None, None).unwrap();
+    let turn = node.run_turn(&s, "go").await.unwrap();
+    assert_eq!(
+        (turn.reason.as_str(), turn.steps),
+        ("stuck: stuck_after_fail", 2)
+    );
+}
+
+/// A test run that hangs the same way, or a failure that comes back the
+/// same, after a file changed is news, not a loop.
+#[tokio::test]
+async fn the_same_failure_after_a_change_is_not_stuck() {
+    let model = FakeModel::new(
+        "fake",
+        vec![
+            Reply::Calls(vec![("fail", r#"{"a":1}"#.into())]),
+            Reply::Calls(vec![("writer", "{}".into())]),
+            Reply::Calls(vec![("fail", r#"{"a":1}"#.into())]),
+            Reply::Calls(vec![("hang", "{}".into())]),
+            Reply::Calls(vec![("writer", "{}".into())]),
+            Reply::Calls(vec![("hang", "{}".into())]),
+            Reply::Text("done"),
+        ],
+    );
+    let (node, _) = node_with("changed", vec![model.clone()], vec![]);
+    node.register(Arc::new(Fail));
+    node.register(Arc::new(Writer));
+    node.register(Arc::new(Hang));
+    let s = node.open_session(None, None, None).unwrap();
+    let turn = node.run_turn(&s, "go").await.unwrap();
+    assert_eq!((turn.reason.as_str(), turn.steps), ("done", 7));
+}
+
+/// A command that timed out, the same way every time.
+struct Hang;
+
+#[async_trait]
+impl Tool for Hang {
+    fn spec(&self) -> ToolSpec {
+        spec("hang", "runs tests that never finish")
+    }
+    async fn call(&self, _cx: ToolCx, _input: Value) -> ToolResult {
+        ToolResult::err("Command timed out after 60 seconds").with(Effect::Ran)
+    }
+}
+
+/// Writes something, so a streak of other failures isn't going nowhere.
+struct Writer;
+
+#[async_trait]
+impl Tool for Writer {
+    fn spec(&self) -> ToolSpec {
+        spec("writer", "changes a file")
+    }
+    async fn call(&self, _cx: ToolCx, _input: Value) -> ToolResult {
+        ToolResult::ok("wrote it").with(Effect::Changed)
+    }
+}
+
+#[tokio::test]
+async fn a_streak_with_nothing_changed_stops_sooner() {
+    let idle = (0..5)
+        .map(|_| Reply::Calls(vec![("flaky", "{}".into())]))
+        .chain([Reply::Text("unreached")])
+        .collect();
+    let model = FakeModel::new("fake", idle);
+    let (node, _) = node_with("idle", vec![model.clone()], vec![]);
+    node.register(Arc::new(Flaky::default()));
+    node.register(Arc::new(Writer));
+    let s = node.open_session(None, None, None).unwrap();
+    let turn = node.run_turn(&s, "go").await.unwrap();
+    assert_eq!(
+        (turn.reason.as_str(), turn.steps),
+        ("stuck: streak_idle_stuck", 4)
+    );
+
+    // A command may have changed a file as much as a write did.
+    for between in ["writer", "tests"] {
+        let flaky = || Reply::Calls(vec![("flaky", "{}".into())]);
+        let moving = vec![
+            flaky(),
+            flaky(),
+            Reply::Calls(vec![(between, "{}".into())]),
+            flaky(),
+            flaky(),
+            flaky(),
+            flaky(),
+            Reply::Text("unreached"),
+        ];
+        let model = FakeModel::new("fake", moving);
+        let (node, _) = node_with("moving", vec![model.clone()], vec![]);
+        node.register(Arc::new(Flaky::default()));
+        node.register(Arc::new(Writer));
+        node.register(Arc::new(Tests::default()));
+        let s = node.open_session(None, None, None).unwrap();
+        let turn = node.run_turn(&s, "go").await.unwrap();
+        assert_eq!(
+            (turn.reason.as_str(), turn.steps),
+            ("stuck: streak_stuck", 7),
+            "{between} ran mid-streak, so only streak_stuck (6) stops it"
+        );
+    }
+}
+
+/// A test run that fails differently each time: the command ran fine.
+#[derive(Default)]
+struct Tests(std::sync::atomic::AtomicU32);
+
+#[async_trait]
+impl Tool for Tests {
+    fn spec(&self) -> ToolSpec {
+        spec("tests", "runs the tests")
+    }
+    async fn call(&self, _cx: ToolCx, _input: Value) -> ToolResult {
+        let n = self.0.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        ToolResult::err(format!("{n} failed\nCommand exited with code 1")).with(Effect::Ran)
+    }
+}
+
+#[tokio::test]
+async fn a_command_that_ran_is_not_a_failed_call() {
+    let script = || {
+        (0..7)
+            .map(|_| Reply::Calls(vec![("tests", "{}".into())]))
+            .chain([Reply::Text("done")])
+            .collect()
+    };
+    let model = FakeModel::new("fake", script());
+    let (node, _) = node_with("ran", vec![model.clone()], vec![]);
+    node.register(Arc::new(Tests::default()));
+    let s = node.open_session(None, None, None).unwrap();
+    let turn = node.run_turn(&s, "go").await.unwrap();
+    assert_eq!((turn.reason.as_str(), turn.steps), ("done", 8));
+    let results = tool_messages(model.requests().last().unwrap());
+    assert!(
+        results.iter().all(|r| !r.contains("in a row")),
+        "{results:?}"
+    );
+
+    let model = FakeModel::new("fake", script());
+    let (node, _) = node_with("ran-old", vec![model.clone()], vec![]);
+    node.register(Arc::new(Tests::default()));
+    let cfg = json!({"guards": {"exit_code_streak": true}});
+    let s = node.open_session(None, None, Some(cfg)).unwrap();
+    let turn = node.run_turn(&s, "go").await.unwrap();
+    assert_eq!(
+        (turn.reason.as_str(), turn.steps),
+        ("stuck: streak_stuck", 6),
+        "each run might have changed a file, so the idle streak never fires"
+    );
+}
+
+/// What each assistant turn's reasoning looked like in each request.
+fn reasonings(model: &FakeModel) -> Vec<Vec<String>> {
+    model
+        .requests()
+        .iter()
+        .map(|r| {
+            r.messages
+                .iter()
+                .filter(|m| m.role == Role::Assistant)
+                .map(|m| m.reasoning.clone())
+                .collect()
+        })
+        .collect()
+}
+
+#[tokio::test]
+async fn reasoning_goes_back_as_configured() {
+    let script = || {
+        vec![
+            Reply::Think(
+                "plan a",
+                Box::new(Reply::Calls(vec![("echo", "{}".into())])),
+            ),
+            Reply::Think("plan b", Box::new(Reply::Text("first"))),
+            Reply::Text("second"),
+        ]
+    };
+    let mut seen = HashMap::new();
+    for mode in ["drop", "turn", "keep"] {
+        let model = FakeModel::new("fake", script());
+        let (node, _) = node_with(mode, vec![model.clone()], vec![]);
+        node.register(echo("echo", "echoes"));
+        let s = node
+            .open_session(None, None, Some(json!({"reasoning": mode})))
+            .unwrap();
+        node.run_turn(&s, "one").await.unwrap();
+        node.run_turn(&s, "two").await.unwrap();
+        let resp = node.events(&s).unwrap().iter().find_map(|e| match &e.kind {
+            EventKind::ModelCalled { resp, .. } => Some(resp.clone()),
+            _ => None,
+        });
+        let blob = String::from_utf8(node.blob(&resp.unwrap()).unwrap()).unwrap();
+        assert!(
+            blob.contains("plan a"),
+            "the trace keeps it in every mode: {blob}"
+        );
+        seen.insert(mode, reasonings(&model));
+    }
+    let none = || vec![String::new(); 2];
+    assert_eq!(seen["drop"][1], [""]);
+    assert_eq!(seen["drop"][2], none());
+    assert_eq!(seen["turn"][1], ["plan a"]);
+    assert_eq!(seen["turn"][2], none(), "a new user message ends the turn");
+    assert_eq!(seen["keep"][1], ["plan a"]);
+    assert_eq!(seen["keep"][2], ["plan a", "plan b"]);
+}
+
+#[tokio::test]
+async fn a_reply_cut_off_before_a_tool_call_gets_one_nudge() {
+    let model = FakeModel::new(
+        "fake",
+        vec![
+            Reply::Think("so long", Box::new(Reply::Cut(""))),
+            Reply::Cut("still going"),
+            Reply::Cut("ended"),
+        ],
+    );
+    let (node, _) = node_with("length", vec![model.clone()], vec![]);
+    let s = node.open_session(None, None, None).unwrap();
+    let turn = node.run_turn(&s, "go").await.unwrap();
+    assert_eq!(
+        (turn.reason.as_str(), turn.steps),
+        ("done", 2),
+        "one nudge a turn"
+    );
+    assert_eq!(turn.text, "still going");
+    let req = &model.requests()[1];
+    let roles: Vec<Role> = req.messages.iter().map(|m| m.role).collect();
+    assert_eq!(
+        roles,
+        [Role::System, Role::User],
+        "the empty cut-off turn is dropped"
+    );
+    assert!(
+        req.messages[1]
+            .content
+            .starts_with("go\n\nYou used up the output limit"),
+        "{}",
+        req.messages[1].content
+    );
+    let events = node.events(&s).unwrap();
+    assert!(events.iter().any(|e| matches!(&e.kind,
+        EventKind::Message { role, from: Some(f), .. } if role == "user" && f == "thumbs")));
+
+    let model = FakeModel::new("fake", vec![Reply::Cut("ended")]);
+    let (node, _) = node_with("length-end", vec![model.clone()], vec![]);
+    let s = node
+        .open_session(None, None, Some(json!({"on_length": "end"})))
+        .unwrap();
+    let turn = node.run_turn(&s, "go").await.unwrap();
+    assert_eq!((turn.reason.as_str(), turn.steps), ("done", 1));
+
+    let model = FakeModel::new("fake", vec![Reply::Cut("a long answer, cut off")]);
+    let (node, _) = node_with("length-text", vec![model.clone()], vec![]);
+    let s = node.open_session(None, None, None).unwrap();
+    let turn = node.run_turn(&s, "go").await.unwrap();
+    assert_eq!(
+        (turn.reason.as_str(), turn.steps),
+        ("done", 1),
+        "a reply with text is an answer, not a stall"
+    );
+}
+
+/// Checks each request in a turn starts with the whole of the one before,
+/// so the server's prompt cache covers it.  A user message can grow at its
+/// end, where a later one merged into it, and still be cached up to there.
+fn each_extends_the_last(reqs: &[ChatRequest]) {
+    for (i, w) in reqs.windows(2).enumerate() {
+        let n = w[0].messages.len();
+        let why = format!("request {} isn't request {i} plus more", i + 1);
+        assert_eq!(w[1].messages[..n - 1], w[0].messages[..n - 1], "{why}");
+        let (was, now) = (&w[0].messages[n - 1], &w[1].messages[n - 1]);
+        assert!(
+            now.content.starts_with(&was.content)
+                && (now.role, &now.reasoning) == (was.role, &was.reasoning),
+            "{why}: {was:?} became {now:?}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn turn_keeps_the_turns_thinking_across_jobs_and_nudges() {
+    let script = || {
+        vec![
+            Reply::Think("a", Box::new(Reply::Calls(vec![("slow", "{}".into())]))),
+            Reply::Think(
+                "b",
+                Box::new(Reply::Slow(
+                    Duration::from_millis(600),
+                    Box::new(Reply::Calls(vec![("echo", "{}".into())])),
+                )),
+            ),
+            Reply::Think("long", Box::new(Reply::Cut(""))),
+            Reply::Think("c", Box::new(Reply::Calls(vec![("echo", "{}".into())]))),
+            Reply::Text("done"),
+            Reply::Text("next"),
+        ]
+    };
+    for mode in ["turn", "keep"] {
+        let slow = Arc::new(Echo {
+            spec: spec("slow", "takes a while"),
+            delay: Duration::from_millis(200),
+        });
+        let model = FakeModel::new("fake", script());
+        let (node, _) = node_with(
+            mode,
+            vec![model.clone()],
+            vec![slow, echo("echo", "echoes")],
+        );
+        let cfg = json!({"reasoning": mode, "job_after_ms": 30});
+        let s = node.open_session(None, None, Some(cfg)).unwrap();
+        let turn = node.run_turn(&s, "go").await.unwrap();
+        assert_eq!((turn.reason.as_str(), turn.text.as_str()), ("done", "done"));
+        node.run_turn(&s, "again").await.unwrap();
+        let reqs = model.requests();
+        assert!(
+            reqs[2]
+                .messages
+                .iter()
+                .any(|m| m.content.starts_with("[from job:j1]")),
+            "the job lands mid-turn: {:?}",
+            reqs[2].messages
+        );
+        assert!(
+            reqs[3]
+                .messages
+                .last()
+                .unwrap()
+                .content
+                .ends_with("or give your answer."),
+            "{:?}",
+            reqs[3].messages
+        );
+        let seen = reasonings(&model);
+        assert_eq!(seen[2], ["a", "b"], "{mode}: a job's message keeps it");
+        assert_eq!(seen[3], ["a", "b"], "{mode}: so does the nudge");
+        assert_eq!(seen[4], ["a", "b", "c"], "{mode}");
+        each_extends_the_last(&reqs[..5]);
+        if mode == "turn" {
+            assert_eq!(seen[5], ["", "", "", ""], "a new turn drops it");
+        } else {
+            assert_eq!(seen[5], ["a", "b", "c", ""]);
+            each_extends_the_last(&reqs);
+        }
+    }
+}
+
+#[tokio::test]
+async fn a_resumed_session_keeps_a_nudge_its_turn_ended_on() {
+    let dir = temp_dir("resume-nudge");
+    let cfg = json!({"max_steps": 1});
+    let first = FakeModel::new(
+        "fake",
+        vec![Reply::Think("so long", Box::new(Reply::Cut("")))],
+    );
+    let node = fixed_node(&dir, first, false);
+    let s = node
+        .open_session(Some("n1".into()), None, Some(cfg.clone()))
+        .unwrap();
+    assert_eq!(node.run_turn(&s, "hi").await.unwrap().reason, "max_steps");
+    drop(node);
+    let second = FakeModel::new("fake", vec![Reply::Text("ok")]);
+    let node = fixed_node(&dir, second.clone(), false);
+    let s = node.resume_session("n1", None, Some(cfg)).unwrap();
+    node.run_turn(&s, "again").await.unwrap();
+    let req = &second.requests()[0];
+    let roles: Vec<Role> = req.messages.iter().map(|m| m.role).collect();
+    assert_eq!(
+        roles,
+        [Role::System, Role::User],
+        "the cut-off reply stays dropped"
+    );
+    assert!(
+        req.messages[1]
+            .content
+            .starts_with("hi\n\nYou used up the output limit")
+            && req.messages[1].content.ends_with("\n\nagain"),
+        "{}",
+        req.messages[1].content
+    );
+}
+
+#[tokio::test]
+async fn a_resumed_session_keeps_its_reasoning() {
+    let dir = temp_dir("resume-think");
+    let keep = json!({"reasoning": "keep"});
+    let first = FakeModel::new(
+        "fake",
+        vec![Reply::Think("thought", Box::new(Reply::Text("said")))],
+    );
+    let node = fixed_node(&dir, first, false);
+    let s = node
+        .open_session(Some("k1".into()), None, Some(keep.clone()))
+        .unwrap();
+    node.run_turn(&s, "hi").await.unwrap();
+    drop(node);
+    let second = FakeModel::new("fake", vec![Reply::Text("ok")]);
+    let node = fixed_node(&dir, second.clone(), false);
+    let s = node.resume_session("k1", None, Some(keep)).unwrap();
+    node.run_turn(&s, "again").await.unwrap();
+    assert_eq!(reasonings(&second), [["thought"]]);
 }

@@ -196,7 +196,7 @@ pub async fn tools(cf: &ConfigFlags, a: ToolsArgs) -> anyhow::Result<()> {
     Ok(())
 }
 
-pub(crate) fn clip(s: &str, max: usize) -> String {
+fn clip(s: &str, max: usize) -> String {
     match s.char_indices().nth(max) {
         Some((i, _)) => format!("{}...", &s[..i]),
         None => s.to_string(),

@@ -441,13 +441,26 @@ impl Stream {
             .collect()
     }
 
+    /// The response for the loop.  Its `reasoning` is for the trace: this
+    /// client sends thinking back from the blocks it keeps, signatures and
+    /// all, whatever the loop does with the text.
     pub fn into_response(self, ttft_ms: u64) -> ChatResponse {
+        let reasoning = self
+            .blocks
+            .values()
+            .filter_map(|b| match b {
+                Block::Thinking { thinking, .. } if !thinking.is_empty() => Some(thinking.as_str()),
+                _ => None,
+            })
+            .collect::<Vec<_>>()
+            .join("\n\n");
         ChatResponse {
             tool_calls: self.tool_calls(),
             text: self.text,
             usage: self.usage,
             finish: self.finish,
             ttft_ms,
+            reasoning,
         }
     }
 }
@@ -532,6 +545,7 @@ mod tests {
                 arguments: r#"{"path":"a.rs"}"#.into()
             }]
         );
+        assert_eq!(s.into_response(0).reasoning, "hmm");
     }
 
     #[test]

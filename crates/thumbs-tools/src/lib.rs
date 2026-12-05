@@ -14,13 +14,8 @@ use thumbs_proto::ToolSpec;
 mod agent;
 mod bash;
 mod command;
-pub mod design;
 mod edit;
-mod edit_anchor;
-mod edit_lines;
 mod files;
-mod numbered;
-mod patch;
 mod search;
 mod shell;
 pub mod truncate;
@@ -32,11 +27,7 @@ pub use agent::{AgentList, AgentSend, AgentSpawn, ToolPut};
 pub use bash::Bash;
 pub use command::CommandTool;
 pub use edit::Edit;
-pub use edit_anchor::EditAnchor;
-pub use edit_lines::EditLines;
 pub use files::{Read, Write};
-pub use numbered::{LineStyle, NumberedRead};
-pub use patch::{ApplyPatch, patch_paths};
 pub use search::{Find, Grep, Ls};
 
 /// Pi's four: read, write, edit and bash.  The E1 baseline.
@@ -44,13 +35,12 @@ pub fn pi_tools() -> Vec<Arc<dyn Tool>> {
     pi_tools_with(&Builtins::default())
 }
 
-/// Pi's four, edit and bash behaving as `b` says, and the edit design's
-/// own read and edit tools in place of Pi's when it has them.
+/// Pi's four, edit and bash behaving as `b` says.
 pub fn pi_tools_with(b: &Builtins) -> Vec<Arc<dyn Tool>> {
     vec![
-        design::read_for(b.edit).unwrap_or_else(|| Arc::new(Read)),
+        Arc::new(Read),
         Arc::new(Write),
-        design::edit_for(b.edit).unwrap_or_else(|| Arc::new(Edit { mode: b.edit })),
+        Arc::new(Edit::new(b)),
         Arc::new(Bash {
             output: b.bash_output,
             ..Default::default()

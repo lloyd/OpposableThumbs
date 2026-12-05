@@ -4141,12 +4141,10 @@ name = "thumbs"
 version = "0.1.0"
 dependencies = [
  "anyhow",
- "async-trait",
  "clap",
  "futures-util",
  "serde",
  "serde_json",
- "tempfile",
  "thumbs-core",
  "thumbs-mcp",
  "thumbs-model",
@@ -4156,7 +4154,6 @@ dependencies = [
  "thumbs-web",
  "tokio",
  "tokio-tungstenite 0.28.0",
- "tokio-util",
  "toml",
 ]
 
