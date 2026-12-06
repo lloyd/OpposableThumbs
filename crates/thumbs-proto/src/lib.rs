@@ -244,6 +244,10 @@ pub enum EventKind {
     JobFinished { job: String, ok: bool },
     #[serde(rename = "agent.spawned")]
     AgentSpawned { name: String, session: SessionId },
+    /// The session ended for good: stopped by its parent, out of budget, or
+    /// closed with its parent.  Its trace stays.
+    #[serde(rename = "session.closed")]
+    SessionClosed { reason: String },
     #[serde(rename = "error")]
     Error { message: String },
     /// One thing a Lua extension's script did: an HTTP exchange, a denied
@@ -307,6 +311,7 @@ impl EventKind {
             EventKind::JobStarted { .. } => "job.started",
             EventKind::JobFinished { .. } => "job.finished",
             EventKind::AgentSpawned { .. } => "agent.spawned",
+            EventKind::SessionClosed { .. } => "session.closed",
             EventKind::Error { .. } => "error",
             EventKind::ScriptStep { .. } => "script.step",
             EventKind::VerifyRan { .. } => "verify.ran",

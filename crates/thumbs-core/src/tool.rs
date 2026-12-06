@@ -101,6 +101,12 @@ pub trait Host: Send + Sync {
     ) -> anyhow::Result<SessionId>;
     /// Puts a message in another session's inbox.  `to` is a session id or agent name.
     async fn send(&self, from: &SessionId, to: &str, text: &str) -> anyhow::Result<()>;
+    /// Stops and closes `name`, which must be a subagent `parent` started.
+    /// Returns its session id.
+    async fn stop_agent(&self, parent: &SessionId, name: &str) -> anyhow::Result<SessionId> {
+        let _ = (parent, name);
+        anyhow::bail!("this host can't stop agents")
+    }
     fn sessions(&self) -> Vec<SessionInfo>;
     /// Every tool in the registry, whether or not a session has it loaded.
     fn tools(&self) -> Vec<ToolSpec>;

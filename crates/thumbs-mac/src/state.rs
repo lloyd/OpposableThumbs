@@ -270,6 +270,7 @@ impl Chat {
             EventKind::AgentSpawned { name, session } => {
                 self.note(format!("agent {name} spawned as session {session}"))
             }
+            EventKind::SessionClosed { reason } => self.note(format!("session closed: {reason}")),
             EventKind::VerifyRan {
                 why, exit, score, ..
             } => self.note(format!("verify ({why}): exit {exit:?}, score {score:.3}")),

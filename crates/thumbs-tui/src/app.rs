@@ -380,6 +380,9 @@ impl App {
             EventKind::AgentSpawned { name, session } => {
                 self.note(format!("agent {name} spawned as session {session}"), false)
             }
+            EventKind::SessionClosed { reason } => {
+                self.note(format!("session closed: {reason}"), false)
+            }
             EventKind::VerifyRan {
                 why, exit, score, ..
             } => self.note(

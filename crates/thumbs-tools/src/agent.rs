@@ -26,6 +26,16 @@ impl Tool for AgentSpawn {
                         "type": "array",
                         "items": {"type": "string"},
                         "description": "Tool names it starts with (the node's default set if left out)"
+                    },
+                    "budget": {
+                        "type": "object",
+                        "description": "What it may spend over its life; it stops and closes when any runs out. turns = 1 for one reply.",
+                        "properties": {
+                            "turns": {"type": "integer"},
+                            "steps": {"type": "integer", "description": "Model calls"},
+                            "tokens": {"type": "integer"},
+                            "minutes": {"type": "number"}
+                        }
                     }
                 },
                 "required": ["name", "task"]
@@ -45,13 +55,37 @@ async fn spawn(cx: &ToolCx, input: Value) -> Result<String, String> {
     if name.is_empty() || name.chars().any(char::is_whitespace) {
         return Err("name must be one short word with no spaces, such as tests".into());
     }
-    let config = match args.get("tools") {
-        None => None,
+    let mut config = serde_json::Map::new();
+    match args.get("tools") {
+        None => {}
         Some(Value::Array(list)) if list.iter().all(Value::is_string) => {
-            Some(json!({"tools": {"start": list}}))
+            config.insert("tools".into(), json!({"start": list}));
         }
         Some(_) => return Err("tools must be a list of tool names".into()),
-    };
+    }
+    match args.get("budget") {
+        None => {}
+        Some(Value::Object(b)) => {
+            for (k, v) in b {
+                if !["turns", "steps", "tokens", "minutes"].contains(&k.as_str()) {
+                    return Err(format!(
+                        "budget takes turns, steps, tokens and minutes, not {k}"
+                    ));
+                }
+                let ok = if k == "minutes" {
+                    v.as_f64().is_some_and(|n| n > 0.0)
+                } else {
+                    v.as_u64().is_some_and(|n| n > 0)
+                };
+                if !ok {
+                    return Err(format!("budget {k} must be a number above 0"));
+                }
+            }
+            config.insert("budget".into(), Value::Object(b.clone()));
+        }
+        Some(_) => return Err("budget must be an object, such as {\"turns\": 1}".into()),
+    }
+    let config = (!config.is_empty()).then_some(Value::Object(config));
     let id = cx
         .host
         .spawn_agent(&cx.session, name, task, config)
@@ -61,6 +95,34 @@ async fn spawn(cx: &ToolCx, input: Value) -> Result<String, String> {
         "Started agent {name} (session {id}). It's working on the task now, and its messages \
          will arrive in your inbox."
     ))
+}
+
+pub struct AgentStop;
+
+#[async_trait]
+impl Tool for AgentStop {
+    fn spec(&self) -> ToolSpec {
+        builtin(
+            "agent_stop",
+            "Stop a subagent you started and close it, mid-call if need be. It sends nothing \
+             more, and its trace stays. Agents it started are closed too.",
+            json!({
+                "type": "object",
+                "properties": {
+                    "name": {"type": "string", "description": "The agent's name or session id"}
+                },
+                "required": ["name"]
+            }),
+        )
+    }
+
+    async fn call(&self, cx: ToolCx, input: Value) -> ToolResult {
+        let name = input["name"].as_str().unwrap_or("").trim();
+        match cx.host.stop_agent(&cx.session, name).await {
+            Ok(id) => ToolResult::ok(format!("Stopped and closed {name} (session {id}).")),
+            Err(e) => ToolResult::err(e.to_string()),
+        }
+    }
 }
 
 pub struct AgentList;
