@@ -172,7 +172,8 @@ impl Adapter {
             .collect::<Vec<_>>()
             .join(", ");
         format!(
-            r#"local function enc(s)
+            r#"local args = args or {{}}
+local function enc(s)
   return (string.gsub(tostring(s), "[^%w%-%._~]", function(c) return string.format("%%%02X", string.byte(c)) end))
 end
 local path = string.gsub({path}, "{{([%w_]+)}}", function(k) return enc(args[k]) end)

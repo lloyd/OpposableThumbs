@@ -202,11 +202,27 @@ impl Connect {
 
     fn allowed(&self, url: &str) -> Result<Url, String> {
         let u = Url::parse(url).map_err(|e| format!("bad url {url}: {e}"))?;
-        if u.scheme() != "https" {
-            return Err(format!("only https is allowed, not {}", u.scheme()));
-        }
         let host = u.host_str().unwrap_or("");
-        if !self.manifest.hosts.iter().any(|h| h == host) {
+        // A manifest entry with a port names that port alone: how a test
+        // site on loopback is reached, over plain http since nothing on the
+        // network can see it.
+        let host_port = u.port().map(|p| format!("{host}:{p}"));
+        let named = |h: &String| h == host || Some(h) == host_port.as_ref();
+        let loopback = matches!(host, "127.0.0.1" | "localhost" | "[::1]");
+        match u.scheme() {
+            "https" => {}
+            "http"
+                if loopback
+                    && host_port
+                        .as_ref()
+                        .is_some_and(|hp| self.manifest.hosts.contains(hp)) => {}
+            other => {
+                return Err(format!(
+                    "only https is allowed, not {other}, except to a loopback host:port the manifest names"
+                ));
+            }
+        }
+        if !self.manifest.hosts.iter().any(named) {
             return Err(format!(
                 "host {host} is not in the {} adapter's manifest",
                 self.manifest.name

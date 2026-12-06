@@ -5,7 +5,7 @@
 //! under the call that ran it (rules 7 and 29).
 
 use std::collections::BTreeMap;
-use std::sync::Arc;
+use std::sync::{Arc, RwLock};
 
 use async_trait::async_trait;
 use serde_json::{Value as Json, json};
@@ -19,13 +19,53 @@ use crate::{Budget, Run, run};
 /// Text a step line keeps; the rest of a body goes to its blob.
 const LINE: usize = 160;
 
-pub type Adapters = Arc<BTreeMap<String, Arc<Adapter>>>;
+/// The loaded adapters, shared by `run`, `tools.put` and the builder, which
+/// adds one while the node runs.
+#[derive(Clone, Default)]
+pub struct Adapters(Arc<RwLock<BTreeMap<String, Arc<Adapter>>>>);
 
-/// Every tool the adapters give: one per operation and saved tool, and
-/// `run`, when any adapter is loaded.
+impl Adapters {
+    pub fn new(all: impl IntoIterator<Item = Adapter>) -> Adapters {
+        let map = all
+            .into_iter()
+            .map(|a| (a.spec.name.clone(), Arc::new(a)))
+            .collect();
+        Adapters(Arc::new(RwLock::new(map)))
+    }
+    pub fn get(&self, name: &str) -> Option<Arc<Adapter>> {
+        self.0.read().unwrap().get(name).cloned()
+    }
+    pub fn names(&self) -> Vec<String> {
+        self.0.read().unwrap().keys().cloned().collect()
+    }
+    pub fn all(&self) -> Vec<Arc<Adapter>> {
+        self.0.read().unwrap().values().cloned().collect()
+    }
+    /// Adds or replaces an adapter, returning it.
+    pub fn insert(&self, a: Adapter) -> Arc<Adapter> {
+        let a = Arc::new(a);
+        self.0
+            .write()
+            .unwrap()
+            .insert(a.spec.name.clone(), a.clone());
+        a
+    }
+}
+
+/// Every tool the adapters give, one per operation and saved tool, and `run`.
 pub fn tools(adapters: Adapters) -> Vec<Arc<dyn Tool>> {
+    let mut out = Vec::new();
+    for a in adapters.all() {
+        out.extend(adapter_tools(&a));
+    }
+    out.push(Arc::new(RunTool { adapters }) as Arc<dyn Tool>);
+    out
+}
+
+/// One adapter's operations and saved tools.
+pub fn adapter_tools(a: &Arc<Adapter>) -> Vec<Arc<dyn Tool>> {
     let mut out: Vec<Arc<dyn Tool>> = Vec::new();
-    for a in adapters.values() {
+    {
         for (name, op) in &a.spec.operations {
             let description = if op.description.is_empty() {
                 format!("{} {} on {}", op.method, op.path, a.spec.name)
@@ -50,9 +90,6 @@ pub fn tools(adapters: Adapters) -> Vec<Arc<dyn Tool>> {
                 source: a.sources[name].clone(),
             }));
         }
-    }
-    if !adapters.is_empty() {
-        out.push(Arc::new(RunTool { adapters }));
     }
     out
 }
@@ -124,7 +161,12 @@ struct RunTool {
 #[async_trait]
 impl Tool for RunTool {
     fn spec(&self) -> ToolSpec {
-        let names: Vec<&str> = self.adapters.keys().map(String::as_str).collect();
+        let names = self.adapters.names();
+        let connection = if names.is_empty() {
+            json!({"type": "string", "description": "None yet: adapter_learn builds one"})
+        } else {
+            json!({"type": "string", "enum": names})
+        };
         ToolSpec {
             name: "run".into(),
             description: format!(
@@ -137,7 +179,7 @@ impl Tool for RunTool {
             input_schema: json!({
                 "type": "object",
                 "properties": {
-                    "connection": {"type": "string", "enum": names},
+                    "connection": connection,
                     "source": {"type": "string", "description": "The Lua script"},
                     "args": {"type": "object"}
                 },
@@ -147,7 +189,8 @@ impl Tool for RunTool {
             source: "builtin".into(),
             domains: self
                 .adapters
-                .values()
+                .all()
+                .iter()
                 .flat_map(|a| a.spec.hosts.clone())
                 .collect(),
             chest: None,
@@ -158,7 +201,7 @@ impl Tool for RunTool {
         let Some(a) = self.adapters.get(name) else {
             return ToolResult::err(format!(
                 "no connection {name:?}; there are {:?}",
-                self.adapters.keys().collect::<Vec<_>>()
+                self.adapters.names()
             ));
         };
         let Some(src) = input["source"].as_str() else {
@@ -173,7 +216,9 @@ impl Tool for RunTool {
 async fn traced_run(cx: &ToolCx, connect: &Connect, src: &str, args: Json) -> ToolResult {
     let mut c = connect.clone();
     let tcx = cx.clone();
-    c.sink = Arc::new(move |e| step(&tcx, e));
+    c.sink = Arc::new(move |e| {
+        step(&tcx, e);
+    });
     let r = run(src, args, Arc::new(c), Budget::default(), cx.cancel.clone()).await;
     match r {
         Ok(Run {
@@ -227,7 +272,8 @@ async fn traced_run(cx: &ToolCx, connect: &Connect, src: &str, args: Json) -> To
     }
 }
 
-fn step(cx: &ToolCx, e: Event) {
+/// Emits one step under the call, returning its line.
+pub(crate) fn step(cx: &ToolCx, e: Event) -> String {
     let (what, text, body) = match e {
         Event::Http {
             method,
@@ -255,6 +301,7 @@ fn step(cx: &ToolCx, e: Event) {
     };
     let body = body.map(|b| cx.host.put_blob(b.as_bytes()));
     let text: String = text.chars().take(LINE).collect();
+    let line = format!("{what}: {text}");
     cx.host.emit(
         &cx.session,
         Some(cx.call_seq),
@@ -264,4 +311,5 @@ fn step(cx: &ToolCx, e: Event) {
             body,
         },
     );
+    line
 }

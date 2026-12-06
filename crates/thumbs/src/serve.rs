@@ -31,6 +31,9 @@ pub struct NodeArgs {
     /// The main session's working directory [default: .]
     #[arg(long)]
     pub cwd: Option<PathBuf>,
+    /// Serve a made-up club schedule site at /site/, to teach and test the builder on
+    #[arg(long)]
+    pub test_site: bool,
 }
 
 pub async fn node(cf: &ConfigFlags, a: NodeArgs) -> anyhow::Result<()> {
@@ -65,7 +68,7 @@ pub async fn node(cf: &ConfigFlags, a: NodeArgs) -> anyhow::Result<()> {
     let dir = settings.trace_dir.clone();
     let trace_page: TracePage =
         Arc::new(move |s| thumbs_trace::render_session_html_with(&dir, s, &link));
-    let store = Arc::new(thumbs_script::capture::Store::new(&settings.captures));
+    let store = setup::captures(&settings);
     let vault = setup::vault(&settings);
     let capture: CaptureSink = Arc::new(move |msg| {
         let put: thumbs_script::capture::Put =
@@ -82,9 +85,32 @@ pub async fn node(cf: &ConfigFlags, a: NodeArgs) -> anyhow::Result<()> {
             trace_index: Some(trace_index),
             trace_page: Some(trace_page),
             capture: Some(capture),
+            site: a.test_site.then(|| {
+                println!(
+                    "test site on http://{addr}/site/ (sign in as {} / {})",
+                    thumbs_script::testsite::EMAIL,
+                    thumbs_script::testsite::PASSWORD
+                );
+                test_site()
+            }),
         },
     )
     .await
+}
+
+/// The made-up site, answering through the node's own listener.
+fn test_site() -> thumbs_web::SiteHandler {
+    let site = Arc::new(thumbs_script::testsite::Site::default());
+    Arc::new(move |method, path, headers, body| {
+        let req = thumbs_script::connect::HttpRequest {
+            method: method.into(),
+            url: path.into(),
+            headers,
+            body: Some(body),
+        };
+        let r = site.handle(&req, path);
+        (r.status, r.headers, r.body)
+    })
 }
 
 /// Bridges stdin and stdout to one node connection.  When stdin closes, the

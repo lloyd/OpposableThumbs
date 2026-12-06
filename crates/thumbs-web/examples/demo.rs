@@ -213,6 +213,7 @@ async fn main() -> anyhow::Result<()> {
         trace_index: Some(trace_index),
         trace_page: None,
         capture: None,
+        site: None,
     })
     .await
 }

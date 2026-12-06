@@ -27,3 +27,4 @@ futures-util = { version = "0.3.34", features = ["sink"] }
 
 [dev-dependencies]
 tempfile = "3.20.0"
+reqwest = { version = "0.12.28", default-features = false, features = ["json"] }
