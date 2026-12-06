@@ -124,15 +124,17 @@ async fn learning_starts_a_builder_with_the_capture_the_goal_and_its_tools() {
         .await;
     assert!(r.ok, "{}", r.content);
     let (name, task, config) = s.host.spawned.lock().unwrap()[0].clone();
+    let cfg = config.unwrap();
     assert_eq!(name, "builder_club");
     assert!(
         task.contains("The capture is club (1 exchanges). The goal: when is the next game?"),
         "{task}"
     );
     assert_eq!(
-        config.unwrap()["tools"]["start"],
+        cfg["tools"]["start"],
         json!(["capture_read", "adapter_write", "adapter_test", "run"])
     );
+    assert_eq!(cfg["budget"]["turns"], 3, "the builder can't run forever");
     let r = s
         .call("adapter_learn", json!({"capture": "nope", "goal": "x"}))
         .await;

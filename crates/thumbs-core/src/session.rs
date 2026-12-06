@@ -99,6 +99,11 @@ pub(crate) struct Session {
     /// Where in the conversation the current turn began: `reasoning = turn`
     /// sends back thinking from there on.
     turn_from: AtomicUsize,
+    /// Turns, steps and tokens spent in finished turns, against the budget.
+    spent: Mutex<(u32, u32, u64)>,
+    opened: Instant,
+    /// Set once the session is closed; it runs no more turns.
+    closed: AtomicBool,
 }
 
 /// A call as tool name, normalized arguments and a hash of its result.
@@ -190,6 +195,9 @@ impl Session {
             streak: Mutex::new(HashMap::new()),
             changes: AtomicU64::new(0),
             turn_from: AtomicUsize::new(0),
+            spent: Mutex::new((0, 0, 0)),
+            opened: Instant::now(),
+            closed: AtomicBool::new(false),
         });
         tokio::spawn(s.clone().run(node, rx, convo));
         s
@@ -301,6 +309,56 @@ impl Session {
 
     pub fn cancel(&self) {
         self.cancel.lock().unwrap().cancel();
+    }
+
+    /// Ends the session for good: its turn stops, it runs no more, and it
+    /// says why.  Returns false if it was already closed.
+    pub fn close(&self, reason: &str) -> bool {
+        if self.closed.swap(true, Ordering::SeqCst) {
+            return false;
+        }
+        self.cancel();
+        self.emit(
+            None,
+            EventKind::SessionClosed {
+                reason: reason.into(),
+            },
+        );
+        // Wakes the loop so it sees the flag and ends.
+        self.note_tool_change("", String::new());
+        true
+    }
+
+    pub fn is_closed(&self) -> bool {
+        self.closed.load(Ordering::SeqCst)
+    }
+
+    fn deadline(&self) -> Option<Instant> {
+        let m = self
+            .config
+            .budget
+            .minutes
+            .filter(|m| m.is_finite() && *m > 0.0)?;
+        Some(self.opened + Duration::from_secs_f64((m * 60.0).min(1e9)))
+    }
+
+    /// The part of the budget this turn has used up, if any, counting what
+    /// earlier turns spent.
+    fn over_budget(&self, tally: &Tally) -> Option<&'static str> {
+        let b = &self.config.budget;
+        let (_, steps, tokens) = *self.spent.lock().unwrap();
+        if b.steps.is_some_and(|max| steps + tally.steps >= max) {
+            return Some("budget: steps");
+        }
+        if b.tokens
+            .is_some_and(|max| tokens + tally.tokens_in + tally.tokens_out >= max)
+        {
+            return Some("budget: tokens");
+        }
+        if self.deadline().is_some_and(|d| Instant::now() >= d) {
+            return Some("budget: minutes");
+        }
+        None
     }
 
     pub fn has_tool_call(&self) -> bool {
@@ -417,10 +475,16 @@ impl Session {
         let mut pending: Vec<InboxMsg> = Vec::new();
         loop {
             while !pending.iter().any(|m| !m.quiet) {
+                if self.is_closed() {
+                    return;
+                }
                 match inbox.recv().await {
                     Some(m) => pending.push(m),
                     None => return,
                 }
+            }
+            if self.is_closed() {
+                return;
             }
             let Some(node) = node.upgrade() else { return };
             self.turn(&node, &mut convo, &mut pending, &mut inbox).await;
@@ -464,6 +528,14 @@ impl Session {
         self.verify_start(cause, &token, &mut tally.track, pending, inbox)
             .await;
         let mut text = String::new();
+        // Wall time runs out mid-call too: the timer cancels the turn.
+        let timer = self.deadline().map(|d| {
+            let t = token.clone();
+            tokio::spawn(async move {
+                tokio::time::sleep_until(d.into()).await;
+                t.cancel();
+            })
+        });
         let reason = loop {
             while let Ok(m) = inbox.try_recv() {
                 pending.push(m);
@@ -473,6 +545,9 @@ impl Session {
                     cause = m.seq;
                 }
                 self.absorb(convo, m);
+            }
+            if let Some(why) = self.over_budget(&tally) {
+                break why;
             }
             if token.is_cancelled() {
                 break "cancelled";
@@ -497,6 +572,15 @@ impl Session {
                 }
             }
         };
+        if let Some(t) = timer {
+            t.abort();
+        }
+        let reason = match reason {
+            "cancelled" if self.deadline().is_some_and(|d| Instant::now() >= d) => {
+                "budget: minutes"
+            }
+            r => r,
+        };
         cause = self
             .verify_end(cause, &token, &mut tally.track, pending, inbox)
             .await;
@@ -511,7 +595,18 @@ impl Session {
                 cached: tally.cached,
             },
         );
+        let turns = {
+            let mut spent = self.spent.lock().unwrap();
+            spent.0 += 1;
+            spent.1 += tally.steps;
+            spent.2 += tally.tokens_in + tally.tokens_out;
+            spent.0
+        };
         self.working.store(false, Ordering::SeqCst);
+        // A session closed mid-turn was stopped: its parent asked for that.
+        if self.is_closed() {
+            return;
+        }
         if let Some(parent) = self.parent.as_deref().and_then(|p| node.session(p)) {
             let reply = if text.is_empty() {
                 format!("(turn ended: {reason}, no reply)")
@@ -519,6 +614,15 @@ impl Session {
                 text
             };
             parent.post(&self.label(), &reply, false, None);
+        }
+        let out_of_turns = self.config.budget.turns.is_some_and(|max| turns >= max);
+        if out_of_turns || reason.starts_with("budget") {
+            let why = if out_of_turns {
+                "budget: turns"
+            } else {
+                reason
+            };
+            node.close_session(&self.id, why);
         }
     }
 
