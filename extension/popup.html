@@ -1,0 +1,20 @@
+<!doctype html>
+<meta charset="utf-8">
+<style>
+  body { font: 13px system-ui, sans-serif; width: 300px; margin: 12px; }
+  label { display: block; margin: 8px 0 2px; color: #555; }
+  input { width: 100%; box-sizing: border-box; padding: 4px; }
+  button { margin-top: 12px; width: 100%; padding: 6px; }
+  #status { margin-top: 10px; color: #333; white-space: pre-wrap; word-break: break-all; }
+  p { color: #555; }
+</style>
+<p>Start, then use the site as you normally would, signing in fresh, so the
+node sees how you log in.  Secrets are taken out by the node before anything
+is kept.</p>
+<label for="capture">Capture name</label>
+<input id="capture">
+<label for="node">Node</label>
+<input id="node" value="http://127.0.0.1:7878">
+<button id="go">Start capturing this tab</button>
+<div id="status"></div>
+<script src="popup.js"></script>

@@ -212,6 +212,7 @@ async fn main() -> anyhow::Result<()> {
         connect: connector(s, live),
         trace_index: Some(trace_index),
         trace_page: None,
+        capture: None,
     })
     .await
 }

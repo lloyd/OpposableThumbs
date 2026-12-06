@@ -157,6 +157,10 @@ async fn start(state: SessionState) -> (SocketAddr, Seen) {
         connect,
         trace_index: Some(Arc::new(|| Ok("main  9 events".to_string()))),
         trace_page: None,
+        capture: Some(Arc::new(|msg| match msg["capture"].as_str() {
+            Some("club") => Ok("kept 1 exchange".into()),
+            _ => Err("no such capture".into()),
+        })),
     };
     tokio::spawn(serve_on(listener, opts));
     (addr, seen)
@@ -378,4 +382,29 @@ async fn sessions_and_traces_pages() {
         .await
         .unwrap();
     assert_eq!(trace.status(), 404);
+}
+
+#[tokio::test]
+async fn captures_come_only_from_an_extension() {
+    let (addr, _) = start(SessionState::Idle).await;
+    let send = |origin: Option<&'static str>, body: &'static str| async move {
+        let mut req = reqwest::Client::new()
+            .post(format!("http://{addr}/capture"))
+            .body(body);
+        if let Some(o) = origin {
+            req = req.header("Origin", o);
+        }
+        let r = req.send().await.unwrap();
+        (r.status().as_u16(), r.text().await.unwrap())
+    };
+    let put = r#"{"type": "capture.put", "capture": "club", "exchange": {}}"#;
+    let ext = Some("chrome-extension://abcdefghijklmnop");
+    assert_eq!(send(ext, put).await, (200, "kept 1 exchange".into()));
+    assert_eq!(send(Some("https://evil.example"), put).await.0, 403);
+    assert_eq!(send(None, put).await.0, 403);
+    assert_eq!(send(ext, r#"{"type": "say"}"#).await.0, 400);
+    assert_eq!(
+        send(ext, r#"{"type": "capture.put", "capture": "x"}"#).await,
+        (400, "no such capture".into())
+    );
 }
