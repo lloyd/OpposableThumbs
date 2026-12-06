@@ -459,11 +459,12 @@ impl Store {
         let name = &put.capture;
         if name.is_empty()
             || name.len() > 64
-            || !name
-                .chars()
-                .all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-')
+            || !name.chars().all(|c| c.is_ascii_alphanumeric() || c == '_')
         {
-            return Err("a capture's name is letters, digits, _ and -, up to 64".into());
+            return Err(
+                "a capture's name is letters, digits and _, up to 64, since it names the adapter"
+                    .into(),
+            );
         }
         let mut ex = put.exchange;
         if !ex.url.starts_with("https://") && !ex.url.starts_with("http://") {
@@ -492,6 +493,18 @@ impl Store {
         let line = serde_json::to_string(&ex).map_err(|e| e.to_string())?;
         writeln!(f, "{line}").map_err(|e| format!("{}: {e}", path.display()))?;
         Ok(taken)
+    }
+
+    /// Like [`Store::put`], with the secrets moved into `vault` under the
+    /// capture's name, which the adapter built from it takes.  Returns how
+    /// many it moved.
+    pub fn put_into(&self, put: Put, vault: &dyn crate::auth::Vault) -> Result<usize, String> {
+        let name = put.capture.clone();
+        let taken = self.put(put)?;
+        for (k, v) in &taken {
+            vault.set(&name, k, v)?;
+        }
+        Ok(taken.len())
     }
 
     /// Every exchange in a capture, in the order they arrived.

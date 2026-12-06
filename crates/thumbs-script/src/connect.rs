@@ -13,6 +13,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value as Json, json};
 
 use crate::HostFns;
+use crate::auth::Auth;
 
 /// Redirects one request may follow.
 const MAX_REDIRECTS: usize = 5;
@@ -99,6 +100,12 @@ pub enum Event {
         level: String,
         msg: String,
     },
+    /// The harness logged in for the script: never a body, only how it went.
+    Auth {
+        what: String,
+        status: u16,
+        ms: u64,
+    },
 }
 
 pub type Sink = Arc<dyn Fn(Event) + Send + Sync>;
@@ -115,6 +122,8 @@ pub struct Connect {
     pub sink: Sink,
     /// Values that must never reach a script, a trace or a fixture.
     pub secrets: Vec<String>,
+    /// Logging in and carrying the token, when the manifest says how.
+    pub auth: Option<Arc<Auth>>,
 }
 
 impl Connect {
@@ -130,11 +139,65 @@ impl Connect {
             }),
             sink: Arc::new(|_| {}),
             secrets: Vec::new(),
+            auth: None,
         }
     }
 
+    /// Hides the configured secrets and everything the vault holds for
+    /// this adapter, the token in use included.
     fn redact(&self, text: &str) -> String {
-        redact(text, &self.secrets)
+        match &self.auth {
+            None => redact(text, &self.secrets),
+            Some(a) => {
+                let mut all = self.secrets.clone();
+                all.extend(a.vault.values(&a.adapter));
+                all.extend(a.token());
+                // Longest first, so a value inside another is not left half shown.
+                all.sort_by_key(|s| std::cmp::Reverse(s.len()));
+                redact(text, &all)
+            }
+        }
+    }
+
+    /// Logs in unless someone already replaced `stale`, the token that failed.
+    async fn login(&self, a: &Auth, stale: Option<&str>) -> Result<String, String> {
+        let _one = a.gate.lock().await;
+        if let Some(t) = a.token()
+            && Some(t.as_str()) != stale
+        {
+            return Ok(t);
+        }
+        let req = a.login_request()?;
+        let url = self
+            .allowed(&req.url)
+            .map_err(|why| format!("login: {why}"))?;
+        let started = Instant::now();
+        let resp = self
+            .net
+            .send(&req)
+            .await
+            .map_err(|e| format!("login: {}", self.redact(&e)))?;
+        (self.sink)(Event::Auth {
+            what: format!(
+                "login {} {}{}",
+                req.method,
+                url.host_str().unwrap_or(""),
+                url.path()
+            ),
+            status: resp.status,
+            ms: started.elapsed().as_millis() as u64,
+        });
+        if resp.status >= 400 {
+            return Err(format!(
+                "login failed with {}: check the account still works in a browser, then teach the site again",
+                resp.status
+            ));
+        }
+        let token = a
+            .token_from(&resp)
+            .ok_or("login answered, but not with a token where the manifest says")?;
+        a.keep(token.clone())?;
+        Ok(token)
     }
 
     fn allowed(&self, url: &str) -> Result<Url, String> {
@@ -169,7 +232,12 @@ impl Connect {
                 other => Some(other.to_string()),
             },
         };
-        for _ in 0..=MAX_REDIRECTS {
+        let mut hops = 0;
+        let mut renewed = false;
+        loop {
+            if hops > MAX_REDIRECTS {
+                return Err(format!("http.send: more than {MAX_REDIRECTS} redirects"));
+            }
             let url = match self.allowed(&req.url) {
                 Ok(u) => u,
                 Err(why) => {
@@ -181,12 +249,41 @@ impl Connect {
                     return Err(format!("http.send: {why}"));
                 }
             };
+            // The token goes on the wire, never into `req`, which the script built.
+            let mut wire = req.clone();
+            let mut token = None;
+            if let Some(a) = &self.auth {
+                let t = match a.token() {
+                    Some(t) => t,
+                    None => self
+                        .login(a, None)
+                        .await
+                        .map_err(|e| format!("http.send: {e}"))?,
+                };
+                a.apply(&mut wire, &t);
+                token = Some(t);
+            }
             let started = Instant::now();
             let resp = self
                 .net
-                .send(&req)
+                .send(&wire)
                 .await
                 .map_err(|e| format!("http.send: {}", self.redact(&e)))?;
+            if let Some(a) = &self.auth
+                && !renewed
+                && a.recipe.renew.contains(&resp.status)
+            {
+                (self.sink)(Event::Auth {
+                    what: "token expired".into(),
+                    status: resp.status,
+                    ms: started.elapsed().as_millis() as u64,
+                });
+                self.login(a, token.as_deref())
+                    .await
+                    .map_err(|e| format!("http.send: {e}"))?;
+                renewed = true;
+                continue;
+            }
             let body = self.redact(&resp.body);
             (self.sink)(Event::Http {
                 method: req.method.clone(),
@@ -217,6 +314,7 @@ impl Connect {
                     req.body = None;
                 }
                 req.url = next.to_string();
+                hops += 1;
                 continue;
             }
             let mut headers = serde_json::Map::new();
@@ -228,7 +326,6 @@ impl Connect {
             }
             return Ok(json!({"status": resp.status, "headers": headers, "body": body}));
         }
-        Err(format!("http.send: more than {MAX_REDIRECTS} redirects"))
     }
 }
 

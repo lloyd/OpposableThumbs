@@ -10,6 +10,7 @@ use thumbs_core::search::{LexicalSearcher, SearchRequest, Searcher};
 use thumbs_core::{Host, Tool, ToolCx, ToolResult};
 use thumbs_proto::{BlobRef, EventKind, Seq, SessionId, SessionInfo, ToolSource, ToolSpec};
 use thumbs_script::adapter::Adapter;
+use thumbs_script::auth::MemVault;
 use thumbs_script::connect::{HttpRequest, HttpResponse};
 use thumbs_script::fake::{FakeNet, Fixture};
 use thumbs_script::tool::{Adapters, saved, tools};
@@ -57,7 +58,9 @@ fn dir() -> PathBuf {
 }
 
 async fn adapters() -> Adapters {
-    let a = Adapter::load(&dir(), net()).await.unwrap();
+    let a = Adapter::load(&dir(), net(), Arc::new(MemVault::default()))
+        .await
+        .unwrap();
     Arc::new([(a.spec.name.clone(), Arc::new(a))].into_iter().collect())
 }
 
@@ -295,7 +298,42 @@ async fn a_bad_manifest_is_refused() {
         ("return {name = 'x', hosts = {}, tools = {t = {}}}", "t.lua"),
     ] {
         std::fs::write(d.path().join("adapter.lua"), src).unwrap();
-        let e = Adapter::load(d.path(), net()).await.err().unwrap();
+        let e = Adapter::load(d.path(), net(), Arc::new(MemVault::default()))
+            .await
+            .err()
+            .unwrap();
         assert!(e.contains(why), "{src}: {e}");
     }
+}
+
+#[tokio::test]
+async fn a_manifest_says_how_to_log_in() {
+    let d = tempfile::tempdir().unwrap();
+    std::fs::write(
+        d.path().join("adapter.lua"),
+        r#"return {
+          name = "club", hosts = {"app.example.com"},
+          auth = {
+            login = {url = "https://app.example.com/session",
+                     headers = {["Content-Type"] = "application/x-www-form-urlencoded"},
+                     body = "username={{cred:email}}&password={{cred:password}}"},
+            token = {cookie = "sid"},
+            renew = {401, 403},
+          },
+        }"#,
+    )
+    .unwrap();
+    let vault = Arc::new(MemVault::default());
+    use thumbs_script::auth::Vault;
+    vault.set("club", "cred:email", "a+b@example.com").unwrap();
+    vault.set("club", "cred:password", "p&ss word").unwrap();
+    let a = Adapter::load(d.path(), net(), vault).await.unwrap();
+    let auth = a.connect.auth.as_ref().expect("auth from the manifest");
+    assert_eq!(auth.recipe.renew, [401, 403]);
+    let req = auth.login_request().unwrap();
+    assert_eq!(req.method, "POST");
+    assert_eq!(
+        req.body.as_deref(),
+        Some("username=a%2Bb%40example.com&password=p%26ss%20word")
+    );
 }

@@ -5,6 +5,7 @@
 //! harness enforces the budget around the VM's own fuel and memory limits.
 
 pub mod adapter;
+pub mod auth;
 pub mod capture;
 pub mod connect;
 pub mod fake;
