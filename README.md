@@ -43,7 +43,7 @@ Each rule must always hold.  Changing one is an amendment, and Lloyd rules on am
 
 ### Shape
 
-1. **The harness is Rust; extensions are Lua.**  Engine, tools, UIs and the gate are Rust, in one Cargo workspace.  Three things can be in other languages, and none is ever part of the harness.  Extensions (adapters and the tools built on them) are Lua, live in `adapters/` and run only on Lantern (rules 27 to 29).  A benchmark adapter in the benchmark's own language (Terminal-Bench's harness is Python) lives in `bench/`, outside the workspace, and drives `thumbs` through the CLI.  A UI in another language (a Swift shell for the Mac app) lives outside this repo and speaks the protocol.  Why: one language to build, test and read, and test glue never leaks into the core.
+1. **The harness is Rust; extensions are Lua.**  Engine, tools, UIs and the gate are Rust, in one Cargo workspace.  Four things can be in other languages, and none is ever part of the harness.  Extensions (adapters and the tools built on them) are Lua, live in `adapters/` and run only on Lantern (rules 27 to 29).  The Chrome extension that shows the node a site's traffic is JavaScript and HTML, since a browser runs nothing else, and lives in `extension/`.  A benchmark adapter in the benchmark's own language (Terminal-Bench's harness is Python) lives in `bench/`, outside the workspace, and drives `thumbs` through the CLI.  A UI in another language (a Swift shell for the Mac app) lives outside this repo and speaks the protocol.  Why: one language to build, test and read, and test glue never leaks into the core.
 2. **Tiny.**  The engine crate, `thumbs-core`, stays under 5,000 lines with tests excluded.  A feature that doesn't fit goes in a crate of its own, or nowhere.  Why: we can only trust an experiment on a harness we can read.
 3. **The engine never knows who's watching.**  No engine crate depends on a UI, and a UI depends on `thumbs-proto` and nothing else from the engine.  An in-process UI sends the same messages over a channel.  Why: to the node, a Mac app, a voice loop and a bench runner are the same kind of thing.
 4. **One protocol, many clients.**  Any number of clients can attach to a session at once.  They all see the same events in the same order, and any of them can send input.  A client can ask for a filtered stream, such as only messages and questions for a voice loop or a watch.  Why: a session today has a user on a laptop, the same user on a phone and an agent watching, all at once.
@@ -80,7 +80,7 @@ Each rule must always hold.  Changing one is an amendment, and Lloyd rules on am
 23. **Commit messages are in Lloyd's voice.**  `[area] lowercase imperative` titles (`[SOW <id>]` counts as the area), no em dashes, no agent attribution.  Why: one voice for everything someone reads.
 24. **Numbers come with the command that made them,** in this README, SOWs and commits.  Why: a claim about a harness is a measurement.
 25. **A new dependency says in its commit why it's worth carrying.**  Why: rule 2 is easier to keep one crate at a time.
-26. **The gate runs before every commit.**  `cargo xtask check` runs format, clippy with warnings as errors, tests, the line budget (rule 2), non-Rust code outside `bench/` and non-Lua code in `adapters/` (rule 1), stray docs (rule 20), TODOs (rule 21) and the commit title (rule 23).  A Claude Code hook in `.claude/settings.json` runs it, so no session can skip it.  Why: a rule an agent can break without noticing is a wish.
+26. **The gate runs before every commit.**  `cargo xtask check` runs format, clippy with warnings as errors, tests, the line budget (rule 2), non-Rust code outside `bench/`, except Lua in `adapters/` and JavaScript and HTML in `extension/` (rule 1), stray docs (rule 20), TODOs (rule 21) and the commit title (rule 23).  A Claude Code hook in `.claude/settings.json` runs it, so no session can skip it.  Why: a rule an agent can break without noticing is a wish.
 
 ### Extensions
 
@@ -101,9 +101,9 @@ The first version is on master: a node with sessions, inboxes and a live registr
 | `thumbs-model` | Streaming clients for OpenAI-compatible servers and the Anthropic Messages API |
 | `thumbs-tools` | read, write, edit, bash, grep, find, ls (Pi's set, in pure Rust), the edit designs (`edit_lines`, `edit_anchor`, `apply_patch`), the agent tools and `tool_put` |
 | `thumbs-mcp` | MCP servers as tools, over stdio or streamable HTTP |
-| `thumbs-script` | Lua extensions on Lantern: a thread per run, a scheduler that turns host yields into async host calls, `parallel` and `deadline`, JSON across the boundary, and budgets for fuel, wall time, memory and requests.  `Connect` is an adapter's host functions (`http.send`, `sleep`, `now`, `kv`, `log`) behind its manifest's hosts, with secrets redacted and every step an event.  `FakeNet` answers from fixtures, `Recorder` makes them, and `replay` delivers replies in a recorded run's order |
+| `thumbs-script` | Lua extensions on Lantern: a thread per run, a scheduler that turns host yields into async host calls, `parallel` and `deadline`, JSON across the boundary, and budgets for fuel, wall time, memory and requests.  `Connect` is an adapter's host functions (`http.send`, `sleep`, `now`, `kv`, `log`) behind its manifest's hosts, with secrets redacted and every step an event.  `FakeNet` answers from fixtures, `Recorder` makes them, and `replay` delivers replies in a recorded run's order.  `capture` cleans what the teaching extension sends |
 | `thumbs-trace` | Reading, searching and analysing traces, the HTML pages and the `trace_*` tools the agent uses on itself |
-| `thumbs-web` | The node's HTTP endpoint: the WebSocket transport and a live web UI with no JavaScript |
+| `thumbs-web` | The node's HTTP endpoint: the WebSocket transport, a live web UI with no JavaScript, and `/capture` for the teaching extension |
 | `thumbs-tui` | The terminal client |
 | `thumbs-mac` | The Mac app (egui), and the bundler that builds `OpposableThumbs.app` |
 | `thumbs` | The binary: `node`, `run`, `attach`, `tools`, `trace`, `mcp`, `replay` |
@@ -223,6 +223,12 @@ return {
 ```
 
 Operations and saved tools are registry tools named `<adapter>_<name>`, with the manifest's hosts as their domains, so `tool_search` finds them like any other.  `run {connection, source, args}` runs a script the model writes against any loaded adapter, and `tools.put` with the source `{"type": "script", "adapter": "demo", "source": "..."}` saves one as a tool.  Each request, store write and log line is a `script.step` event under the call, with bodies in blobs, and the last step says what the run used.  `thumbs tools` lists them all.
+
+### Teaching it a site
+
+`extension/` is a Chrome extension that shows a node a site's API.  Load it unpacked (`chrome://extensions`, developer mode, "Load unpacked"), open the site, and press Start in its popup with a capture name and the node's address (`http://127.0.0.1:7878` by default).  Then sign in fresh and use the site as usual.  It attaches Chrome's debugger to that tab alone, so Chrome shows a bar saying so, and closing the bar ends the capture.
+
+It sends each fetch, XHR and form post, with its response, to the node's `/capture` as a `capture.put`.  The node takes these only over loopback and only from an extension's origin, so a page in another tab can't feed it.  It takes every secret out before it stores anything (rule 28): a login's email and password become `{{cred:email}}` and `{{cred:password}}`, and auth headers, cookies, tokens in bodies and queries, and anything shaped like a JWT become `{{secret:NAME}}`, named for where the value first appeared.  The node then drops each value.  Browser boilerplate headers are dropped too.  What's left goes to `~/.thumbs/captures/<name>.jsonl`, one exchange a line.  Captures of real accounts stay out of the tree (rule 19).
 
 ### Traces
 

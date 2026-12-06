@@ -70,6 +70,8 @@ pub struct Settings {
     pub trace_dir: PathBuf,
     /// Adapter dirs: each subdir of each holds one adapter (rule 27).
     pub adapters: Vec<PathBuf>,
+    /// Where the teaching extension's captures go, cleaned.
+    pub captures: PathBuf,
 }
 
 fn home() -> PathBuf {
@@ -232,6 +234,7 @@ pub fn resolve(
         mcp,
         trace_dir,
         adapters,
+        captures: home().join(".thumbs/captures"),
     })
 }
 
