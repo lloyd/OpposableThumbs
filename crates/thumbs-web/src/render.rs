@@ -654,6 +654,9 @@ impl Transcript {
                 url(session),
                 esc(name)
             ),
+            EventKind::SessionClosed { reason } => {
+                format!("<div class=meta>session closed: {}</div>\n", esc(reason))
+            }
             EventKind::Error { message } => error_fragment(message),
             EventKind::ScriptStep { what, text, .. } => {
                 format!("<div class=meta>{} · {}</div>\n", esc(what), esc(text))

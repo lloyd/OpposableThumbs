@@ -38,6 +38,8 @@ pub struct SessionConfig {
     pub end_after_write: bool,
     pub verify: Verify,
     pub max_steps: u32,
+    /// What the session may spend over its whole life; a subagent's cap.
+    pub budget: Budget,
     /// A tool still running after this long hands the model a job handle and
     /// finishes in the background (rule 12).
     pub job_after_ms: u64,
@@ -61,6 +63,7 @@ impl Default for SessionConfig {
             end_after_write: false,
             verify: Verify::default(),
             max_steps: 50,
+            budget: Budget::default(),
             job_after_ms: 120_000,
             tool_output_limit: 50_000,
         }
@@ -209,6 +212,22 @@ impl Default for Guards {
             retry_fail_stop: 0,
         }
     }
+}
+
+/// What a session may spend over its life, each part unlimited when unset.
+/// Running out ends the turn with `budget: <part>`, and a session that has
+/// run out closes once its last reply has gone to its parent.
+#[derive(Serialize, Deserialize, Clone, Debug, Default, PartialEq)]
+#[serde(default)]
+pub struct Budget {
+    /// Turns, so `turns = 1` is a subagent that replies once and is gone.
+    pub turns: Option<u32>,
+    /// Model calls.
+    pub steps: Option<u32>,
+    /// Prompt and completion tokens together.
+    pub tokens: Option<u64>,
+    /// Wall time from when the session opened; fractions are fine.
+    pub minutes: Option<f64>,
 }
 
 /// The harness's own test run, apart from anything the model runs.  After

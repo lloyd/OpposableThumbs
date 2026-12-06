@@ -30,7 +30,7 @@ pub mod truncate;
 #[cfg(test)]
 mod testing;
 
-pub use agent::{AgentList, AgentSend, AgentSpawn, ToolPut};
+pub use agent::{AgentList, AgentSend, AgentSpawn, AgentStop, ToolPut};
 pub use bash::Bash;
 pub use command::CommandTool;
 pub use edit::Edit;
@@ -85,12 +85,14 @@ pub fn readonly_tools() -> Vec<Arc<dyn Tool>> {
     vec![Arc::new(Grep), Arc::new(Find), Arc::new(Ls)]
 }
 
-/// Subagents and live tool edits: agent_spawn, agent_list, agent_send and tool_put.
+/// Subagents and live tool edits: agent_spawn, agent_list, agent_send,
+/// agent_stop and tool_put.
 pub fn agent_tools() -> Vec<Arc<dyn Tool>> {
     vec![
         Arc::new(AgentSpawn),
         Arc::new(AgentList),
         Arc::new(AgentSend),
+        Arc::new(AgentStop),
         Arc::new(ToolPut),
     ]
 }
@@ -241,9 +243,15 @@ mod tests {
         assert_eq!(names(readonly_tools()), ["grep", "find", "ls"]);
         assert_eq!(
             names(agent_tools()),
-            ["agent_spawn", "agent_list", "agent_send", "tool_put"]
+            [
+                "agent_spawn",
+                "agent_list",
+                "agent_send",
+                "agent_stop",
+                "tool_put"
+            ]
         );
-        assert_eq!(all().len(), 11);
+        assert_eq!(all().len(), 12);
     }
 
     #[test]

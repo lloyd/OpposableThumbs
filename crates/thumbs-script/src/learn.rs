@@ -64,6 +64,13 @@ fn word(s: &str) -> bool {
     !s.is_empty() && s.len() <= 64 && s.chars().all(|c| c.is_ascii_alphanumeric() || c == '_')
 }
 
+/// What a builder may spend before it stops and closes: a few turns, so it
+/// can answer a question from its parent, then it's done (rule 29's
+/// budgets, for an agent).
+fn builder_budget() -> Json {
+    json!({"turns": 3, "steps": 120, "tokens": 4_000_000, "minutes": 30})
+}
+
 /// What the builder is told.  The capture and the goal go at the end.
 const TASK: &str = r#"You build an adapter: Lua that answers questions from a site's private JSON API, learned from a browser session someone captured.
 
@@ -129,8 +136,10 @@ impl Tool for LearnTool {
             }
         };
         let task = format!("{TASK}\nThe capture is {capture} ({n} exchanges). The goal: {goal}\n");
-        let tools =
-            json!({"tools": {"start": ["capture_read", "adapter_write", "adapter_test", "run"]}});
+        let tools = json!({
+            "tools": {"start": ["capture_read", "adapter_write", "adapter_test", "run"]},
+            "budget": builder_budget(),
+        });
         match cx
             .host
             .spawn_agent(
