@@ -161,6 +161,7 @@ async fn start(state: SessionState) -> (SocketAddr, Seen) {
             Some("club") => Ok("kept 1 exchange".into()),
             _ => Err("no such capture".into()),
         })),
+        site: None,
     };
     tokio::spawn(serve_on(listener, opts));
     (addr, seen)

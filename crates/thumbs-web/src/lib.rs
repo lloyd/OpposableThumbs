@@ -38,12 +38,22 @@ pub type TracePage = Arc<dyn Fn(&str) -> anyhow::Result<String> + Send + Sync>;
 /// line for the extension to show.
 pub type CaptureSink = Arc<dyn Fn(serde_json::Value) -> Result<String, String> + Send + Sync>;
 
+/// A site served under `/site/`, for teaching and testing on loopback: it
+/// takes the method, the path from `/site` with its query, the headers and
+/// the body, and gives back a status, headers and a body.
+pub type SiteHandler = Arc<
+    dyn Fn(&str, &str, Vec<(String, String)>, String) -> (u16, Vec<(String, String)>, String)
+        + Send
+        + Sync,
+>;
+
 pub struct WebOptions {
     pub listen: SocketAddr,
     pub connect: Connect,
     pub trace_index: Option<TraceIndex>,
     pub trace_page: Option<TracePage>,
     pub capture: Option<CaptureSink>,
+    pub site: Option<SiteHandler>,
 }
 
 /// Binds `opts.listen` and serves until the process ends.
@@ -65,6 +75,7 @@ struct App {
     trace_index: Option<TraceIndex>,
     trace_page: Option<TracePage>,
     capture: Option<CaptureSink>,
+    site: Option<SiteHandler>,
 }
 
 fn router(opts: WebOptions) -> Router {
@@ -73,6 +84,7 @@ fn router(opts: WebOptions) -> Router {
         trace_index: opts.trace_index,
         trace_page: opts.trace_page,
         capture: opts.capture,
+        site: opts.site,
     };
     Router::new()
         .route("/ws", get(ws))
@@ -86,6 +98,7 @@ fn router(opts: WebOptions) -> Router {
         .route("/traces", get(traces))
         .route("/trace/{session}", get(trace))
         .route("/capture", post(capture))
+        .route("/site/{*rest}", axum::routing::any(site))
         .with_state(app)
 }
 
@@ -152,6 +165,49 @@ async fn capture(
         Ok(Err(e)) => (StatusCode::BAD_REQUEST, e).into_response(),
         Err(e) => (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()).into_response(),
     }
+}
+
+async fn site(State(app): State<App>, req: axum::extract::Request) -> Response {
+    let Some(handler) = app.site else {
+        return (
+            StatusCode::NOT_FOUND,
+            "no test site; start the node with --test-site\n",
+        )
+            .into_response();
+    };
+    let method = req.method().to_string();
+    let uri = req.uri();
+    let path = uri.path().strip_prefix("/site").unwrap_or("/").to_string();
+    let path = match uri.query() {
+        Some(q) => format!("{path}?{q}"),
+        None => path,
+    };
+    let headers = req
+        .headers()
+        .iter()
+        .map(|(k, v)| {
+            (
+                k.to_string(),
+                String::from_utf8_lossy(v.as_bytes()).into_owned(),
+            )
+        })
+        .collect();
+    let body = match axum::body::to_bytes(req.into_body(), 1 << 20).await {
+        Ok(b) => String::from_utf8_lossy(&b).into_owned(),
+        Err(_) => return (StatusCode::PAYLOAD_TOO_LARGE, "").into_response(),
+    };
+    let (status, headers, body) = handler(&method, &path, headers, body);
+    let mut resp = Response::new(Body::from(body));
+    *resp.status_mut() = StatusCode::from_u16(status).unwrap_or(StatusCode::INTERNAL_SERVER_ERROR);
+    for (k, v) in headers {
+        if let (Ok(k), Ok(v)) = (
+            header::HeaderName::try_from(k),
+            header::HeaderValue::try_from(v),
+        ) {
+            resp.headers_mut().append(k, v);
+        }
+    }
+    resp
 }
 
 async fn ws(State(app): State<App>, upgrade: WebSocketUpgrade) -> Response {
