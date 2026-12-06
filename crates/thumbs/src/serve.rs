@@ -10,7 +10,7 @@ use anyhow::Context;
 use clap::Args;
 use thumbs_core::Node;
 use thumbs_proto::{ClientMsg, ServerMsg, SessionState, to_line};
-use thumbs_web::{Connect, TraceIndex, TracePage, WebOptions};
+use thumbs_web::{CaptureSink, Connect, TraceIndex, TracePage, WebOptions};
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::net::TcpListener;
 use tokio::sync::mpsc;
@@ -50,8 +50,9 @@ pub async fn node(cf: &ConfigFlags, a: NodeArgs) -> anyhow::Result<()> {
         .with_context(|| format!("can't listen on {}", a.listen))?;
     let addr = listener.local_addr()?;
     println!(
-        "thumbs node on http://{addr}/ (WebSocket ws://{addr}/ws), traces in {}",
-        settings.trace_dir.display()
+        "thumbs node on http://{addr}/ (WebSocket ws://{addr}/ws), traces in {}, captures in {}",
+        settings.trace_dir.display(),
+        settings.captures.display()
     );
     let connect: Connect = {
         let node = node.clone();
@@ -64,6 +65,15 @@ pub async fn node(cf: &ConfigFlags, a: NodeArgs) -> anyhow::Result<()> {
     let dir = settings.trace_dir.clone();
     let trace_page: TracePage =
         Arc::new(move |s| thumbs_trace::render_session_html_with(&dir, s, &link));
+    let store = Arc::new(thumbs_script::capture::Store::new(&settings.captures));
+    let capture: CaptureSink = Arc::new(move |msg| {
+        let put: thumbs_script::capture::Put =
+            serde_json::from_value(msg).map_err(|e| format!("bad capture.put: {e}"))?;
+        let line = format!("{} {}", put.exchange.method, put.exchange.url);
+        // The values are dropped here until the keychain holds them.
+        let taken = store.put(put)?;
+        Ok(format!("kept {line}, {} secrets taken out", taken.len()))
+    });
     thumbs_web::serve_on(
         listener,
         WebOptions {
@@ -71,6 +81,7 @@ pub async fn node(cf: &ConfigFlags, a: NodeArgs) -> anyhow::Result<()> {
             connect,
             trace_index: Some(trace_index),
             trace_page: Some(trace_page),
+            capture: Some(capture),
         },
     )
     .await
