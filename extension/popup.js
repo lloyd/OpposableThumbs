@@ -22,7 +22,7 @@ async function init() {
   const saved = await chrome.storage.local.get("node");
   if (saved.node) $("node").value = saved.node;
   try {
-    $("capture").value = new URL(tab.url).hostname.replace(/[^A-Za-z0-9_-]/g, "_");
+    $("capture").value = new URL(tab.url).hostname.replace(/[^A-Za-z0-9_]/g, "_");
   } catch (_) {
     $("capture").value = "capture";
   }

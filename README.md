@@ -222,13 +222,28 @@ return {
 }
 ```
 
+A manifest can say how to log in, and the harness does it for every script (rule 28):
+
+```lua
+auth = {
+  login = {url = "https://app.example.com/api/login",        -- POST unless method says otherwise
+           headers = {["Content-Type"] = "application/json"},
+           body = '{"email": "{{cred:email}}", "password": "{{cred:password}}"}'},
+  token = {json = "auth.access_token"},   -- or {cookie = "sid"}, or {header = "X-Token"}
+  send = {header = "Authorization", prefix = "Bearer "},     -- the default for a token that isn't a cookie
+  renew = {401},                          -- statuses that mean log in again; the default
+}
+```
+
+The placeholders are filled from the vault, escaped for the body's type, and only in the login: a script that writes `{{cred:password}}` sends exactly that.  The harness logs in when it has no token, adds it to each request to the adapter's hosts, and on a `renew` status logs in once more and retries, so the script never sees a 401.  Parallel branches that all fail log in once between them.  The token is kept in the vault, and every vault value for the adapter is redacted from what a script, a trace or a fixture sees.  A login is an `auth` step in the trace, with its status and no body.
+
 Operations and saved tools are registry tools named `<adapter>_<name>`, with the manifest's hosts as their domains, so `tool_search` finds them like any other.  `run {connection, source, args}` runs a script the model writes against any loaded adapter, and `tools.put` with the source `{"type": "script", "adapter": "demo", "source": "..."}` saves one as a tool.  Each request, store write and log line is a `script.step` event under the call, with bodies in blobs, and the last step says what the run used.  `thumbs tools` lists them all.
 
 ### Teaching it a site
 
 `extension/` is a Chrome extension that shows a node a site's API.  Load it unpacked (`chrome://extensions`, developer mode, "Load unpacked"), open the site, and press Start in its popup with a capture name and the node's address (`http://127.0.0.1:7878` by default).  Then sign in fresh and use the site as usual.  It attaches Chrome's debugger to that tab alone, so Chrome shows a bar saying so, and closing the bar ends the capture.
 
-It sends each fetch, XHR and form post, with its response, to the node's `/capture` as a `capture.put`.  The node takes these only over loopback and only from an extension's origin, so a page in another tab can't feed it.  It takes every secret out before it stores anything (rule 28): a login's email and password become `{{cred:email}}` and `{{cred:password}}`, and auth headers, cookies, tokens in bodies and queries, and anything shaped like a JWT become `{{secret:NAME}}`, named for where the value first appeared.  The node then drops each value.  Browser boilerplate headers are dropped too.  What's left goes to `~/.thumbs/captures/<name>.jsonl`, one exchange a line.  Captures of real accounts stay out of the tree (rule 19).
+It sends each fetch, XHR and form post, with its response, to the node's `/capture` as a `capture.put`.  The node takes these only over loopback and only from an extension's origin, so a page in another tab can't feed it.  It takes every secret out before it stores anything (rule 28): a login's email and password become `{{cred:email}}` and `{{cred:password}}`, and auth headers, cookies, tokens in bodies and queries, and anything shaped like a JWT become `{{secret:NAME}}`, named for where the value first appeared.  The values go to the vault, under the capture's name: the macOS keychain, or `~/.thumbs/vault.json`, readable only by its owner, where there's no keychain.  Browser boilerplate headers are dropped too.  What's left goes to `~/.thumbs/captures/<name>.jsonl`, one exchange a line.  Captures of real accounts stay out of the tree (rule 19).
 
 ### Traces
 

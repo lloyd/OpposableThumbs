@@ -251,6 +251,7 @@ fn step(cx: &ToolCx, e: Event) {
         Event::Denied { method, url, why } => ("denied", format!("{method} {url}: {why}"), None),
         Event::Kv { op, key } => ("kv", format!("{op} {key}"), None),
         Event::Log { level, msg } => ("log", format!("[{level}] {msg}"), None),
+        Event::Auth { what, status, ms } => ("auth", format!("{what} -> {status}  {ms}ms"), None),
     };
     let body = body.map(|b| cx.host.put_blob(b.as_bytes()));
     let text: String = text.chars().take(LINE).collect();

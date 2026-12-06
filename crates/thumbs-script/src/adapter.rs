@@ -18,6 +18,7 @@ use serde_json::{Value as Json, json};
 use async_trait::async_trait;
 use tokio_util::sync::CancellationToken;
 
+use crate::auth::{Auth, Recipe, Vault};
 use crate::connect::{Connect, Manifest, Net};
 use crate::{Budget, HostFns};
 
@@ -44,6 +45,9 @@ pub struct Spec {
     pub operations: BTreeMap<String, Operation>,
     #[serde(default)]
     pub tools: BTreeMap<String, ToolMeta>,
+    /// How the harness logs in for the adapter's scripts.
+    #[serde(default)]
+    pub auth: Option<Recipe>,
 }
 
 /// One HTTP call.  `{name}` in the path takes the input of that name, and
@@ -60,9 +64,25 @@ pub struct Operation {
 }
 
 /// A list, where Lua's empty table `{}` counts as an empty one.
-fn list<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Vec<String>, D::Error> {
+pub(crate) fn list<'de, D, T>(d: D) -> Result<Vec<T>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+    T: serde::de::DeserializeOwned,
+{
     match Json::deserialize(d)? {
         Json::Object(m) if m.is_empty() => Ok(Vec::new()),
+        v => serde_json::from_value(v).map_err(serde::de::Error::custom),
+    }
+}
+
+/// A map, where an empty table marked as an array counts as an empty one.
+pub(crate) fn map<'de, D, T>(d: D) -> Result<BTreeMap<String, T>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+    T: serde::de::DeserializeOwned,
+{
+    match Json::deserialize(d)? {
+        Json::Array(a) if a.is_empty() => Ok(BTreeMap::new()),
         v => serde_json::from_value(v).map_err(serde::de::Error::custom),
     }
 }
@@ -89,7 +109,11 @@ pub struct Adapter {
 
 impl Adapter {
     /// Reads `dir`, evaluating `adapter.lua` with no host functions.
-    pub async fn load(dir: &Path, net: Arc<dyn Net>) -> Result<Adapter, String> {
+    pub async fn load(
+        dir: &Path,
+        net: Arc<dyn Net>,
+        vault: Arc<dyn Vault>,
+    ) -> Result<Adapter, String> {
         let manifest = std::fs::read_to_string(dir.join("adapter.lua"))
             .map_err(|e| format!("{}: {e}", dir.join("adapter.lua").display()))?;
         let value = crate::run(
@@ -122,13 +146,16 @@ impl Adapter {
                 std::fs::read_to_string(&path).map_err(|e| format!("{}: {e}", path.display()))?;
             sources.insert(name.clone(), src);
         }
-        let connect = Connect::new(
+        let mut connect = Connect::new(
             Manifest {
                 name: spec.name.clone(),
                 hosts: spec.hosts.clone(),
             },
             net,
         );
+        if let Some(recipe) = &spec.auth {
+            connect.auth = Some(Arc::new(Auth::new(&spec.name, recipe.clone(), vault)));
+        }
         Ok(Adapter {
             spec,
             sources,

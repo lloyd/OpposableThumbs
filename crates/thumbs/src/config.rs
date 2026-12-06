@@ -72,6 +72,8 @@ pub struct Settings {
     pub adapters: Vec<PathBuf>,
     /// Where the teaching extension's captures go, cleaned.
     pub captures: PathBuf,
+    /// Home, where the vault lives when there's no keychain.
+    pub home: PathBuf,
 }
 
 fn home() -> PathBuf {
@@ -235,6 +237,7 @@ pub fn resolve(
         trace_dir,
         adapters,
         captures: home().join(".thumbs/captures"),
+        home: home(),
     })
 }
 

@@ -73,6 +73,16 @@ pub async fn node(s: &Settings, cwd: PathBuf, main: bool) -> anyhow::Result<Arc<
     Ok(node)
 }
 
+/// Where adapters' secrets live: the keychain on macOS, else a file only
+/// the user can read.  One per process, so writes don't race.
+pub fn vault(s: &Settings) -> Arc<dyn thumbs_script::auth::Vault> {
+    static VAULT: std::sync::OnceLock<Arc<dyn thumbs_script::auth::Vault>> =
+        std::sync::OnceLock::new();
+    VAULT
+        .get_or_init(|| thumbs_script::auth::default_vault(&s.home))
+        .clone()
+}
+
 /// Every adapter under the configured dirs, none for Pi's baseline.  One that won't load is
 /// reported and skipped, like a bad MCP server.  A name seen twice keeps
 /// the first.
@@ -99,7 +109,7 @@ pub async fn adapters(s: &Settings) -> thumbs_script::tool::Adapters {
             .collect();
         dirs.sort();
         for d in dirs {
-            match thumbs_script::adapter::Adapter::load(&d, net.clone()).await {
+            match thumbs_script::adapter::Adapter::load(&d, net.clone(), vault(s)).await {
                 Ok(a) => {
                     out.entry(a.spec.name.clone())
                         .or_insert_with(|| Arc::new(a));

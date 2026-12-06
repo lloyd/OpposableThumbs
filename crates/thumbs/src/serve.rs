@@ -66,13 +66,13 @@ pub async fn node(cf: &ConfigFlags, a: NodeArgs) -> anyhow::Result<()> {
     let trace_page: TracePage =
         Arc::new(move |s| thumbs_trace::render_session_html_with(&dir, s, &link));
     let store = Arc::new(thumbs_script::capture::Store::new(&settings.captures));
+    let vault = setup::vault(&settings);
     let capture: CaptureSink = Arc::new(move |msg| {
         let put: thumbs_script::capture::Put =
             serde_json::from_value(msg).map_err(|e| format!("bad capture.put: {e}"))?;
         let line = format!("{} {}", put.exchange.method, put.exchange.url);
-        // The values are dropped here until the keychain holds them.
-        let taken = store.put(put)?;
-        Ok(format!("kept {line}, {} secrets taken out", taken.len()))
+        let moved = store.put_into(put, vault.as_ref())?;
+        Ok(format!("kept {line}, {moved} secrets moved to the vault"))
     });
     thumbs_web::serve_on(
         listener,
