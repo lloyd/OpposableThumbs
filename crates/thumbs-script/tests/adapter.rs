@@ -61,7 +61,7 @@ async fn adapters() -> Adapters {
     let a = Adapter::load(&dir(), net(), Arc::new(MemVault::default()))
         .await
         .unwrap();
-    Arc::new([(a.spec.name.clone(), Arc::new(a))].into_iter().collect())
+    Adapters::new([a])
 }
 
 /// Keeps what tools emit and store.

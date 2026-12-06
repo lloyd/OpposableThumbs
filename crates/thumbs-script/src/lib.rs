@@ -10,8 +10,10 @@ pub mod capture;
 pub mod connect;
 pub mod fake;
 mod json;
+pub mod learn;
 pub mod net;
 mod sched;
+pub mod testsite;
 pub mod tool;
 
 use std::sync::Arc;

@@ -180,7 +180,9 @@ pub struct ToolsArgs {
 pub async fn tools(cf: &ConfigFlags, a: ToolsArgs) -> anyhow::Result<()> {
     let settings = config::load(cf, &a.model)?;
     let mut tools = setup::tools(&settings).await;
-    tools.extend(thumbs_script::tool::tools(setup::adapters(&settings).await));
+    if settings.preset != Some(config::Preset::Pi) {
+        tools.extend(thumbs_script::tool::tools(setup::adapters(&settings).await));
+    }
     let specs: Vec<_> = tools.iter().map(|t| t.spec()).collect();
     if a.json {
         println!("{}", serde_json::to_string_pretty(&specs)?);

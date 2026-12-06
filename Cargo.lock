@@ -4209,6 +4209,7 @@ dependencies = [
  "async-trait",
  "clap",
  "futures-util",
+ "reqwest",
  "serde",
  "serde_json",
  "tempfile",
