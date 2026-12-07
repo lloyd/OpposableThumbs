@@ -404,7 +404,7 @@ impl App {
                     .inner_margin(Margin::symmetric(14, 10)),
             )
             .resizable(false)
-            .exact_size(196.0)
+            .exact_size(216.0)
             .show(ui, |ui| self.sidebar(ui));
         match self.view {
             View::Ask => self.ask(ui),

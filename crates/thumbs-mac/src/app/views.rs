@@ -87,12 +87,15 @@ impl App {
                 .inner_margin(Margin::symmetric(12, 9))
                 .show(ui, |ui| {
                     ui.set_width(ui.available_width());
+                    if on {
+                        let r = ui.max_rect();
+                        let bar = egui::Rect::from_center_size(
+                            egui::pos2(r.left() - 12.0, r.center().y),
+                            egui::vec2(3.0, 16.0),
+                        );
+                        ui.painter().rect_filled(bar, CornerRadius::same(2), COPPER);
+                    }
                     ui.horizontal(|ui| {
-                        if on {
-                            let (rect, _) =
-                                ui.allocate_exact_size(egui::vec2(6.0, 6.0), Sense::hover());
-                            ui.painter().circle_filled(rect.center(), 3.0, COPPER);
-                        }
                         let color = if on { BONE } else { DIM };
                         ui.label(RichText::new(name).size(15.0).color(color));
                         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
@@ -567,10 +570,17 @@ pub(super) fn build_panel(ui: &mut egui::Ui, app: &App, stage: Stage) {
     ui.ctx().request_repaint_after(Duration::from_millis(100));
     egui::Frame::new()
         .fill(WORKSHOP)
-        .corner_radius(CornerRadius::same(18))
+        .corner_radius(CornerRadius::same(22))
         .inner_margin(Margin::symmetric(24, 18))
         .show(ui, |ui| {
             ui.set_width(ui.available_width());
+            ui.label(
+                RichText::new("BUILDING A TOOL")
+                    .size(11.0)
+                    .strong()
+                    .color(COPPER),
+            );
+            ui.add_space(4.0);
             ui.horizontal(|ui| {
                 ui.add(egui::Spinner::new().size(20.0).color(COPPER));
                 ui.label(
