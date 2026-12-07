@@ -198,6 +198,22 @@ async fn map_sign_in_write_a_tool_and_use_it() {
     let all = tools(Arc::new(learn));
     let host = Arc::new(Rec::default());
 
+    // The demo's prompt and start list name tools that exist.
+    let prompt = std::fs::read_to_string(
+        std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../demo/connect.txt"),
+    )
+    .unwrap();
+    for name in [
+        "adapter_map",
+        "adapter_ops",
+        "adapter_test",
+        "tool_save",
+        "sign_in",
+    ] {
+        assert!(all.iter().any(|t| t.spec().name == name), "no tool {name}");
+        assert!(prompt.contains(name), "the prompt never says {name}");
+    }
+
     let r = call(
         &all,
         &host,
@@ -304,6 +320,16 @@ async fn map_sign_in_write_a_tool_and_use_it() {
         std::fs::read_to_string(dir.path().join("adapters/github/adapter.lua")).unwrap()
     );
     assert!(!shown.contains(TOKEN), "the token leaked:\n{shown}");
+    for line in [
+        "Building a connector for github",
+        "Looking through github for open pull requests",
+        "Trying a new tool on github",
+        "It works: 3 calls to github",
+        "Signed in to",
+        "Saved github_open_pulls",
+    ] {
+        assert!(shown.contains(line), "no status {line:?}:\n{shown}");
+    }
     assert!(
         net.sent
             .lock()
