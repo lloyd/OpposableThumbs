@@ -117,9 +117,12 @@ impl AnthropicModel {
             "stream": true,
             "messages": msgs,
         });
-        // Breakpoints on the system prompt and the newest message cache the
-        // fixed prefix and the conversation so far (rule 11).  The tools come
-        // before the system prompt, so the first breakpoint covers them too.
+        // Breakpoints on the last tool, the system prompt and the newest
+        // message cache the fixed prefix and the conversation so far (rule
+        // 11).  The tools come first and get their own, since the system
+        // prompt names the session's cwd and date: without it a run of
+        // sessions in fresh dirs writes every tool to the cache again each
+        // time, tens of thousands of tokens on a big tool list.
         if !system.is_empty() {
             body["system"] = json!([{"type": "text", "text": system.join("\n\n"), "cache_control": {"type": "ephemeral"}}]);
         }
@@ -139,6 +142,9 @@ impl AnthropicModel {
                 .iter()
                 .map(|t| json!({"name": t.name, "description": t.description, "input_schema": t.input_schema}))
                 .collect();
+            if let Some(last) = body["tools"].as_array_mut().and_then(|t| t.last_mut()) {
+                last["cache_control"] = json!({"type": "ephemeral"});
+            }
         }
         if let Some(t) = self.temperature {
             body["temperature"] = json!(t);
@@ -622,6 +628,7 @@ mod tests {
         assert_eq!(msgs[2]["content"][1]["tool_use_id"], "b");
         assert_eq!(msgs[2]["content"][1]["cache_control"]["type"], "ephemeral");
         assert_eq!(b["tools"][0]["input_schema"], json!({"type": "object"}));
+        assert_eq!(b["tools"][0]["cache_control"]["type"], "ephemeral");
         assert_eq!(b["max_tokens"], DEFAULT_MAX_TOKENS);
         assert!(b.get("output_config").is_none());
     }
