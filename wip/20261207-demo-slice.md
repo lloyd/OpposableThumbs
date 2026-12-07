@@ -1,39 +1,40 @@
-# The demo slice: ask, build a connector, sign in, answer
+# The demo slice: a 60-second video of ask, build, sign in, answer
 
 ## TL;DR
 
-**Goal:** one session where thumbs lacks a tool, builds a connector to the named service, has the user sign in, and answers.
+**Goal:** film one session where thumbs lacks a tool, builds a Lua connector to the named site, has the user sign in, and answers.
 
-**Context:** this is the demonstration the project is for. Search, subagents and the UIs exist. Two tiers, the builder, scripts and sign-in do not.
+**Context:** the video is a hook, not the proof. The builder, scripts and sign-in do not exist yet.
 
 **In:**
-- Two-tier search (E3), scored on Toolapalooza.
-- A builder (E5) that writes a Lua adapter, on the thinnest cut of the Lua tools SOW.
-- Sign-in and progress events, in the protocol and the web UI.
+- A builder (E5) that maps a documented API into granular Lua tools, then scripts one high-level tool on top.
+- The thinnest cut of the Lua tools SOW, on Lantern.
+- Sign-in and progress events, in the protocol and the client being filmed.
 
 **Out:**
-- Polls, fixtures, the Mac app, code mode (E6), tool chests (E4).
+- Two tiers, chests, code mode, polls, undocumented sites.
 
 ## Decisions
 
-- Experiments stay config (rule 16): `searcher = "tiers"` and `searcher = "builder"`, on one branch.
-- The builder is a subagent with read-only web access and one tool that registers an adapter. It writes Lua, never bash, so rule 28 holds: the script names its hosts and never sees the password.
+- The site is one that is easy to map: a published API and a sign-in the harness can do. A site that needs the browser extension to learn is a stretch, after the video.
+- Lexical search is enough here. The builder runs when a search comes back empty, as `searcher = "builder"` (rule 16).
+- Two layers, as the product would have: granular tools mapped from the API by rule, and a script over them (show me games) that calls several at once with no model in between. The script is saved as a tool, so the second question finds it.
+- Scripts run on Lantern, behind the engine seam. That the interpreter is ours is part of what the video shows. Stock Lua is the fallback if Lantern cannot yet be embedded.
+- The builder writes Lua, never bash, so rule 28 holds: a script names its hosts and never sees the password.
 - Sign-in is an event any client can answer (rule 4). The reply goes to the credential store and never into the trace.
-- Stock Lua behind the engine seam until Lantern lands, as the Lua tools SOW already says.
-- The two-tier groups come from one model pass over the registry, asked for about 25 groups as different from each other as it can make them.
-- The real service needs Lloyd's own account and terms that allow this, so the first run is against a stand-in service in the tree's tests.
+- A stand-in site in the tree's tests comes first, so the loop can be rehearsed with a scripted model.
 
 ## Plan
 
-1. `tiers` searcher: about 25 groups, each a text tool backed by a tier-two agent. Score it against `lexical` on Toolapalooza tier S.
-2. `thumbs-script` and `thumbs-connect`, cut to one host function and one auth scheme.
-3. `builder` searcher and the adapter-registering tool.
-4. Sign-in and progress events, drawn in the web UI and the TUI.
-5. The whole demo against the stand-in, then against the real service.
+1. `thumbs-script` on Lantern and `thumbs-connect`, cut to `http.send`, a manifest and one auth scheme.
+2. The mapper: an API description in, granular Lua tools out.
+3. The `builder` searcher and the tool that saves a script as a tool.
+4. Sign-in and progress events, drawn in the web UI and the Mac app.
+5. The loop against the stand-in, then the chosen site on a Mac, then the video.
 
 ## Done when
 
-- The demo runs start to finish against the stand-in in a test with a scripted model.
+- The loop runs start to finish against the stand-in in a test with a scripted model, and the second question calls the saved tool without building again.
 - A test finds the password in no trace line, blob or script value.
-- `tiers` has a Toolapalooza score beside `lexical`, with the commands (rule 24).
 - `cargo xtask check` passes.
+- Lloyd has filmed it on a real site.
