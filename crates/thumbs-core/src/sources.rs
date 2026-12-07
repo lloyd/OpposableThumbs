@@ -197,5 +197,6 @@ pub fn default_put(
         ToolSource::Script { adapter, .. } => {
             anyhow::bail!("no adapter {adapter} is loaded on this node")
         }
+        ToolSource::Code { .. } => anyhow::bail!("this node has no code mode"),
     }
 }

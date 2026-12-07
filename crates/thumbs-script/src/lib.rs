@@ -7,6 +7,7 @@
 pub mod adapter;
 pub mod auth;
 pub mod capture;
+pub mod code;
 pub mod connect;
 pub mod fake;
 mod json;

@@ -495,8 +495,9 @@ async fn node_stdio_speaks_the_protocol_and_exits_when_stdin_closes() {
         assert!(kinds.contains(&k), "no {k} in {kinds:?}");
     }
     // The built-ins, the trace tools, `run`, the four builder tools and the
-    // four for a published API: adapter_map, adapter_ops, tool_save, sign_in.
-    assert_eq!(tool_names(&fake.requests()[0]).len(), 26);
+    // four for a published API: adapter_map, adapter_ops, tool_save, sign_in,
+    // and code mode's code_run and code_save.
+    assert_eq!(tool_names(&fake.requests()[0]).len(), 28);
     drop(stdin);
     let status = timeout(WAIT, child.wait()).await.unwrap().unwrap();
     assert!(status.success());
@@ -943,5 +944,86 @@ async fn the_connect_profile_maps_a_site_saves_a_tool_and_reuses_it() {
     assert!(
         home.join(".thumbs/adapters/github/tools/repo_pulse.lua")
             .exists()
+    );
+}
+
+#[tokio::test]
+async fn code_mode_calls_tools_from_a_script_and_saves_it_as_a_tool() {
+    let echo = mcp_echo();
+    let config = format!(
+        "[[mcp]]\nname = \"echo\"\ncommand = {:?}\n[profiles.code.tools]\nstart = [\"code_run\", \"code_save\"]\n",
+        echo.display().to_string()
+    );
+    let s = Scratch::new("code", &config);
+    let tools = s.text(&["tools"]).await;
+    let name = tools
+        .lines()
+        .filter_map(|l| l.split_whitespace().next())
+        .find(|n| n.contains("echo"))
+        .unwrap_or_else(|| panic!("no echo tool in\n{tools}"))
+        .to_string();
+    let src = format!(
+        "local r = parallel{{\n\
+           function() return tools.call({name:?}, {{text = 'one-' .. args.x}}) end,\n\
+           function() return tools[{name:?}]{{text = 'two-' .. args.x}} end,\n\
+         }}\n\
+         local ok, err = pcall(tools.call, 'no_such_tool', {{}})\n\
+         return {{a = r[1], b = r[2], caught = not ok}}"
+    );
+    let fake = Fake::start(vec![
+        Reply::Call(
+            "code_run".into(),
+            json!({"source": src, "args": {"x": "first"}}),
+        ),
+        Reply::Call(
+            "code_save".into(),
+            json!({"name": "echo_twice", "description": "Echoes x twice", "source": src,
+                   "input": {"type": "object", "properties": {"x": {"type": "string"}}}}),
+        ),
+        Reply::Call(
+            "tool_search".into(),
+            json!({"looking_for": "echo something twice", "goal": "echo"}),
+        ),
+        Reply::Call(
+            "tool_call".into(),
+            json!({"name": "echo_twice", "input": {"x": "saved"}}),
+        ),
+        Reply::Text("echoed"),
+    ])
+    .await;
+    let o = s
+        .out(
+            Some(&fake),
+            &["run", "--json", "--profile", "code", "echo twice"],
+        )
+        .await;
+    assert!(
+        o.status.success(),
+        "{}\n{}",
+        String::from_utf8_lossy(&o.stdout),
+        String::from_utf8_lossy(&o.stderr)
+    );
+    let reqs = fake.requests();
+    let first = tool_names(&reqs[0]);
+    assert!(first.contains(&"code_run".to_string()), "{first:?}");
+    assert!(!first.contains(&name), "{first:?}");
+    let result = |i: usize| -> String {
+        let msgs = reqs[i]["messages"].as_array().unwrap();
+        msgs.last().unwrap()["content"]
+            .as_str()
+            .unwrap_or("")
+            .to_string()
+    };
+    let run = result(1);
+    assert!(
+        run.contains("one-first") && run.contains("two-first") && run.contains("\"caught\": true"),
+        "{run}"
+    );
+    assert!(result(2).contains("saved echo_twice"), "{}", result(2));
+    assert!(result(3).contains("echo_twice"), "search: {}", result(3));
+    let saved = result(4);
+    assert!(
+        saved.contains("one-saved") && saved.contains("two-saved"),
+        "{saved}"
     );
 }
