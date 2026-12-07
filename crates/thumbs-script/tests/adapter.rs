@@ -172,11 +172,9 @@ async fn operations_and_saved_tools_are_registry_tools() {
         domains: vec!["api.example.com".into()],
     };
     let found = LexicalSearcher.search(&req, &specs).await.found;
-    assert_eq!(
-        found.first().map(String::as_str),
-        Some("demo_events"),
-        "{found:?}"
-    );
+    let mut top: Vec<&str> = found.iter().take(2).map(String::as_str).collect();
+    top.sort();
+    assert_eq!(top, ["demo_events", "demo_next_events"], "{found:?}");
 }
 
 #[tokio::test]
