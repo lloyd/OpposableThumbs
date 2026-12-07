@@ -262,6 +262,8 @@ Operations and saved tools are registry tools named `<adapter>_<name>`, with the
 
 A site that publishes an OpenAPI description needs no capture.  `adapter_map {name, spec_url}` reads the description and writes `~/.thumbs/adapters/<name>/adapter.lua` with one operation per method and path, every one a registry tool: GitHub's is 1,288 tools, a 356 KB manifest Lantern loads in about 10 ms.  Mapping again keeps the tools saved on top.  `adapter_ops {adapter, query}` searches a connection's operations, `adapter_test {adapter, source, live}` runs a script against them, where `ops.pulls_list{owner = "lloyd", repo = "lantern"}` calls an operation, and `tool_save {adapter, name, description, input, source}` keeps a script as `<adapter>_<name>`, the tier a model writes on top of the operations, in the same Lua.  Operations that need no account, such as public data, work before anyone signs in.
 
+`adapter_map` takes the site's domain (`{name: "stripe", site: "stripe.com"}`) or the description's URL.  Given a domain, the harness looks in the public API directory at api.apis.guru, then at `openapi.json`, `swagger.json` and the like on the site and on `api.<site>`.  Swagger 2.0 descriptions map too.  A site that publishes none gets an answer that says so and points at learning it from a capture (below).
+
 `sign_in {connection}` signs in with the device flow: the harness asks the site for a code, every client shows it as a `sign_in` step, the user approves it in their own browser, and the token goes to the vault and is sent on each request to the connection's hosts, never shown to a script, a trace or the model (rule 28).  How a host signs in is node config, since the OAuth app is the user's, not the tree's:
 
 ```toml
