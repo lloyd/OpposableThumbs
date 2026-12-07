@@ -88,8 +88,9 @@ impl Searcher for LexicalSearcher {
     }
 }
 
-/// Words, with camelCase split (`listAccounts` is list and accounts) and
-/// plurals folded (accounts, account), so a name matches the words of a query.
+/// Words, with camelCase split (`listAccounts` is list and accounts), so a
+/// name matches the words of a query.  Folding plurals as well helped on 286
+/// tools and hurt on 54,667, so it doesn't.
 fn tokens(s: &str) -> Vec<String> {
     let mut out = Vec::new();
     for w in s
@@ -100,25 +101,14 @@ fn tokens(s: &str) -> Vec<String> {
         let mut prev_lower = false;
         for c in w.chars() {
             if c.is_uppercase() && prev_lower {
-                out.push(stem(&word));
-                word.clear();
+                out.push(std::mem::take(&mut word));
             }
             prev_lower = c.is_lowercase() || c.is_ascii_digit();
             word.extend(c.to_lowercase());
         }
-        out.push(stem(&word));
+        out.push(word);
     }
     out
-}
-
-fn stem(w: &str) -> String {
-    if w.len() > 4 && w.ends_with("ies") {
-        format!("{}y", &w[..w.len() - 3])
-    } else if w.len() > 3 && w.ends_with('s') && !w.ends_with("ss") && !w.ends_with("us") {
-        w[..w.len() - 1].to_string()
-    } else {
-        w.to_string()
-    }
 }
 
 /// Indices of `docs` with a positive score for `query`, best first.
@@ -283,17 +273,17 @@ mod tests {
     }
 
     #[test]
-    fn camel_case_names_and_plurals_match_a_query_words() {
+    fn camel_case_names_match_a_query_words() {
         assert_eq!(
             tokens("crm__listOpportunities"),
-            ["crm", "list", "opportunity"]
+            ["crm", "list", "opportunities"]
         );
         let docs = vec![
             "crm__listOpportunities".to_string(),
             "crm__getAccount".to_string(),
         ];
-        assert_eq!(bm25("list the opportunity", &docs), [0]);
-        assert_eq!(bm25("accounts", &docs), [1]);
+        assert_eq!(bm25("list the opportunities", &docs), [0]);
+        assert_eq!(bm25("get an account", &docs), [1]);
     }
 
     #[test]
