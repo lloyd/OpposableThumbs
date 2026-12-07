@@ -26,7 +26,7 @@
 ## Plan
 
 1. Palette, type, radii and the send pill. Done.
-2. Status lines become the stage headline plus tool cards.
+2. Status lines become the stage headline plus tool cards. Saved tools are cards; the headline is next.
 3. The credential sheet, with its protocol message. Done.
 4. Answer-first layout with Run again and Inspect.
 5. The Tools destination and Workshop.

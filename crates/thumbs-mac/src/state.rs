@@ -40,6 +40,11 @@ pub enum Item {
     Status {
         text: String,
     },
+    /// A tool the harness just saved: its source (the connection) and name.
+    ToolCard {
+        source: String,
+        name: String,
+    },
     /// A code for the user to approve on a site; `done` once signed in.
     SignIn {
         url: String,
@@ -417,6 +422,17 @@ impl Chat {
                         .find(|i| matches!(i, Item::SignIn { .. }))
                 {
                     *done = true;
+                }
+                // "Saved github_open_pulls" is a new tool, shown as its card.
+                if let Some(full) = text.strip_prefix("Saved ")
+                    && !full.contains(' ')
+                    && let Some((source, name)) = full.split_once('_')
+                {
+                    self.items.push(Item::ToolCard {
+                        source: source.into(),
+                        name: name.into(),
+                    });
+                    return;
                 }
                 self.items.push(Item::Status { text });
             }
@@ -834,6 +850,25 @@ mod tests {
                 body: None,
             },
         )
+    }
+
+    #[test]
+    fn a_saved_tool_is_a_card_and_a_saved_password_a_line() {
+        let mut c = Chat::new("main");
+        c.apply(step(1, "status", "Saved teamworks_next_game"));
+        c.apply(step(2, "status", "Saved your teamworks password"));
+        assert_eq!(
+            c.items,
+            vec![
+                Item::ToolCard {
+                    source: "teamworks".into(),
+                    name: "next_game".into()
+                },
+                Item::Status {
+                    text: "Saved your teamworks password".into()
+                },
+            ]
+        );
     }
 
     #[test]
