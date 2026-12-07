@@ -218,7 +218,7 @@ Pi's prompt and tool text aren't ours to commit, so `python3 bench/pi_profile.py
 
 ### Code mode
 
-`code_run` runs a Lua script that calls tools (E6): `tools.call(name, args)`, or `tools.<name>{...}`, calls any registered tool, loaded or not, as a child of the run, and returns its result decoded from JSON when it is JSON.  A failed call raises an error that `pcall` catches, and `parallel{f, g}` makes calls at once.  So a job that takes five tools takes one turn, and only what the script returns goes back to the model.  `code_save` keeps a script that worked as a tool (`ToolSource::Code`), found and called like any other.  A script can't start another `code_run`, and a run gets five minutes and 200 calls.  For the experiment, a profile starts with the search builtins and code mode:
+`code_run` runs a Lua script that calls tools (E6): `tools.call(name, args)`, or `tools.<name>{...}`, calls any registered tool, loaded or not, as a child of the run, and returns its result decoded from JSON when it is JSON.  A failed call raises an error that `pcall` catches, and `parallel{f, g}` makes calls at once.  So a job that takes five tools takes one turn, and only what the script returns goes back to the model.  `code_save` keeps a script that worked as a tool (`ToolSource::Code`), found and called like any other, and writes it to `~/.thumbs/scripts/<name>.lua` with its spec on the first line, so the next node has it too.  A script can't start another `code_run`, and a run gets five minutes and 200 calls.  For the experiment, a profile starts with the search builtins and code mode:
 
 ```toml
 [profiles.code.tools]
