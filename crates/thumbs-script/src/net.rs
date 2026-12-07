@@ -9,8 +9,19 @@ pub struct RealNet(reqwest::Client);
 
 impl RealNet {
     pub fn new() -> Result<RealNet, String> {
-        reqwest::Client::builder()
-            .redirect(reqwest::redirect::Policy::none())
+        let mut b = reqwest::Client::builder();
+        // A proxy that re-signs TLS, as corporate ones do, names its CA here;
+        // the built-in roots still apply.
+        if let Some(path) = std::env::var_os("SSL_CERT_FILE")
+            && let Ok(pem) = std::fs::read(&path)
+        {
+            for cert in reqwest::Certificate::from_pem_bundle(&pem).unwrap_or_default() {
+                b = b.add_root_certificate(cert);
+            }
+        }
+        b.redirect(reqwest::redirect::Policy::none())
+            // GitHub refuses a request with no User-Agent, and others log it.
+            .user_agent(concat!("opposablethumbs/", env!("CARGO_PKG_VERSION")))
             .timeout(std::time::Duration::from_secs(30))
             .build()
             .map(RealNet)
@@ -30,7 +41,18 @@ impl Net for RealNet {
         if let Some(body) = &req.body {
             b = b.body(body.clone());
         }
-        let resp = b.send().await.map_err(|e| e.without_url().to_string())?;
+        let resp = b.send().await.map_err(|e| {
+            // reqwest's own message is "error sending request"; why is in
+            // its sources.
+            let e = e.without_url();
+            let mut msg = e.to_string();
+            let mut src = std::error::Error::source(&e);
+            while let Some(s) = src {
+                msg.push_str(&format!(": {s}"));
+                src = s.source();
+            }
+            msg
+        })?;
         let status = resp.status().as_u16();
         let headers = resp
             .headers()

@@ -376,3 +376,94 @@ fn githubs_real_description_maps() {
     );
     assert_eq!(a.spec.operations.len(), ops.len());
 }
+
+/// The real GitHub, signed out, when THUMBS_LIVE_GITHUB names a public
+/// owner/repo: map the published description, write a tool over three
+/// operations, save it, and call the saved tool.
+#[tokio::test]
+async fn live_github_maps_and_a_saved_tool_runs() {
+    let Ok(repo) = std::env::var("THUMBS_LIVE_GITHUB") else {
+        return;
+    };
+    let (owner, name) = repo.split_once('/').expect("owner/repo");
+    let dir = tempfile::tempdir().unwrap();
+    let adapters = Adapters::default();
+    let learn = Learn {
+        adapters: adapters.clone(),
+        dir: dir.path().join("adapters"),
+        captures: Arc::new(Store::new(dir.path().join("captures"))),
+        vault: Arc::new(MemVault::default()),
+        net: Arc::new(thumbs_script::net::RealNet::new().unwrap()),
+        sign_in: Default::default(),
+    };
+    let all = tools(Arc::new(learn));
+    let host = Arc::new(Rec::default());
+    let real = "https://raw.githubusercontent.com/github/rest-api-description/main/descriptions/api.github.com/api.github.com.json";
+    let r = call(
+        &all,
+        &host,
+        "adapter_map",
+        json!({"name": "github", "spec_url": real}),
+    )
+    .await;
+    assert!(r.ok, "{}", r.content);
+    eprintln!("{}", r.content.lines().next().unwrap_or(""));
+    let r = call(
+        &all,
+        &host,
+        "adapter_ops",
+        json!({"adapter": "github", "query": "list commits"}),
+    )
+    .await;
+    eprintln!(
+        "{}",
+        r.content.lines().take(3).collect::<Vec<_>>().join("\n")
+    );
+    let src = r#"
+local o, r = args.owner, args.repo
+local got = parallel({
+  function() return ops.repos_list_commits{owner = o, repo = r, per_page = 5}.body end,
+  function() return ops.pulls_list{owner = o, repo = r, state = "open"}.body end,
+  function() return ops.issues_list_for_repo{owner = o, repo = r, state = "open"}.body end,
+})
+local commits = {}
+for _, c in ipairs(got[1]) do
+  commits[#commits + 1] = c.sha:sub(1, 7) .. " " .. (c.commit.message:match("[^\n]*"))
+end
+return {recent_commits = commits, open_pulls = #got[2], open_issues = #got[3]}
+"#;
+    let r = call(
+        &all,
+        &host,
+        "adapter_test",
+        json!({"adapter": "github", "source": src, "live": true, "args": {"owner": owner, "repo": name}}),
+    )
+    .await;
+    assert!(r.ok, "{}", r.content);
+    let r = call(
+        &all,
+        &host,
+        "tool_save",
+        json!({"adapter": "github", "name": "repo_pulse",
+               "description": "A repository's last five commits and how many pull requests and issues are open",
+               "input": {"type": "object", "properties": {"owner": {"type": "string"}, "repo": {"type": "string"}}, "required": ["owner", "repo"]},
+               "source": src}),
+    )
+    .await;
+    assert!(r.ok, "{}", r.content);
+    let mut saved = thumbs_script::tool::tools(adapters.clone());
+    saved.retain(|t| t.spec().name == "github_repo_pulse");
+    let r = saved[0]
+        .call(cx(host.clone()), json!({"owner": owner, "repo": name}))
+        .await;
+    assert!(
+        r.ok && r.content.contains("recent_commits"),
+        "{}",
+        r.content
+    );
+    eprintln!("github_repo_pulse {repo}:\n{}", r.content);
+    let events = host.events.lock().unwrap();
+    for e in events.iter().filter(|e| e.contains("\"status\"")) {
+        eprintln!("{e}");
+    }
+}
