@@ -2,7 +2,7 @@
 //! changes, so the UI is a pure function of the messages the node sent.
 
 use serde_json::Value;
-use thumbs_proto::{EventKind, ServerMsg, SessionInfo, SessionState};
+use thumbs_proto::{EventKind, ServerMsg, SessionInfo, SessionState, ToolSpec};
 
 use crate::clock::clock;
 
@@ -105,6 +105,8 @@ pub struct Chat {
     /// A researcher is out working for this session: its turn may have
     /// ended, but the work hasn't, until the researcher reports back.
     pub researching: bool,
+    /// The node's tools as it last listed them, for a card's Inspect.
+    pub tools: Vec<ToolSpec>,
 }
 
 /// What the sheet for a `secret.asked` shows.
@@ -131,15 +133,22 @@ impl Chat {
         let sessions = std::mem::take(&mut self.sessions);
         let connected = self.connected;
         let offset = self.offset;
+        let tools = std::mem::take(&mut self.tools);
         *self = Chat {
             sessions,
             connected,
             offset,
+            tools,
             ..Chat::new(session)
         };
     }
 
     /// Prompt tokens served from cache, as a whole percentage of prompt tokens.
+    /// A tool by its full name, as the node last listed it.
+    pub fn tool(&self, name: &str) -> Option<&ToolSpec> {
+        self.tools.iter().find(|t| t.name == name)
+    }
+
     /// Working on the user's behalf: a turn under way, or a researcher out.
     pub fn busy(&self) -> bool {
         self.working || self.researching
@@ -164,7 +173,8 @@ impl Chat {
                 self.live = true;
                 self.last_seq = self.last_seq.max(seq);
             }
-            ServerMsg::Live { .. } | ServerMsg::Tools { .. } => {}
+            ServerMsg::Tools { tools } => self.tools = tools,
+            ServerMsg::Live { .. } => {}
             ServerMsg::Error { message } => {
                 self.items.push(Item::Error {
                     text: message.clone(),
