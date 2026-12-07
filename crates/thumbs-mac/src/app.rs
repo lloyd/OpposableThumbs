@@ -316,17 +316,37 @@ impl App {
                     .iter()
                     .rposition(|i| matches!(i, Item::Status { .. }))
                     .filter(|_| self.chat.busy());
+                let idle = self.chat.connected && !self.chat.busy();
+                let mut again = None;
                 for (n, item) in self.chat.items.iter().enumerate() {
-                    if let Item::Status { text } = item {
-                        status_ui(ui, text, current == Some(n));
-                        ui.add_space(4.0);
-                        continue;
+                    match item {
+                        Item::Status { text } => {
+                            status_ui(ui, text, current == Some(n));
+                            ui.add_space(4.0);
+                            continue;
+                        }
+                        Item::ToolCard { source, name } => {
+                            if tool_card_ui(ui, source, name, idle) {
+                                again = Some(format!("{source}_{name}"));
+                            }
+                        }
+                        _ => item_ui(ui, n, item),
                     }
-                    item_ui(ui, n, item);
                     ui.add_space(8.0);
                 }
                 ui.add_space(4.0);
+                if let Some(tool) = again {
+                    self.run_again(&tool);
+                }
             });
+    }
+
+    /// Asks the session to use a saved tool again, as if the user typed it.
+    fn run_again(&mut self, tool: &str) {
+        self.conn.send(ClientMsg::Say {
+            session: self.chat.session.clone(),
+            text: format!("Run {tool} again and tell me what changed."),
+        });
     }
 }
 
@@ -485,7 +505,9 @@ fn item_ui(ui: &mut egui::Ui, n: usize, item: &Item) {
         }
         Item::Status { text } => status_ui(ui, text, false),
         Item::SignIn { url, code, done } => sign_in_ui(ui, url, code, *done),
-        Item::ToolCard { source, name } => tool_card_ui(ui, source, name),
+        Item::ToolCard { source, name } => {
+            tool_card_ui(ui, source, name, false);
+        }
         Item::ToolsAdded { count, last } => {
             let text = if *count == 1 {
                 format!("tool {last} added")
@@ -540,7 +562,9 @@ fn status_ui(ui: &mut egui::Ui, text: &str, current: bool) {
 
 /// A tool thumbs made and kept: where it reaches, what it's called, and
 /// that it's ready.  The design's tool card, without the inspector yet.
-fn tool_card_ui(ui: &mut egui::Ui, source: &str, name: &str) {
+/// True when Run again was pressed, which only shows while nothing runs.
+fn tool_card_ui(ui: &mut egui::Ui, source: &str, name: &str, idle: bool) -> bool {
+    let mut again = false;
     let mut title = name.replace('_', " ");
     if let Some(first) = title.get(..1) {
         title = format!("{}{}", first.to_uppercase(), &title[1..]);
@@ -571,8 +595,18 @@ fn tool_card_ui(ui: &mut egui::Ui, source: &str, name: &str) {
                         .monospace()
                         .color(MUTED),
                 );
+                if idle {
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        let button = egui::Button::new(RichText::new("Run again").color(TEXT))
+                            .fill(BONE)
+                            .stroke(Stroke::new(1.0, BORDER))
+                            .corner_radius(CornerRadius::same(16));
+                        again = ui.add(button).clicked();
+                    });
+                }
             });
         });
+    again
 }
 
 /// The code to type on the site, big enough to read across a room, and the
@@ -990,6 +1024,43 @@ mod tests {
                 session: "main".into()
             })
         );
+    }
+
+    #[test]
+    fn run_again_on_a_saved_tool_asks_the_session_to_use_it() {
+        let (commands, sent) = mpsc::channel();
+        let (node, incoming) = mpsc::channel();
+        node.send(Incoming::Connected {
+            session: "main".into(),
+        })
+        .unwrap();
+        let saved = Event {
+            seq: 1,
+            parent: None,
+            session: "main".into(),
+            at: String::new(),
+            kind: EventKind::ScriptStep {
+                what: "status".into(),
+                text: "Saved club_next_game".into(),
+                body: None,
+            },
+        };
+        node.send(Incoming::Msg(ServerMsg::Event(saved))).unwrap();
+        let app = App::with_conn(
+            Conn::from_channels(commands, incoming),
+            "ws://test".into(),
+            "main".into(),
+        );
+        let mut h = Harness::new_ui_state(|ui, app: &mut App| app.draw(ui), app);
+        h.run_steps(3);
+        while sent.try_recv().is_ok() {}
+        h.get_by_label("Run again").click();
+        h.step();
+        let say = ClientMsg::Say {
+            session: "main".into(),
+            text: "Run club_next_game again and tell me what changed.".into(),
+        };
+        assert_eq!(sent.try_recv().unwrap(), Command::Send(say));
     }
 
     #[test]
