@@ -19,7 +19,7 @@
 - The site is one that is easy to map: a published API and a sign-in the harness can do. A site that needs the browser extension to learn is a stretch, after the video.
 - Lexical search is enough here. The builder runs when a search comes back empty, as `searcher = "builder"` (rule 16).
 - Two layers, as the product would have: granular tools mapped from the API by rule, and a script over them (show me games) that calls several at once with no model in between. The script is saved as a tool, so the second question finds it.
-- Scripts run on Lantern, behind the engine seam. That the interpreter is ours is part of what the video shows. Stock Lua is the fallback if Lantern cannot yet be embedded.
+- Scripts run on Lantern and nothing else, behind the engine seam. That the interpreter is ours is part of what the video shows. Its host API already has natives, limits and host yields, which is what `http.send` needs.
 - The builder writes Lua, never bash, so rule 28 holds: a script names its hosts and never sees the password.
 - Sign-in is an event any client can answer (rule 4). The reply goes to the credential store and never into the trace.
 - A stand-in site in the tree's tests comes first, so the loop can be rehearsed with a scripted model.
