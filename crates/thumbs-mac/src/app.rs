@@ -1019,8 +1019,16 @@ fn tool_ui(ui: &mut egui::Ui, n: usize, row: &ToolRow) {
 
 /// The serif the design sets titles in: New York or Georgia on a Mac,
 /// egui's own face where neither is installed.
-pub(crate) fn serif(size: f32) -> FontId {
-    FontId::new(size, egui::FontFamily::Name("serif".into()))
+pub(crate) fn serif(ui: &egui::Ui, size: f32) -> FontId {
+    let family = egui::FontFamily::Name("serif".into());
+    let bound = ui
+        .ctx()
+        .fonts(|f| f.definitions().families.contains_key(&family));
+    if bound {
+        FontId::new(size, egui::FontFamily::Name("serif".into()))
+    } else {
+        FontId::proportional(size)
+    }
 }
 
 /// The Mac's own faces: SF for text, SF Mono for code, New York (or
