@@ -28,7 +28,7 @@
 1. Palette, type, radii and the send pill. Done.
 2. Status lines become the stage headline plus tool cards. Done: saved tools are cards, and `Chat::stage` names the stage from the turn's tool calls.
 3. The credential sheet, with its protocol message. Done.
-4. Answer-first layout with Run again and Inspect. Run again is on the tool card.
+4. Answer-first layout with Run again and Inspect. Both are on the tool card; Inspect shows the spec (description, inputs, hosts, version), not yet the Lua source, which the protocol doesn't carry.
 5. The Tools destination and Workshop.
 
 ## Done when

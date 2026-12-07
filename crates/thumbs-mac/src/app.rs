@@ -8,7 +8,7 @@ use eframe::egui::{
     Modifiers, RichText, ScrollArea, Stroke, TextStyle, TextWrapMode, WidgetText,
     text::{LayoutJob, TextFormat},
 };
-use thumbs_proto::ClientMsg;
+use thumbs_proto::{ClientMsg, ToolSpec};
 
 use crate::conn::{Conn, Incoming};
 use crate::md::{self, Block, Inline, Line};
@@ -48,6 +48,8 @@ pub struct App {
     launch: String,
     /// What the user is typing into the secret sheet; sent, then cleared.
     secret: String,
+    /// The tool card whose Inspect is open, by the tool's full name.
+    inspect: Option<String>,
 }
 
 impl App {
@@ -77,6 +79,7 @@ impl App {
             status: "connecting".into(),
             launch: String::new(),
             secret: String::new(),
+            inspect: None,
         }
     }
 
@@ -323,6 +326,7 @@ impl App {
                     .filter(|_| self.chat.busy());
                 let idle = self.chat.connected && !self.chat.busy();
                 let mut again = None;
+                let mut toggle = None;
                 for (n, item) in self.chat.items.iter().enumerate() {
                     match item {
                         Item::Status { text } => {
@@ -331,8 +335,13 @@ impl App {
                             continue;
                         }
                         Item::ToolCard { source, name } => {
-                            if tool_card_ui(ui, source, name, idle) {
-                                again = Some(format!("{source}_{name}"));
+                            let full = format!("{source}_{name}");
+                            let open = self.inspect.as_deref() == Some(full.as_str());
+                            let spec = open.then(|| self.chat.tool(&full)).flatten();
+                            match tool_card_ui(ui, source, name, idle, open, spec) {
+                                Card::Again => again = Some(full),
+                                Card::Inspect => toggle = Some(full),
+                                Card::Nothing => {}
                             }
                         }
                         _ => item_ui(ui, n, item),
@@ -342,6 +351,15 @@ impl App {
                 ui.add_space(4.0);
                 if let Some(tool) = again {
                     self.run_again(&tool);
+                }
+                if let Some(tool) = toggle {
+                    if self.inspect.as_deref() == Some(tool.as_str()) {
+                        self.inspect = None;
+                    } else {
+                        // Ask every time: a tool saved again since has a new version.
+                        self.conn.send(ClientMsg::Tools);
+                        self.inspect = Some(tool);
+                    }
                 }
             });
     }
@@ -511,7 +529,7 @@ fn item_ui(ui: &mut egui::Ui, n: usize, item: &Item) {
         Item::Status { text } => status_ui(ui, text, false),
         Item::SignIn { url, code, done } => sign_in_ui(ui, url, code, *done),
         Item::ToolCard { source, name } => {
-            tool_card_ui(ui, source, name, false);
+            tool_card_ui(ui, source, name, false, false, None);
         }
         Item::ToolsAdded { count, last } => {
             let text = if *count == 1 {
@@ -567,9 +585,17 @@ fn status_ui(ui: &mut egui::Ui, text: &str, current: bool) {
 
 /// A tool thumbs made and kept: where it reaches, what it's called, and
 /// that it's ready.  The design's tool card, without the inspector yet.
-/// True when Run again was pressed, which only shows while nothing runs.
-fn tool_card_ui(ui: &mut egui::Ui, source: &str, name: &str, idle: bool) -> bool {
-    let mut again = false;
+/// Run again only shows while nothing runs; Inspect opens what the node
+/// says about the tool: what it does, what it takes and where it reaches.
+fn tool_card_ui(
+    ui: &mut egui::Ui,
+    source: &str,
+    name: &str,
+    idle: bool,
+    open: bool,
+    spec: Option<&ToolSpec>,
+) -> Card {
+    let mut clicked = Card::Nothing;
     let mut title = name.replace('_', " ");
     if let Some(first) = title.get(..1) {
         title = format!("{}{}", first.to_uppercase(), &title[1..]);
@@ -600,18 +626,77 @@ fn tool_card_ui(ui: &mut egui::Ui, source: &str, name: &str, idle: bool) -> bool
                         .monospace()
                         .color(MUTED),
                 );
-                if idle {
-                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                        let button = egui::Button::new(RichText::new("Run again").color(TEXT))
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    let button = |text: &str| {
+                        egui::Button::new(RichText::new(text).color(TEXT))
                             .fill(BONE)
                             .stroke(Stroke::new(1.0, BORDER))
-                            .corner_radius(CornerRadius::same(16));
-                        again = ui.add(button).clicked();
-                    });
-                }
+                            .corner_radius(CornerRadius::same(16))
+                    };
+                    if idle && ui.add(button("Run again")).clicked() {
+                        clicked = Card::Again;
+                    }
+                    let label = if open { "Hide" } else { "Inspect" };
+                    if ui.add(button(label)).clicked() {
+                        clicked = Card::Inspect;
+                    }
+                });
             });
+            if open {
+                ui.add_space(8.0);
+                match spec {
+                    Some(spec) => inspect_ui(ui, spec),
+                    None => {
+                        ui.label(RichText::new("Asking the node…").small().color(MUTED));
+                    }
+                }
+            }
         });
-    again
+    clicked
+}
+
+/// What a tool card's buttons asked for.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Card {
+    Nothing,
+    Again,
+    Inspect,
+}
+
+/// A tool as the model sees it: its description, its inputs and the hosts
+/// it may reach, which is all it can touch (rule 28).
+fn inspect_ui(ui: &mut egui::Ui, spec: &ToolSpec) {
+    let row = |ui: &mut egui::Ui, head: &str, text: String| {
+        ui.horizontal_wrapped(|ui| {
+            ui.label(RichText::new(head).small().strong().color(MUTED));
+            ui.label(RichText::new(text).color(TEXT));
+        });
+    };
+    row(ui, "DOES", spec.description.clone());
+    let inputs: Vec<String> = spec.input_schema["properties"]
+        .as_object()
+        .map(|p| {
+            p.iter()
+                .map(|(k, v)| match v["type"].as_str() {
+                    Some(t) => format!("{k} ({t})"),
+                    None => k.clone(),
+                })
+                .collect()
+        })
+        .unwrap_or_default();
+    let inputs = if inputs.is_empty() {
+        "nothing".to_string()
+    } else {
+        inputs.join(", ")
+    };
+    row(ui, "TAKES", inputs);
+    let hosts = if spec.domains.is_empty() {
+        "no hosts".to_string()
+    } else {
+        spec.domains.join(", ")
+    };
+    row(ui, "REACHES", hosts);
+    row(ui, "VERSION", spec.version.to_string());
 }
 
 /// The code to type on the site, big enough to read across a room, and the
@@ -1066,6 +1151,59 @@ mod tests {
             text: "Run club_next_game again and tell me what changed.".into(),
         };
         assert_eq!(sent.try_recv().unwrap(), Command::Send(say));
+    }
+
+    #[test]
+    fn inspect_asks_the_node_and_shows_what_the_tool_takes_and_reaches() {
+        let (commands, sent) = mpsc::channel();
+        let (node, incoming) = mpsc::channel();
+        node.send(Incoming::Connected {
+            session: "main".into(),
+        })
+        .unwrap();
+        let saved = Event {
+            seq: 1,
+            parent: None,
+            session: "main".into(),
+            at: String::new(),
+            kind: EventKind::ScriptStep {
+                what: "status".into(),
+                text: "Saved club_next_game".into(),
+                body: None,
+            },
+        };
+        node.send(Incoming::Msg(ServerMsg::Event(saved))).unwrap();
+        let app = App::with_conn(
+            Conn::from_channels(commands, incoming),
+            "ws://test".into(),
+            "main".into(),
+        );
+        let mut h = Harness::new_ui_state(|ui, app: &mut App| app.draw(ui), app);
+        h.run_steps(3);
+        while sent.try_recv().is_ok() {}
+        h.get_by_label("Inspect").click();
+        h.step();
+        assert_eq!(sent.try_recv().unwrap(), Command::Send(ClientMsg::Tools));
+        let spec = ToolSpec {
+            name: "club_next_game".into(),
+            description: "The team's next game: opponent, time and field.".into(),
+            input_schema: serde_json::json!({
+                "type": "object",
+                "properties": {"team": {"type": "string"}}
+            }),
+            version: 2,
+            source: "script".into(),
+            domains: vec!["club.example".into()],
+            chest: None,
+        };
+        node.send(Incoming::Msg(ServerMsg::Tools { tools: vec![spec] }))
+            .unwrap();
+        h.run_steps(3);
+        assert!(h.query_by_label("team (string)").is_some());
+        assert!(h.query_by_label("club.example").is_some());
+        h.get_by_label("Hide").click();
+        h.step();
+        assert!(h.query_by_label("club.example").is_none());
     }
 
     #[test]
