@@ -85,7 +85,9 @@ pub struct Picker {
     pub selected: usize,
 }
 
+/// Lives for one keypress, so its size doesn't matter.
 #[derive(Clone, Debug, PartialEq)]
+#[allow(clippy::large_enum_variant)]
 pub enum Action {
     Send(ClientMsg),
     Quit,
@@ -378,6 +380,9 @@ impl App {
             EventKind::AgentSpawned { name, session } => {
                 self.note(format!("agent {name} spawned as session {session}"), false)
             }
+            EventKind::SessionClosed { reason } => {
+                self.note(format!("session closed: {reason}"), false)
+            }
             EventKind::VerifyRan {
                 why, exit, score, ..
             } => self.note(
@@ -389,6 +394,9 @@ impl App {
                 false,
             ),
             EventKind::Error { message } => self.note(message, true),
+            EventKind::ScriptStep { what, text, .. } => {
+                self.note(format!("{what} · {text}"), false)
+            }
         }
     }
 

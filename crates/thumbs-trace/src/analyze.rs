@@ -93,6 +93,8 @@ pub fn describe(kind: &EventKind) -> String {
             format!("job {job} {}", if *ok { "finished" } else { "failed" })
         }
         EventKind::AgentSpawned { name, session } => format!("agent {name} spawned as {session}"),
+        EventKind::SessionClosed { reason } => format!("session closed: {reason}"),
+        EventKind::ScriptStep { what, text, .. } => format!("script {what}  {}", clip(text, 100)),
         EventKind::Error { message } => format!("ERROR {}", clip(message, 100)),
         EventKind::VerifyRan {
             why,

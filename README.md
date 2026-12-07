@@ -16,7 +16,7 @@ These are where we're headed, not what's true today: How it works says what is.
 2. **Competitive on real benches:** Terminal-Bench 2.0 and Aider Polyglot, against Pi, Claude Code and Codex.
 3. **Any UI, several at once:** headless first, then a TUI, a Mac app, a web view, a voice loop and drastically small UIs, attached to the same node at the same time when you want.
 4. **Tools from anywhere:** built in, MCP servers, WASM components, text tools and Lua, all behind one interface and editable while sessions run.
-5. **Extensions in Lua.**  An adapter for a site or API, and the tools built on it, are Lua that a person or an agent can write, on a small set of host functions the harness owns.  The engine behind them is swappable, and no script or caller notices.
+5. **Extensions in Lua.**  An adapter for a site or API, and the tools built on it, are Lua that a person or an agent can write, on a small set of host functions the harness owns.  They run on [Lantern](https://github.com/lloyd/lantern), a sandboxed, deterministic dialect of Lua with hard limits.
 6. **Tool search that says why,** so a searcher can find, route to or build the tool the agent needs.
 7. **Subagents** the harness can spawn, list and talk to.
 8. **Live steering:** the user and other agents talk to a session while it works, and it answers without dropping what it's doing.
@@ -43,7 +43,7 @@ Each rule must always hold.  Changing one is an amendment, and Lloyd rules on am
 
 ### Shape
 
-1. **The harness is Rust; extensions are Lua.**  Engine, tools, UIs and the gate are Rust, in one Cargo workspace.  Three things can be in other languages, and none is ever part of the harness.  Extensions (adapters and the tools built on them) are Lua, live in `adapters/` and run only inside the script engine (rules 27 to 29).  A benchmark adapter in the benchmark's own language (Terminal-Bench's harness is Python) lives in `bench/`, outside the workspace, and drives `thumbs` through the CLI.  A UI in another language (a Swift shell for the Mac app) lives outside this repo and speaks the protocol.  Why: one language to build, test and read, and test glue never leaks into the core.
+1. **The harness is Rust; extensions are Lua.**  Engine, tools, UIs and the gate are Rust, in one Cargo workspace.  Four things can be in other languages, and none is ever part of the harness.  Extensions (adapters and the tools built on them) are Lua, live in `adapters/` and run only on Lantern (rules 27 to 29).  The Chrome extension that shows the node a site's traffic is JavaScript and HTML, since a browser runs nothing else, and lives in `extension/`.  A benchmark adapter in the benchmark's own language (Terminal-Bench's harness is Python) lives in `bench/`, outside the workspace, and drives `thumbs` through the CLI.  A UI in another language (a Swift shell for the Mac app) lives outside this repo and speaks the protocol.  Why: one language to build, test and read, and test glue never leaks into the core.
 2. **Tiny.**  The engine crate, `thumbs-core`, stays under 5,000 lines with tests excluded.  A feature that doesn't fit goes in a crate of its own, or nowhere.  Why: we can only trust an experiment on a harness we can read.
 3. **The engine never knows who's watching.**  No engine crate depends on a UI, and a UI depends on `thumbs-proto` and nothing else from the engine.  An in-process UI sends the same messages over a channel.  Why: to the node, a Mac app, a voice loop and a bench runner are the same kind of thing.
 4. **One protocol, many clients.**  Any number of clients can attach to a session at once.  They all see the same events in the same order, and any of them can send input.  A client can ask for a filtered stream, such as only messages and questions for a voice loop or a watch.  Why: a session today has a user on a laptop, the same user on a phone and an agent watching, all at once.
@@ -80,11 +80,11 @@ Each rule must always hold.  Changing one is an amendment, and Lloyd rules on am
 23. **Commit messages are in Lloyd's voice.**  `[area] lowercase imperative` titles (`[SOW <id>]` counts as the area), no em dashes, no agent attribution.  Why: one voice for everything someone reads.
 24. **Numbers come with the command that made them,** in this README, SOWs and commits.  Why: a claim about a harness is a measurement.
 25. **A new dependency says in its commit why it's worth carrying.**  Why: rule 2 is easier to keep one crate at a time.
-26. **The gate runs before every commit.**  `cargo xtask check` runs format, clippy with warnings as errors, tests, the line budget (rule 2), non-Rust code outside `bench/` and non-Lua code in `adapters/` (rule 1), stray docs (rule 20), TODOs (rule 21) and the commit title (rule 23).  A Claude Code hook in `.claude/settings.json` runs it, so no session can skip it.  Why: a rule an agent can break without noticing is a wish.
+26. **The gate runs before every commit.**  `cargo xtask check` runs format, clippy with warnings as errors, tests, the line budget (rule 2), non-Rust code outside `bench/`, except Lua in `adapters/` and JavaScript and HTML in `extension/` (rule 1), stray docs (rule 20), TODOs (rule 21) and the commit title (rule 23).  A Claude Code hook in `.claude/settings.json` runs it, so no session can skip it.  Why: a rule an agent can break without noticing is a wish.
 
 ### Extensions
 
-27. **Async all the way down.**  Nothing in the harness or in a script waits by holding a thread.  A script reads as straight-line code, and every host function that does I/O yields its coroutine while the harness drives the I/O, so one node runs many scripts at once and a cancel stops any of them between two steps.  Work that outlives a call is a job (rule 12): a poll, a subscription, a long-running export.  The harness owns its timer or connection, and the extension supplies handlers.  Each tick or delivery runs as a fresh, budgeted script, and what it finds arrives in the session's inbox as a message.  Why: an agent's tools wait on networks, people and other agents, and a harness that blocks on any of them can't answer while it waits.
+27. **Async all the way down.**  Nothing in the harness or in a script waits by holding a thread.  A script reads as straight-line code, and every host function that does I/O yields its coroutine while the harness drives the I/O, so one node runs many scripts at once.  Scripts never see a callback.  Fan-out returns results by position, and a run ends only when every branch has.  A cancel reaches a script at its next yield or fuel slice, and the script can't catch it.  Every host result is recorded in the order the script received it, so a run replays exactly.  Work that outlives a call is a job (rule 12): a poll, a subscription, a long-running export.  The harness owns its timer or connection, and the extension supplies handlers.  Each tick or delivery runs as a fresh, budgeted script, one at a time per job, and its state is saved only when it succeeds.  What it finds arrives in the session's inbox as a message.  Why: an agent's tools wait on networks, people and other agents, and a harness that blocks on any of them can't answer while it waits.
 28. **Scripts never hold a secret.**  The harness owns the network, credentials and policy.  It adds auth to a request the way the adapter's manifest says, sends requests only to hosts the manifest names, and strips credentials from everything a script, a trace or a fixture can see.  Why: a script is code an agent may have just written.
 29. **Every script runs on a budget, and its trace says what it did.**  Instructions, wall time, memory and requests are capped, and running out ends the run with a typed error.  Each request, store write and log line a script makes is an event under the call that ran it (rules 7 and 14).  Big bodies go to the blob store.  Why: a script is a loop the model wrote, and "what did it do?" should be as easy to answer as for any other tool.
 
@@ -101,8 +101,9 @@ The first version is on master: a node with sessions, inboxes and a live registr
 | `thumbs-model` | Streaming clients for OpenAI-compatible servers and the Anthropic Messages API |
 | `thumbs-tools` | read, write, edit, bash, grep, find, ls (Pi's set, in pure Rust), the edit designs (`edit_lines`, `edit_anchor`, `apply_patch`), the agent tools and `tool_put` |
 | `thumbs-mcp` | MCP servers as tools, over stdio or streamable HTTP |
+| `thumbs-script` | Lua extensions on Lantern: a thread per run, a scheduler that turns host yields into async host calls, `parallel` and `deadline`, JSON across the boundary, and budgets for fuel, wall time, memory and requests.  `Connect` is an adapter's host functions (`http.send`, `sleep`, `now`, `kv`, `log`) behind its manifest's hosts, with secrets redacted and every step an event.  `FakeNet` answers from fixtures, `Recorder` makes them, and `replay` delivers replies in a recorded run's order.  `capture` cleans what the teaching extension sends |
 | `thumbs-trace` | Reading, searching and analysing traces, the HTML pages and the `trace_*` tools the agent uses on itself |
-| `thumbs-web` | The node's HTTP endpoint: the WebSocket transport and a live web UI with no JavaScript |
+| `thumbs-web` | The node's HTTP endpoint: the WebSocket transport, a live web UI with no JavaScript, and `/capture` for the teaching extension |
 | `thumbs-tui` | The terminal client |
 | `thumbs-mac` | The Mac app (egui), and the bundler that builds `OpposableThumbs.app` |
 | `thumbs` | The binary: `node`, `run`, `attach`, `tools`, `trace`, `mcp`, `replay` |
@@ -204,6 +205,55 @@ restore_best = false        # a turn that ends below its best score puts back th
 Exit 0 from the verify command ends the turn, and a timeout scores 0.  A cancel or an urgent message stops a verify run, as it would a model call, and a stopped run scores nothing, so the turn's end scores the files again before it decides on a restore.  A cancelled turn is never restored, since a cancel means stop touching things.  The model never sees a verify run: each is a `verify.ran` event, and a restore is `files.restored`.  Their turns end `done: end_after_write`, `stuck: retry_fail_stop`, `done: verify passed` or `done: stop_after_no_gain`.  `bench/run_polyglot.py run --ot-verify` has thumbs call back into the bench (`run_polyglot.py verify`), which scores the work the way the bench will: with the exercise's own tests in place of whatever the model did to its copies, and cargo's `--no-fail-fast` for partial credit.
 
 Pi's prompt and tool text aren't ours to commit, so `python3 bench/pi_profile.py` pulls them out of a Pi session into `~/dev/ot-bench/pi-profile/`, and `bench/run_polyglot.py run --agent ot --thumbs-config FILE` runs one ablation into `runs/ot-<file name>-<timestamp>`.
+
+### Subagents
+
+`agent_spawn {name, task, tools, budget}` starts a subagent (rule 13): a session on the same node that works on its task and sends each reply to its parent's inbox.  `agent_list` shows the ones running, `agent_send` talks to one, and `agent_stop` stops one of your own children and closes it, mid-call if need be.  A stopped child sends nothing more.
+
+`budget = {turns, steps, tokens, minutes}` caps what a session spends over its life; any part left out is unlimited.  Steps (model calls) and tokens are checked before each model call, and a timer cuts off a call in flight when time runs out.  Running out ends the turn with `budget: <part>`, which the parent reads like any other ending, and closes the session.  `turns = 1` is a child that replies once and is gone.  A closed session emits `session.closed` with why, leaves the node and takes its children with it.  Its trace stays.  Budgets are session config, so a profile can set one for every session.
+
+### Adapters
+
+An adapter is a directory: `adapter.lua` returns its manifest, and `tools/<name>.lua` holds each saved tool.  The node loads every adapter under `~/.thumbs/adapters/` and under each path in `adapters = ["..."]` in the config; one that won't load is reported and skipped.  `adapters/demo` is a synthetic one:
+
+```lua
+return {
+  name = "demo",
+  hosts = {"api.example.com"},                -- the only hosts its scripts can reach
+  base_url = "https://api.example.com",
+  operations = {                              -- one tool each: demo_events {team, from, to}
+    events = {path = "/teams/{team}/events", query = {"from", "to"}, description = "..."},
+  },
+  tools = {next_events = {description = "...", input = {type = "object"}}},  -- tools/next_events.lua
+}
+```
+
+A manifest can say how to log in, and the harness does it for every script (rule 28):
+
+```lua
+auth = {
+  login = {url = "https://app.example.com/api/login",        -- POST unless method says otherwise
+           headers = {["Content-Type"] = "application/json"},
+           body = '{"email": "{{cred:email}}", "password": "{{cred:password}}"}'},
+  token = {json = "auth.access_token"},   -- or {cookie = "sid"}, or {header = "X-Token"}
+  send = {header = "Authorization", prefix = "Bearer "},     -- the default for a token that isn't a cookie
+  renew = {401},                          -- statuses that mean log in again; the default
+}
+```
+
+The placeholders are filled from the vault, escaped for the body's type, and only in the login: a script that writes `{{cred:password}}` sends exactly that.  The harness logs in when it has no token, adds it to each request to the adapter's hosts, and on a `renew` status logs in once more and retries, so the script never sees a 401.  Parallel branches that all fail log in once between them.  The token is kept in the vault, and every vault value for the adapter is redacted from what a script, a trace or a fixture sees.  A login is an `auth` step in the trace, with its status and no body.
+
+Operations and saved tools are registry tools named `<adapter>_<name>`, with the manifest's hosts as their domains, so `tool_search` finds them like any other.  `run {connection, source, args}` runs a script the model writes against any loaded adapter, and `tools.put` with the source `{"type": "script", "adapter": "demo", "source": "..."}` saves one as a tool.  Each request, store write and log line is a `script.step` event under the call, with bodies in blobs, and the last step says what the run used.  `thumbs tools` lists them all.
+
+### Teaching it a site
+
+`extension/` is a Chrome extension that shows a node a site's API.  Load it unpacked (`chrome://extensions`, developer mode, "Load unpacked"), open the site, and press Start in its popup with a capture name and the node's address (`http://127.0.0.1:7878` by default).  Then sign in fresh and use the site as usual.  It attaches Chrome's debugger to that tab alone, so Chrome shows a bar saying so, and closing the bar ends the capture.
+
+It sends each fetch, XHR and form post, with its response, to the node's `/capture` as a `capture.put`.  The node takes these only over loopback and only from an extension's origin, so a page in another tab can't feed it.  It takes every secret out before it stores anything (rule 28): a login's email and password become `{{cred:email}}` and `{{cred:password}}`, and auth headers, cookies, tokens in bodies and queries, and anything shaped like a JWT become `{{secret:NAME}}`, named for where the value first appeared.  The values go to the vault, under the capture's name: the macOS keychain, or `~/.thumbs/vault.json`, readable only by its owner, where there's no keychain.  Browser boilerplate headers are dropped too.  What's left goes to `~/.thumbs/captures/<name>.jsonl`, one exchange a line.  Captures of real accounts stay out of the tree (rule 19).
+
+Then ask for tools: `adapter_learn {capture, goal}` starts a builder subagent (rule 13) and returns at once.  The builder reads the capture with `capture_read`, writes `adapter.lua` and its tools with `adapter_write`, and tests them with `adapter_test`, first on fixtures made from the capture with no network, then live, until the goal's tool gives the right answer.  It reports to your inbox, and closes after three turns, 120 model calls, 4 million tokens or 30 minutes, whichever comes first.  Learned adapters go to `~/.thumbs/adapters/<capture>/` with their fixtures, outside the tree (rule 19), and their tools are registered as they're written.  A session that opened before them reaches them through `tool_search` and `tool_call` (rule 11), so a session that will learn tools should start in search mode or with a start list, which keeps both.  An `adapter_write` that doesn't load leaves the last one that did.
+
+`thumbs node --test-site` also serves a made-up club schedule site at `/site/`, with a JSON login (the account and password are printed, since they're test data), a bearer token and a session cookie, team events by date, and `POST /site/api/expire` to make every token stale.  A manifest reaches it as `127.0.0.1:PORT`: plain http is allowed only to a loopback host and port the manifest names.  `crates/thumbs/tests/learn.rs` runs the whole flow against it.
 
 ### Traces
 
