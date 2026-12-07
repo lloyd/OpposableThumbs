@@ -64,6 +64,11 @@ impl ToolResult {
 pub trait Tool: Send + Sync {
     fn spec(&self) -> ToolSpec;
     async fn call(&self, cx: ToolCx, input: Value) -> ToolResult;
+    /// What the tool runs, as (language, text), for clients to show: a
+    /// script's Lua, a command, a prompt.  None for one built into the node.
+    fn source(&self) -> Option<(String, String)> {
+        None
+    }
 }
 
 /// What a running tool can reach.  `call_seq` is the `tool.called` event this

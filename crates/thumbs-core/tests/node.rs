@@ -906,6 +906,18 @@ async fn tools_put_runs_a_command_and_announces_the_change() {
         panic!()
     };
     assert_eq!(tools[0].version, 2);
+    tx.send(ClientMsg::ToolSource {
+        name: "upper".into(),
+    })
+    .unwrap();
+    assert_eq!(
+        rx.recv().await.unwrap(),
+        ServerMsg::ToolSource {
+            name: "upper".into(),
+            language: "sh".into(),
+            source: Some("tr a-z A-Z".into()),
+        }
+    );
     let changes: Vec<(String, u32)> = node
         .events("main")
         .unwrap()

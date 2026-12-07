@@ -5,6 +5,7 @@ use serde_json::Value;
 use thumbs_proto::{EventKind, ServerMsg, SessionInfo, SessionState, ToolSpec};
 
 use crate::clock::clock;
+use crate::timeline::Timeline;
 
 #[derive(Clone, Debug, PartialEq)]
 pub enum Item {
@@ -109,6 +110,10 @@ pub struct Chat {
     pub researching: bool,
     /// The node's tools as it last listed them, for a card's Inspect.
     pub tools: Vec<ToolSpec>,
+    /// What tools run, by name, as the node last sent it: (language, text).
+    pub sources: std::collections::BTreeMap<String, (String, Option<String>)>,
+    /// This session's events as timed spans, for waterfalls and roll-ups.
+    pub timeline: Timeline,
 }
 
 /// What the sheet for a `secret.asked` shows.
@@ -136,11 +141,13 @@ impl Chat {
         let connected = self.connected;
         let offset = self.offset;
         let tools = std::mem::take(&mut self.tools);
+        let sources = std::mem::take(&mut self.sources);
         *self = Chat {
             sessions,
             connected,
             offset,
             tools,
+            sources,
             ..Chat::new(session)
         };
     }
@@ -149,6 +156,68 @@ impl Chat {
     /// A tool by its full name, as the node last listed it.
     pub fn tool(&self, name: &str) -> Option<&ToolSpec> {
         self.tools.iter().find(|t| t.name == name)
+    }
+
+    /// What the build panel counts for the turn under way: operations
+    /// mapped, requests made, and when the turn started (ms since epoch).
+    pub fn build_counts(&self) -> (u64, usize, Option<i64>) {
+        let start = self
+            .items
+            .iter()
+            .rposition(|i| matches!(i, Item::User { .. }))
+            .map_or(0, |n| n + 1);
+        let ops = self.items[start..]
+            .iter()
+            .filter_map(|i| match i {
+                Item::Status { text } => text
+                    .strip_prefix("Mapping ")?
+                    .split_whitespace()
+                    .next()?
+                    .parse::<u64>()
+                    .ok(),
+                _ => None,
+            })
+            .sum();
+        let turn = self.timeline.turns().saturating_sub(1);
+        let requests = self
+            .timeline
+            .of_turn(Some(turn))
+            .iter()
+            .filter(|s| s.kind == crate::timeline::SpanKind::Http)
+            .count();
+        let started = self
+            .timeline
+            .spans
+            .iter()
+            .rev()
+            .find(|s| s.kind == crate::timeline::SpanKind::Turn)
+            .zip(self.timeline.origin)
+            .map(|(s, o)| o + s.start);
+        (ops, requests, started)
+    }
+
+    /// The newest few lines of what the harness is doing this turn: status
+    /// lines and requests, oldest first.
+    pub fn ticker(&self, n: usize) -> Vec<String> {
+        let start = self
+            .items
+            .iter()
+            .rposition(|i| matches!(i, Item::User { .. }))
+            .map_or(0, |n| n + 1);
+        let mut lines: Vec<String> = self.items[start..]
+            .iter()
+            .filter_map(|i| match i {
+                Item::Status { text } => Some(text.clone()),
+                Item::Requests { last, .. } => Some(last.clone()),
+                Item::ToolsAdded { count, change, .. } if *count > 1 => {
+                    Some(format!("{count} tools {change}"))
+                }
+                _ => None,
+            })
+            .collect();
+        let keep = lines.len().saturating_sub(n);
+        lines.drain(..keep);
+        lines
     }
 
     /// Working on the user's behalf: a turn under way, or a researcher out.
@@ -176,6 +245,13 @@ impl Chat {
                 self.last_seq = self.last_seq.max(seq);
             }
             ServerMsg::Tools { tools } => self.tools = tools,
+            ServerMsg::ToolSource {
+                name,
+                language,
+                source,
+            } => {
+                self.sources.insert(name, (language, source));
+            }
             ServerMsg::Live { .. } => {}
             ServerMsg::Error { message } => {
                 self.items.push(Item::Error {
@@ -185,6 +261,7 @@ impl Chat {
             }
             ServerMsg::Event(e) if e.session == self.session => {
                 self.last_seq = self.last_seq.max(e.seq);
+                self.timeline.apply(&e.kind, &e.at);
                 let at = clock(&e.at, self.offset);
                 self.apply_kind(e.kind, at);
             }

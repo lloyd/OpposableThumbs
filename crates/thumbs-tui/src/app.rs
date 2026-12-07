@@ -183,7 +183,7 @@ impl App {
                 self.adopt_session_info(std::slice::from_ref(&session))
             }
             ServerMsg::Live { session, .. } if session == self.session => self.live = true,
-            ServerMsg::Live { .. } | ServerMsg::Tools { .. } => {}
+            ServerMsg::Live { .. } | ServerMsg::Tools { .. } | ServerMsg::ToolSource { .. } => {}
             ServerMsg::Error { message } => self.note(message, true),
             ServerMsg::Event(e) if e.session == self.session => {
                 if e.kind.traced() {

@@ -266,6 +266,9 @@ impl Tool for CodeTool {
     fn spec(&self) -> ToolSpec {
         self.spec.clone()
     }
+    fn source(&self) -> Option<(String, String)> {
+        Some(("lua".into(), self.source.clone()))
+    }
     async fn call(&self, cx: ToolCx, input: Json) -> ToolResult {
         run_code(&cx, &self.source, input).await
     }

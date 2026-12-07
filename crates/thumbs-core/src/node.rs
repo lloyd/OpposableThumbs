@@ -599,6 +599,21 @@ impl Node {
                 };
                 let _ = tx.send(value.map(|v| v.0));
             }
+            ClientMsg::ToolSource { name } => {
+                let entry = self
+                    .registry
+                    .get(&name)
+                    .ok_or_else(|| anyhow::anyhow!("no tool named {name:?}"))?;
+                let (language, source) = match entry.tool.source() {
+                    Some((l, s)) => (l, Some(s)),
+                    None => (String::new(), None),
+                };
+                reply(ServerMsg::ToolSource {
+                    name,
+                    language,
+                    source,
+                });
+            }
             ClientMsg::ToolsDrop { name } => {
                 if !self.unregister(&name) {
                     bail!("no tool named {name:?}");

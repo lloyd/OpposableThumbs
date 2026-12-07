@@ -67,6 +67,10 @@ pub enum ClientMsg {
     ToolsDrop {
         name: String,
     },
+    /// What a tool runs, for a client to show: its script, command or prompt.
+    ToolSource {
+        name: String,
+    },
     /// The user's answer to a `secret.asked`: the value, or none when they
     /// declined.  It goes to the vault, never into an event (rule 28).
     Secret {
@@ -110,6 +114,13 @@ pub enum ServerMsg {
     },
     Tools {
         tools: Vec<ToolSpec>,
+    },
+    /// The answer to `tool_source`: `language` is `lua`, `sh` or `prompt`,
+    /// and `source` is none for a tool built into the node.
+    ToolSource {
+        name: String,
+        language: String,
+        source: Option<String>,
     },
     Error {
         message: String,
