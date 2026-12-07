@@ -1236,7 +1236,7 @@ mod tests {
         assert!(h.query_by_label("team (string)").is_some());
         assert!(h.query_by_label("club.example").is_some());
         h.get_by_label("Hide").click();
-        h.step();
+        h.run_steps(3);
         assert!(h.query_by_label("club.example").is_none());
     }
 
