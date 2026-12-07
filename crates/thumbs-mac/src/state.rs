@@ -460,6 +460,89 @@ impl Chat {
     }
 }
 
+/// Where a turn has got to in making and using a tool, from the tools it
+/// called and what the harness said.  A stage with no event is skipped.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Stage {
+    Finding,
+    Making,
+    SigningIn,
+    Checking,
+    Ready,
+    Using,
+}
+
+impl Stage {
+    /// The few words the window shows for it.
+    pub fn headline(self) -> &'static str {
+        match self {
+            Stage::Finding => "Looking for a tool",
+            Stage::Making => "Making a tool",
+            Stage::SigningIn => "Waiting for you to sign in",
+            Stage::Checking => "Checking it works",
+            Stage::Ready => "Tool ready",
+            Stage::Using => "Using the tool",
+        }
+    }
+
+    fn of_tool(tool: &str) -> Option<Stage> {
+        Some(match tool {
+            "tool_search" => Stage::Finding,
+            "adapter_map" | "adapter_research" | "adapter_learn" | "adapter_ops"
+            | "adapter_write" => Stage::Making,
+            "sign_in" => Stage::SigningIn,
+            "adapter_test" => Stage::Checking,
+            "tool_save" => Stage::Ready,
+            "tool_call" => Stage::Using,
+            _ => return None,
+        })
+    }
+}
+
+impl Chat {
+    /// The stage of the turn under way, with the newest status line as its
+    /// detail.  Nothing once the turn is over: the answer speaks for itself.
+    pub fn stage(&self) -> Option<(Stage, Option<String>)> {
+        if !self.working {
+            return None;
+        }
+        let start = self
+            .items
+            .iter()
+            .rposition(|i| matches!(i, Item::User { .. }))
+            .map_or(0, |n| n + 1);
+        let mut stage = None;
+        let mut detail = None;
+        for item in &self.items[start..] {
+            match item {
+                Item::Tool(row) => {
+                    if let Some(s) = Stage::of_tool(&row.tool) {
+                        stage = Some(s);
+                        detail = None;
+                    }
+                }
+                Item::SignIn { done: false, .. } => stage = Some(Stage::SigningIn),
+                Item::SignIn { done: true, .. } if stage == Some(Stage::SigningIn) => {
+                    stage = Some(Stage::Making)
+                }
+                Item::ToolCard { .. } => {
+                    stage = Some(Stage::Ready);
+                    detail = None;
+                }
+                Item::Status { text } => {
+                    stage.get_or_insert(Stage::Making);
+                    detail = Some(text.clone());
+                }
+                _ => {}
+            }
+        }
+        if self.secret.is_some() {
+            stage = Some(Stage::SigningIn);
+        }
+        stage.map(|s| (s, detail))
+    }
+}
+
 /// The page and code in "Sign in at <url> with code <code>".
 fn sign_in_parts(text: &str) -> (String, String) {
     let rest = text.strip_prefix("Sign in at ").unwrap_or(text);
@@ -960,5 +1043,72 @@ mod tests {
                 },
             ]
         );
+    }
+
+    fn called(seq: u64, tool: &str) -> ServerMsg {
+        ev(
+            seq,
+            EventKind::ToolCalled {
+                call_id: format!("c{seq}"),
+                tool: tool.into(),
+                version: 1,
+                args: "{}".into(),
+                input: String::new(),
+            },
+        )
+    }
+
+    #[test]
+    fn the_headline_follows_the_turn_from_looking_to_using() {
+        let mut c = Chat::new("main");
+        let headline = |c: &Chat| c.stage().map(|(s, d)| (s, d.unwrap_or_default()));
+        c.apply(ev(
+            1,
+            EventKind::InboxReceived {
+                from: "user".into(),
+                text: "when's our next game?".into(),
+                urgent: false,
+            },
+        ));
+        c.apply(ev(2, EventKind::TurnStarted {}));
+        assert_eq!(c.stage(), None, "nothing has happened yet");
+        c.apply(called(3, "tool_search"));
+        assert_eq!(headline(&c), Some((Stage::Finding, String::new())));
+        c.apply(called(4, "adapter_research"));
+        c.apply(step(5, "status", "Reading the club's site"));
+        assert_eq!(
+            headline(&c),
+            Some((Stage::Making, "Reading the club's site".into()))
+        );
+        c.apply(ev(
+            6,
+            EventKind::SecretAsked {
+                ask: "s1".into(),
+                connection: "club".into(),
+                name: "cred:password".into(),
+                why: "to sign in".into(),
+                hidden: true,
+            },
+        ));
+        assert_eq!(c.stage().unwrap().0, Stage::SigningIn);
+        c.secret = None;
+        c.apply(called(7, "adapter_test"));
+        assert_eq!(c.stage().unwrap().0, Stage::Checking);
+        c.apply(step(8, "status", "Saved club_next_game"));
+        assert_eq!(headline(&c), Some((Stage::Ready, String::new())));
+        c.apply(called(9, "tool_call"));
+        assert_eq!(c.stage().unwrap().0, Stage::Using);
+        c.apply(ev(
+            10,
+            EventKind::TurnEnded {
+                reason: "done".into(),
+                ms: 9,
+                steps: 1,
+                tokens_in: 0,
+                tokens_out: 0,
+                cached: 0,
+            },
+        ));
+        assert_eq!(c.stage(), None, "the answer speaks for itself");
     }
 }
