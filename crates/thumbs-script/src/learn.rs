@@ -40,10 +40,15 @@ pub struct Learn {
     /// How a mapped adapter signs in, by host: the Lua of its manifest's
     /// `auth` table, from the node's config.
     pub sign_in: BTreeMap<String, String>,
+    /// The model a researcher runs on, merged over the session's: one that
+    /// can search and read the web.  None keeps the session's.
+    pub research: Option<Json>,
+    /// How the harness asks the user for a secret; None where it can't.
+    pub ask: Option<crate::research::Ask>,
 }
 
 pub fn tools(learn: Arc<Learn>) -> Vec<Arc<dyn Tool>> {
-    vec![
+    let base: Vec<Arc<dyn Tool>> = vec![
         Arc::new(LearnTool(learn.clone())),
         Arc::new(CaptureRead(learn.clone())),
         Arc::new(AdapterWrite(learn.clone())),
@@ -51,8 +56,11 @@ pub fn tools(learn: Arc<Learn>) -> Vec<Arc<dyn Tool>> {
         Arc::new(crate::map::AdapterMap(learn.clone())),
         Arc::new(crate::map::AdapterOps(learn.clone())),
         Arc::new(crate::map::ToolSave(learn.clone())),
-        Arc::new(crate::map::SignIn(learn)),
-    ]
+        Arc::new(crate::map::SignIn(learn.clone())),
+    ];
+    base.into_iter()
+        .chain(crate::research::tools(learn))
+        .collect()
 }
 
 pub(crate) fn spec(name: &str, description: &str, input_schema: Json) -> ToolSpec {

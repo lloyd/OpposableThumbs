@@ -70,6 +70,8 @@ pub async fn node(s: &Settings, cwd: PathBuf, main: bool) -> anyhow::Result<Arc<
                 vault: vault(s),
                 net,
                 sign_in: s.sign_in.clone(),
+                research: s.research.clone(),
+                ask: thumbs_script::research::dialog(),
             };
             for t in thumbs_script::learn::tools(Arc::new(learn)) {
                 node.register(t);

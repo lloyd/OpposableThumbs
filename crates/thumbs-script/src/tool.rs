@@ -316,6 +316,7 @@ pub(crate) fn step(cx: &ToolCx, e: Event) -> String {
     let body = body.map(|b| cx.host.put_blob(b.as_bytes()));
     let text: String = text.chars().take(LINE).collect();
     let line = format!("{what}: {text}");
+    crate::research::forward(cx, what, &text);
     cx.host.emit(
         &cx.session,
         Some(cx.call_seq),

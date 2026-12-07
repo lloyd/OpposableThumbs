@@ -56,6 +56,11 @@ pub struct ModelSettings {
     pub effort: Option<String>,
     #[serde(default)]
     pub headers: BTreeMap<String, String>,
+    /// Tools the Anthropic API runs itself, by name: `web_search` and
+    /// `web_fetch`.  Their calls and results come back in the model's own
+    /// turn and go back to it verbatim.  Others don't get them.
+    #[serde(default)]
+    pub server_tools: Vec<String>,
 }
 
 fn default_kind() -> String {
@@ -76,6 +81,7 @@ impl Default for ModelSettings {
             max_tokens: None,
             effort: None,
             headers: BTreeMap::new(),
+            server_tools: Vec::new(),
         }
     }
 }
