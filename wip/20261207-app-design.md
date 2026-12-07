@@ -33,6 +33,7 @@
 
 ## Done when
 
+- `a_researcher_builds_a_signed_in_tool_for_a_site_and_the_main_session_uses_it` runs the loop through the binary against the club stand-in, with a client answering the login. Done.
 - A recorded run of the Teamworks or GitHub demo shows each canvas moment from real events, and a test drives `state.rs` through all five tool states from a canned event stream.
 - A test shows a credential typed in the sheet in no event, trace line or model message.
 - `cargo xtask check` passes.

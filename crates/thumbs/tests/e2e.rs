@@ -1045,3 +1045,289 @@ async fn code_mode_calls_tools_from_a_script_and_saves_it_as_a_tool() {
         "{later}"
     );
 }
+
+/// A fake model for a session and the researcher it starts, which run at
+/// once: a request whose messages hold the researcher's task gets the
+/// researcher's script, any other the main one.  `{SITE}` in a call's
+/// arguments becomes the site's base, known only once the node is up.
+struct TwoFakes {
+    url: String,
+    seen: Arc<Mutex<Vec<(bool, Value)>>>,
+    site: Arc<Mutex<String>>,
+}
+
+impl TwoFakes {
+    async fn start(main: Vec<Reply>, research: Vec<Reply>) -> TwoFakes {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}/v1", listener.local_addr().unwrap());
+        let seen = Arc::new(Mutex::new(Vec::new()));
+        let site = Arc::new(Mutex::new(String::new()));
+        let (log, base) = (seen.clone(), site.clone());
+        tokio::spawn(async move {
+            let mut main = main.into_iter();
+            let mut research = research.into_iter();
+            loop {
+                let (mut sock, _) = listener.accept().await.unwrap();
+                let body = read_body(&mut sock).await;
+                let mine = body["messages"]
+                    .to_string()
+                    .contains("You connect a website");
+                log.lock().unwrap().push((mine, body));
+                let next = if mine { research.next() } else { main.next() };
+                let reply = match next.unwrap_or(Reply::Text("(done)")) {
+                    Reply::Call(name, args) => {
+                        let site = base.lock().unwrap().clone();
+                        let text = args.to_string().replace("{SITE}", &site);
+                        Reply::Call(name, serde_json::from_str(&text).unwrap())
+                    }
+                    r => r,
+                };
+                sock.write_all(sse(reply).as_bytes()).await.unwrap();
+                let _ = sock.shutdown().await;
+            }
+        });
+        TwoFakes { url, seen, site }
+    }
+
+    /// The last message of each request, researcher's or not.
+    fn results(&self, researcher: bool) -> Vec<String> {
+        self.seen
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|(r, _)| *r == researcher)
+            .map(|(_, b)| {
+                let m = b["messages"].as_array().unwrap();
+                m.last().unwrap()["content"]
+                    .as_str()
+                    .unwrap_or("")
+                    .to_string()
+            })
+            .collect()
+    }
+}
+
+const NEXT_GAME: &str = r#"
+local me = ops.me{}.body
+local fns = {}
+for i, t in ipairs(me.teams) do
+  fns[i] = function() return {team = t.name, events = ops.events{team = t.id}.body.events} end
+end
+local best
+for _, r in ipairs(parallel(fns)) do
+  for _, e in ipairs(r.events) do
+    if e.title:sub(1, 3) == "vs " and (best == nil or e.start < best.start) then
+      best = {team = r.team, start = e.start, title = e.title, place = e.place}
+    end
+  end
+end
+return best
+"#;
+
+/// What the researcher writes for the club site, read from "an open source
+/// client": a JSON login the harness replays, a bearer token, two calls.
+fn club_manifest(host: &str) -> String {
+    format!(
+        r#"return {{
+  name = "teamworks", description = "A club's teams and schedule",
+  hosts = {{"{host}"}},
+  base_url = "http://{host}/site",
+  auth = {{
+    login = {{url = "http://{host}/site/api/login", headers = {{["Content-Type"] = "application/json"}},
+             body = '{{"email": "{{{{cred:email}}}}", "password": "{{{{cred:password}}}}"}}'}},
+    token = {{json = "auth.access_token"}},
+    send = {{header = "Authorization", prefix = "Bearer "}},
+  }},
+  operations = {{
+    me = {{path = "/api/me", description = "The account and its teams"}},
+    events = {{path = "/api/teams/{{team}}/events", query = {{"from", "to"}}, description = "A team's events"}},
+  }},
+}}"#
+    )
+}
+
+/// The whole demo with the model scripted: the main session finds no tool
+/// and hands the site to a researcher, which writes an adapter, has the
+/// harness ask the watching client for the login, tests a Lua tool live
+/// and saves it; its report wakes the main session, which finds the saved
+/// tool and answers.  The password is in no trace.
+#[tokio::test]
+async fn a_researcher_builds_a_signed_in_tool_for_a_site_and_the_main_session_uses_it() {
+    let prompt = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../demo/connect.txt");
+    let s = Scratch::new(
+        "research",
+        &format!(
+            "[profiles.connect]\nsystem_prompt_file = {:?}\n[profiles.connect.tools]\n\
+             start = [\"adapter_map\", \"adapter_ops\", \"adapter_test\", \"tool_save\", \
+             \"sign_in\", \"adapter_research\"]\n",
+            prompt.display().to_string()
+        ),
+    );
+    let fakes = TwoFakes::start(
+        vec![
+            Reply::Call(
+                "tool_search".into(),
+                json!({"looking_for": "next soccer game on teamworks", "goal": "answer"}),
+            ),
+            Reply::Call(
+                "adapter_research".into(),
+                json!({"site": "teamworks.com", "name": "teamworks", "goal": "the next game"}),
+            ),
+            Reply::Text("A researcher is connecting Teamworks."),
+            Reply::Call(
+                "tool_search".into(),
+                json!({"looking_for": "next game teamworks", "goal": "answer"}),
+            ),
+            Reply::Call(
+                "tool_call".into(),
+                json!({"name": "teamworks_next_game", "input": {}}),
+            ),
+            Reply::Text("Saturday: vs Real Salt Lake U17."),
+        ],
+        vec![
+            Reply::Call(
+                "note".into(),
+                json!({"text": "No public API; reading an open source client"}),
+            ),
+            Reply::Call(
+                "adapter_write".into(),
+                json!({"name": "teamworks", "manifest": club_manifest("{SITE}")}),
+            ),
+            Reply::Call(
+                "credential_ask".into(),
+                json!({"connection": "teamworks", "name": "cred:email", "why": "Your Teamworks login"}),
+            ),
+            Reply::Call(
+                "credential_ask".into(),
+                json!({"connection": "teamworks", "name": "cred:password", "why": "Your Teamworks login"}),
+            ),
+            Reply::Call(
+                "adapter_test".into(),
+                json!({"adapter": "teamworks", "source": NEXT_GAME, "live": true}),
+            ),
+            Reply::Call(
+                "tool_save".into(),
+                json!({"adapter": "teamworks", "name": "next_game",
+                       "description": "The next game across the user's teams: when, where, who",
+                       "input": {"type": "object"}, "source": NEXT_GAME}),
+            ),
+            Reply::Text("Made teamworks_next_game; it answers live."),
+        ],
+    )
+    .await;
+    let home = s.root.join("home");
+    std::fs::create_dir_all(&home).unwrap();
+    let mut child = Command::new(BIN)
+        .arg("--config")
+        .arg(s.root.join("config.toml"))
+        .arg("--trace-dir")
+        .arg(s.traces())
+        .args(["node", "--base-url", &fakes.url, "--model", "fake", "--cwd"])
+        .arg(s.work())
+        .args([
+            "--profile",
+            "connect",
+            "--listen",
+            "127.0.0.1:0",
+            "--test-site",
+        ])
+        .env("HOME", &home)
+        .env("NO_PROXY", "127.0.0.1")
+        .stdout(Stdio::piped())
+        .stderr(Stdio::inherit())
+        .kill_on_drop(true)
+        .spawn()
+        .unwrap();
+    let mut out = BufReader::new(child.stdout.take().unwrap()).lines();
+    let first = timeout(WAIT, out.next_line())
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+    let ws = first
+        .split_whitespace()
+        .find_map(|w| w.strip_prefix("ws://"))
+        .map(|w| format!("ws://{}", w.trim_end_matches([')', ','])))
+        .unwrap_or_else(|| panic!("no ws url in {first:?}"));
+    let host = ws
+        .trim_start_matches("ws://")
+        .split('/')
+        .next()
+        .unwrap()
+        .to_string();
+    tokio::spawn(async move { while let Ok(Some(_)) = out.next_line().await {} });
+    *fakes.site.lock().unwrap() = host.clone();
+
+    let mut app = ws_client(&ws).await;
+    ws_send(
+        &mut app,
+        ClientMsg::Say {
+            session: "main".into(),
+            text: "When is my kid's next soccer game?".into(),
+        },
+    )
+    .await;
+    let password = thumbs_script::testsite::PASSWORD;
+    let mut statuses = vec![];
+    let mut turns = 0;
+    let mut answer = String::new();
+    while turns < 2 {
+        let ServerMsg::Event(e) = ws_next(&mut app).await else {
+            continue;
+        };
+        match e.kind {
+            EventKind::SecretAsked { ask, name, .. } => {
+                let value = if name == "cred:email" {
+                    thumbs_script::testsite::EMAIL
+                } else {
+                    password
+                };
+                ws_send(
+                    &mut app,
+                    ClientMsg::Secret {
+                        ask,
+                        value: Some(thumbs_proto::Hidden(value.into())),
+                    },
+                )
+                .await;
+            }
+            EventKind::ScriptStep { what, text, .. } if what == "status" => statuses.push(text),
+            EventKind::Message { role, text, .. } if role == "assistant" => answer = text,
+            EventKind::TurnEnded { .. } => turns += 1,
+            _ => {}
+        }
+    }
+    let research = fakes.results(true);
+    assert!(
+        research
+            .iter()
+            .any(|r| r.contains("Saved and loaded teamworks")),
+        "{research:#?}"
+    );
+    assert!(
+        research.iter().any(|r| r.contains("vs Real Salt Lake U17")),
+        "{research:#?}"
+    );
+    let main = fakes.results(false);
+    assert!(
+        main.iter().any(|r| r.contains("vs Real Salt Lake U17")),
+        "{main:#?}"
+    );
+    assert_eq!(answer, "Saturday: vs Real Salt Lake U17.");
+    let shown = statuses.join("\n");
+    for line in [
+        "Researching how to connect teamworks.com",
+        "No public API; reading an open source client",
+        "Saved your teamworks password",
+    ] {
+        assert!(shown.contains(line), "no {line:?} in\n{shown}");
+    }
+    for f in std::fs::read_dir(s.traces()).unwrap() {
+        let text = std::fs::read_to_string(f.unwrap().path()).unwrap_or_default();
+        assert!(!text.contains(password), "the password is in a trace");
+    }
+    assert!(
+        home.join(".thumbs/adapters/teamworks/tools/next_game.lua")
+            .exists()
+    );
+}
