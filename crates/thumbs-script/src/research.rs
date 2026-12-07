@@ -130,7 +130,7 @@ Sign-in, in the auth table, the harness's job:
 - A login with email and password, replayed by the harness: auth = {login = {url = "...", headers = {["Content-Type"] = "application/json"}, body = '{"email": "{{cred:email}}", "password": "{{cred:password}}"}'}, token = {json = "path.to.token"}, send = {header = "Authorization", prefix = "Bearer "}}, or token = {cookie = "session"} for a cookie. Then credential_ask for cred:email and cred:password. The placeholders are filled only in the login.
 - OAuth's device flow, if the site offers it and an app is configured: call sign_in.
 
-A tool script reads the global `args` and returns its answer. Call operations as ops.<operation>{...}, which returns the decoded body; or http.send{method, url, headers, body}, which returns {status, headers, body}. Also json.decode and json.encode, parallel{f, g} to fetch at once (results in order), now() in milliseconds, log(level, msg). There is no os or io. Never put a credential, token or placeholder in a script.
+A tool script reads the global `args` and returns its answer. Call operations as ops.<operation>{...}, which returns {status, body} with the body decoded; or http.send{method, url, headers, body}, which returns {status, headers, body}. Also json.decode and json.encode, parallel{f, g} to fetch at once (results in order), now() in milliseconds, log(level, msg). There is no os or io. Never put a credential, token or placeholder in a script.
 
 Test with adapter_test with live = true and fix until the goal's tool gives the right answer. Then reply with: the tools you made and what each answers, the live answer to the goal, and anything the user still has to do. Then stop.
 "#;

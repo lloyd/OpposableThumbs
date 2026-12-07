@@ -400,7 +400,9 @@ impl Tool for AdapterTest {
         spec(
             "adapter_test",
             "Run one of an adapter's tools, or a Lua source, on fixtures made from its capture \
-             (no network), or live. Shows the answer and every request it made.",
+             (no network), or live. Shows the answer and every request it made. In Lua, \
+             ops.<operation>{...} returns {status, body}, the body decoded from JSON; now() is \
+             the time in milliseconds, and there is no os or io.",
             json!({
                 "type": "object",
                 "properties": {
