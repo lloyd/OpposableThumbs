@@ -2,8 +2,11 @@
 //! instead of calling them a turn at a time.  `tools.call(name, args)`, or
 //! `tools.<name>{...}`, calls any registered tool as a traced child of the
 //! run (rule 7), and `parallel` runs calls at once.  A script that works can
-//! be saved with `code_save` and becomes a tool like any other.
+//! be saved with `code_save` and becomes a tool like any other, kept as
+//! `<name>.lua` in the scripts dir, its spec on the first line, so the next
+//! node loads it too.
 
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -41,8 +44,51 @@ is the same. A failed call raises an error, which pcall catches. parallel{f, g} 
 at once and returns their results in order. Also json.encode/decode, log(level, msg), now(). \
 The input is the global `args`; return the answer, and keep it small.";
 
-pub fn tools() -> Vec<Arc<dyn Tool>> {
-    vec![Arc::new(CodeRun), Arc::new(CodeSave)]
+/// `code_run` and `code_save`, which keeps scripts in `dir` when it's given.
+pub fn tools(dir: Option<PathBuf>) -> Vec<Arc<dyn Tool>> {
+    vec![Arc::new(CodeRun), Arc::new(CodeSave { dir })]
+}
+
+/// Where a spec line starts.
+const HEAD: &str = "-- tool: ";
+
+/// The scripts saved in `dir`, as tools.  One that won't read is skipped.
+pub fn load(dir: &Path) -> Vec<Arc<dyn Tool>> {
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return Vec::new();
+    };
+    let mut paths: Vec<PathBuf> = entries
+        .filter_map(|e| e.ok().map(|e| e.path()))
+        .filter(|p| p.extension().is_some_and(|x| x == "lua"))
+        .collect();
+    paths.sort();
+    let mut out = Vec::new();
+    for p in paths {
+        let Ok(text) = std::fs::read_to_string(&p) else {
+            continue;
+        };
+        let Some((head, source)) = text.split_once('\n') else {
+            continue;
+        };
+        let Some(head) = head.strip_prefix(HEAD) else {
+            continue;
+        };
+        let Ok(mut spec) = serde_json::from_str::<ToolSpec>(head) else {
+            eprintln!("skipping {}: its first line isn't a tool spec", p.display());
+            continue;
+        };
+        spec.source = "script".into();
+        out.push(saved(spec, source.to_string()));
+    }
+    out
+}
+
+/// A script as `load` reads it back.
+fn file_text(spec: &ToolSpec, source: &str) -> String {
+    format!(
+        "{HEAD}{}\n{source}",
+        serde_json::to_string(spec).unwrap_or_default()
+    )
 }
 
 /// The tool `ToolSource::Code` makes.
@@ -145,7 +191,9 @@ impl Tool for CodeRun {
     }
 }
 
-struct CodeSave;
+struct CodeSave {
+    dir: Option<PathBuf>,
+}
 
 #[async_trait]
 impl Tool for CodeSave {
@@ -184,6 +232,14 @@ impl Tool for CodeSave {
                 .unwrap_or(json!({"type": "object"})),
         );
         s.source = "script".into();
+        if let Some(dir) = &self.dir {
+            let written = std::fs::create_dir_all(dir).and_then(|_| {
+                std::fs::write(dir.join(format!("{name}.lua")), file_text(&s, source))
+            });
+            if let Err(e) = written {
+                return ToolResult::err(format!("can't keep {name} in {}: {e}", dir.display()));
+            }
+        }
         match cx
             .host
             .put_tool(

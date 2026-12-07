@@ -989,20 +989,32 @@ async fn code_mode_calls_tools_from_a_script_and_saves_it_as_a_tool() {
             json!({"name": "echo_twice", "input": {"x": "saved"}}),
         ),
         Reply::Text("echoed"),
+        // A new node finds the script it saved.
+        Reply::Call(
+            "tool_search".into(),
+            json!({"looking_for": "echo something twice", "goal": "echo"}),
+        ),
+        Reply::Call(
+            "tool_call".into(),
+            json!({"name": "echo_twice", "input": {"x": "later"}}),
+        ),
+        Reply::Text("echoed again"),
     ])
     .await;
-    let o = s
-        .out(
-            Some(&fake),
-            &["run", "--json", "--profile", "code", "echo twice"],
-        )
-        .await;
-    assert!(
-        o.status.success(),
-        "{}\n{}",
-        String::from_utf8_lossy(&o.stdout),
-        String::from_utf8_lossy(&o.stderr)
-    );
+    let home = s.root.join("home");
+    std::fs::create_dir_all(&home).unwrap();
+    for text in ["echo twice", "echo twice again"] {
+        let mut c = s.cmd(Some(&fake), &["run", "--json", "--profile", "code", text]);
+        c.env("HOME", &home);
+        let o = timeout(WAIT, c.output()).await.unwrap().unwrap();
+        assert!(
+            o.status.success(),
+            "{}\n{}",
+            String::from_utf8_lossy(&o.stdout),
+            String::from_utf8_lossy(&o.stderr)
+        );
+    }
+    assert!(home.join(".thumbs/scripts/echo_twice.lua").exists());
     let reqs = fake.requests();
     let first = tool_names(&reqs[0]);
     assert!(first.contains(&"code_run".to_string()), "{first:?}");
@@ -1025,5 +1037,10 @@ async fn code_mode_calls_tools_from_a_script_and_saves_it_as_a_tool() {
     assert!(
         saved.contains("one-saved") && saved.contains("two-saved"),
         "{saved}"
+    );
+    let later = result(7);
+    assert!(
+        later.contains("one-later") && later.contains("two-later"),
+        "{later}"
     );
 }

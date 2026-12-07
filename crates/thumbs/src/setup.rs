@@ -55,7 +55,11 @@ pub async fn node(s: &Settings, cwd: PathBuf, main: bool) -> anyhow::Result<Arc<
         for t in thumbs_script::tool::tools(adapters.clone()) {
             node.register(t);
         }
-        for t in thumbs_script::code::tools() {
+        let scripts = s.home.join(".thumbs/scripts");
+        for t in thumbs_script::code::load(&scripts) {
+            node.register(t);
+        }
+        for t in thumbs_script::code::tools(Some(scripts)) {
             node.register(t);
         }
         if let Some(net) = net() {
