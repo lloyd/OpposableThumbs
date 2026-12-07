@@ -12,7 +12,7 @@ use thumbs_proto::ClientMsg;
 
 use crate::conn::{Conn, Incoming};
 use crate::md::{self, Block, Inline, Line};
-use crate::state::{Chat, Item, ToolRow};
+use crate::state::{Chat, Item, Stage, ToolRow};
 
 // The light "bone" appearance of the design guide.  Copper fills take ink
 // labels; copper as text or a line is the darker copper, which reads on bone.
@@ -344,6 +344,15 @@ impl App {
             .frame(bar.inner_margin(Margin::same(14)))
             .resizable(false)
             .show(ui, |ui| self.composer(ui));
+        if let Some((stage, detail)) = self.chat.stage() {
+            egui::Panel::top("stage")
+                .frame(
+                    egui::Frame::new()
+                        .fill(BONE)
+                        .inner_margin(Margin::symmetric(18, 12)),
+                )
+                .show(ui, |ui| stage_ui(ui, stage, detail.as_deref()));
+        }
         let body = egui::Frame::new()
             .fill(BONE)
             .inner_margin(Margin::symmetric(18, 0));
@@ -490,6 +499,25 @@ fn item_ui(ui: &mut egui::Ui, n: usize, item: &Item) {
         }
         Item::Tool(row) => tool_ui(ui, n, row),
     }
+}
+
+/// The one headline: what thumbs is doing for you right now, and the
+/// newest thing the harness said under it.
+fn stage_ui(ui: &mut egui::Ui, stage: Stage, detail: Option<&str>) {
+    ui.horizontal(|ui| {
+        ui.add(egui::Spinner::new().size(18.0).color(ACCENT));
+        ui.vertical(|ui| {
+            ui.label(
+                RichText::new(stage.headline())
+                    .size(20.0)
+                    .strong()
+                    .color(STRONG),
+            );
+            if let Some(d) = detail {
+                ui.label(RichText::new(one_line(d, 90)).color(MUTED));
+            }
+        });
+    });
 }
 
 /// A step of the harness's work: a spinner while it's under way, a check
@@ -1013,6 +1041,14 @@ mod tests {
             role: "user".into(),
             text: "When is my kid's next soccer game?".into(),
             from: None,
+        });
+        send(EventKind::TurnStarted {});
+        send(EventKind::ToolCalled {
+            call_id: "c1".into(),
+            tool: "adapter_research".into(),
+            version: 1,
+            args: r#"{"site":"teamworks.com"}"#.into(),
+            input: String::new(),
         });
         send(step("status", "Looking for teamworks.com's published API"));
         send(step("status", "Researching how to connect teamworks.com"));
