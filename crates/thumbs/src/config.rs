@@ -78,6 +78,9 @@ pub struct Settings {
     /// How a site mapped from its API signs in, by host, as the Lua of an
     /// adapter's `auth` table: `[sign_in."api.github.com".device]`.
     pub sign_in: BTreeMap<String, String>,
+    /// The model `adapter_research` runs its researcher on, merged over the
+    /// session's: `[research.model]`.
+    pub research: Option<serde_json::Value>,
 }
 
 fn home() -> PathBuf {
@@ -210,6 +213,15 @@ pub fn resolve(
         Some(_) => bail!("sign_in must be a table of hosts"),
         None => {}
     }
+    let research = match table.remove("research") {
+        Some(Value::Table(mut r)) => match r.remove("model") {
+            Some(m @ Value::Table(_)) => Some(serde_json::to_value(m)?),
+            Some(_) => bail!("[research.model] must be a table"),
+            None => None,
+        },
+        Some(_) => bail!("research must be a table, like [research.model]"),
+        None => None,
+    };
     let mut preset = None;
     if let Some(Value::Table(tools)) = table.get_mut("tools")
         && tools.get("start").and_then(Value::as_str) == Some("pi")
@@ -256,6 +268,7 @@ pub fn resolve(
         captures: home().join(".thumbs/captures"),
         home: home(),
         sign_in,
+        research,
     })
 }
 

@@ -34,6 +34,7 @@ pub(crate) fn status(cx: &ToolCx, text: &str) {
             body: None,
         },
     );
+    crate::research::forward(cx, "status", text);
 }
 
 /// Registers every tool of `a` with the node, returning their names.
@@ -176,7 +177,7 @@ impl AdapterMap {
         }
         Err(format!(
             "{site} publishes no API description that I can find. To connect it anyway, \
-             watch the user use it with a capture and build it with adapter_learn."
+             call adapter_research: a researcher finds another way in."
         ))
     }
 
@@ -533,6 +534,11 @@ impl SignIn {
                 body: None,
             },
         );
+        crate::research::forward(
+            cx,
+            "sign_in",
+            &format!("Sign in at {uri} with code {user_code}"),
+        );
         open_browser(uri);
         let mut every = code["interval"].as_u64().unwrap_or(5).max(1);
         let expires = code["expires_in"].as_u64().unwrap_or(900);
@@ -578,7 +584,7 @@ impl SignIn {
 }
 
 /// Opens the approval page for the user, where the node runs on their own Mac.
-fn open_browser(url: &str) {
+pub(crate) fn open_browser(url: &str) {
     if cfg!(target_os = "macos") && std::env::var_os("THUMBS_NO_BROWSER").is_none() {
         let _ = std::process::Command::new("open").arg(url).spawn();
     }

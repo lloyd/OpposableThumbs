@@ -7,6 +7,11 @@
 //! came.  The loop's `ChatMessage` has no room for them, so the client keeps
 //! every response's blocks by its place in the conversation and puts them
 //! back when that turn is sent again.
+//!
+//! Server tools (web search and fetch) run inside the model's turn: their
+//! calls and results are blocks of the response, kept and sent back like
+//! thinking, and a turn the API pauses mid-search is resumed here, so the
+//! loop sees one finished turn.
 
 use std::collections::{BTreeMap, HashMap};
 use std::sync::Mutex;
@@ -27,6 +32,8 @@ const VERSION: &str = "2023-06-01";
 /// as the answer, so this leaves room to think and then write a whole file.
 /// Every Claude model from the 4 family on takes at least this much.
 const DEFAULT_MAX_TOKENS: u32 = 32000;
+/// How many times one turn is resumed after the API pauses it.
+const MAX_RESUMES: usize = 8;
 
 /// One assistant turn as the API sent it, kept so it can go back verbatim.
 struct Turn {
@@ -43,6 +50,7 @@ pub struct AnthropicModel {
     temperature: Option<f32>,
     max_tokens: u32,
     effort: Option<String>,
+    server_tools: Vec<Value>,
     headers: HeaderMap,
     /// Turns that carried thinking, by their index in the conversation.  A
     /// session's history only grows (rule 11), so an index names one turn.
@@ -81,6 +89,11 @@ impl AnthropicModel {
             temperature: s.temperature,
             max_tokens: s.max_tokens.unwrap_or(DEFAULT_MAX_TOKENS),
             effort: s.effort.clone().filter(|e| !e.trim().is_empty()),
+            server_tools: s
+                .server_tools
+                .iter()
+                .map(|t| server_tool(t))
+                .collect::<anyhow::Result<_>>()?,
             headers,
             turns: Mutex::new(HashMap::new()),
             replay: AtomicBool::new(true),
@@ -136,15 +149,18 @@ impl AnthropicModel {
         {
             block["cache_control"] = json!({"type": "ephemeral"});
         }
-        if !req.tools.is_empty() {
-            body["tools"] = req
-                .tools
-                .iter()
-                .map(|t| json!({"name": t.name, "description": t.description, "input_schema": t.input_schema}))
-                .collect();
-            if let Some(last) = body["tools"].as_array_mut().and_then(|t| t.last_mut()) {
+        if !req.tools.is_empty() || !self.server_tools.is_empty() {
+            // Server tools first, so the breakpoint lands on the last of ours.
+            let mut tools = self.server_tools.clone();
+            tools.extend(req.tools.iter().map(
+                |t| json!({"name": t.name, "description": t.description, "input_schema": t.input_schema}),
+            ));
+            if !req.tools.is_empty()
+                && let Some(last) = tools.last_mut()
+            {
                 last["cache_control"] = json!({"type": "ephemeral"});
             }
+            body["tools"] = Value::Array(tools);
         }
         if let Some(t) = self.temperature {
             body["temperature"] = json!(t);
@@ -196,6 +212,17 @@ impl AnthropicModel {
         }
         Ok((s, ttft.unwrap_or(0)))
     }
+}
+
+/// A server tool's declaration, from its name.
+fn server_tool(name: &str) -> anyhow::Result<Value> {
+    Ok(match name {
+        "web_search" => {
+            json!({"type": "web_search_20260318", "name": "web_search", "max_uses": 10})
+        }
+        "web_fetch" => json!({"type": "web_fetch_20260318", "name": "web_fetch", "max_uses": 20}),
+        other => bail!("unknown server tool {other:?}: use web_search or web_fetch"),
+    })
 }
 
 /// Whether a refusal is about replayed thinking: a signature bound to another
@@ -271,7 +298,7 @@ fn text_block(text: &str) -> Option<Value> {
 }
 
 enum Block {
-    Text(String),
+    Text(String, Vec<Value>),
     /// Thinking text is often empty (the API omits it by default) while the
     /// signature still carries the reasoning, so the block is kept regardless.
     Thinking {
@@ -282,6 +309,12 @@ enum Block {
     ToolUse {
         id: String,
         name: String,
+        json: String,
+    },
+    /// A server tool's call or result, kept whole to go back verbatim.  A
+    /// call's input streams in as JSON like a tool's.
+    Server {
+        block: Value,
         json: String,
     },
     Other,
@@ -320,7 +353,7 @@ impl Stream {
                 let cb = &v["content_block"];
                 let s = |k: &str| cb.get(k).and_then(Value::as_str).unwrap_or("").to_string();
                 let block = match cb.get("type").and_then(Value::as_str) {
-                    Some("text") => Block::Text(s("text")),
+                    Some("text") => Block::Text(s("text"), Vec::new()),
                     Some("thinking") => Block::Thinking {
                         thinking: s("thinking"),
                         signature: s("signature"),
@@ -331,6 +364,12 @@ impl Stream {
                         name: s("name"),
                         json: String::new(),
                     },
+                    Some(t) if t == "server_tool_use" || t.ends_with("_tool_result") => {
+                        Block::Server {
+                            block: cb.clone(),
+                            json: String::new(),
+                        }
+                    }
                     _ => Block::Other,
                 };
                 self.blocks.insert(index, block);
@@ -342,7 +381,7 @@ impl Stream {
                     ("text_delta", block) if !s("text").is_empty() => {
                         on_delta(s("text"));
                         self.text.push_str(s("text"));
-                        if let Some(Block::Text(t)) = block {
+                        if let Some(Block::Text(t, _)) = block {
                             t.push_str(s("text"));
                         }
                         return Ok(true);
@@ -350,6 +389,15 @@ impl Stream {
                     ("input_json_delta", Some(Block::ToolUse { json, .. })) => {
                         json.push_str(s("partial_json"));
                         return Ok(true);
+                    }
+                    ("input_json_delta", Some(Block::Server { json, .. })) => {
+                        json.push_str(s("partial_json"));
+                        return Ok(true);
+                    }
+                    ("citations_delta", Some(Block::Text(_, cites))) => {
+                        if let Some(c) = d.get("citation") {
+                            cites.push(c.clone());
+                        }
                     }
                     ("thinking_delta", block) => {
                         self.reasoning_chars += s("thinking").len();
@@ -401,9 +449,28 @@ impl Stream {
     }
 
     fn thought(&self) -> bool {
-        self.blocks
-            .values()
-            .any(|b| matches!(b, Block::Thinking { .. } | Block::Redacted(_)))
+        self.blocks.values().any(|b| {
+            matches!(
+                b,
+                Block::Thinking { .. } | Block::Redacted(_) | Block::Server { .. }
+            ) || matches!(b, Block::Text(_, c) if !c.is_empty())
+        })
+    }
+
+    /// Appends `next`, the rest of a turn the API paused: its blocks after
+    /// this one's, its usage added on.
+    fn absorb(&mut self, next: Stream) {
+        let base = self.blocks.keys().next_back().map_or(0, |k| k + 1);
+        for (k, b) in next.blocks {
+            self.blocks.insert(base + k, b);
+        }
+        self.text.push_str(&next.text);
+        self.reasoning_chars += next.reasoning_chars;
+        self.usage.prompt += next.usage.prompt;
+        self.usage.cached += next.usage.cached;
+        self.usage.completion += next.usage.completion;
+        self.finish = next.finish;
+        self.done = next.done;
     }
 
     /// The response's content blocks in order, as the next request should
@@ -413,7 +480,10 @@ impl Stream {
         self.blocks
             .values()
             .filter_map(|b| match b {
-                Block::Text(t) => text_block(t),
+                Block::Text(t, cites) if !cites.is_empty() && !t.is_empty() => {
+                    Some(json!({"type": "text", "text": t, "citations": cites}))
+                }
+                Block::Text(t, _) => text_block(t),
                 Block::Thinking {
                     thinking,
                     signature,
@@ -424,6 +494,13 @@ impl Stream {
                 Block::ToolUse { id, name, json } => Some(
                     json!({"type": "tool_use", "id": id, "name": name, "input": tool_input(json)}),
                 ),
+                Block::Server { block, json } => {
+                    let mut b = block.clone();
+                    if !json.is_empty() {
+                        b["input"] = tool_input(json);
+                    }
+                    Some(b)
+                }
                 Block::Other => None,
             })
             .collect()
@@ -493,13 +570,32 @@ impl Model for AnthropicModel {
         on_delta: &mut (dyn for<'a> FnMut(&'a str) + Send),
     ) -> anyhow::Result<ChatResponse> {
         let (body, replayed) = self.body(req, self.replay.load(Ordering::Relaxed));
-        let (s, ttft) = match self.stream(&body, on_delta).await {
+        let (mut body, mut s, ttft) = match self.stream(&body, on_delta).await {
             Err(e) if replayed && refused_thinking(&e) => {
                 self.replay.store(false, Ordering::Relaxed);
-                self.stream(&self.body(req, false).0, on_delta).await?
+                let body = self.body(req, false).0;
+                let (s, t) = self.stream(&body, on_delta).await?;
+                (body, s, t)
             }
-            r => r?,
+            r => {
+                let (s, t) = r?;
+                (body, s, t)
+            }
         };
+        // A long server-tool turn comes back paused; sending it back as it
+        // stands lets the model carry on where it stopped.
+        let mut resumes = 0;
+        while s.finish == "pause_turn" && resumes < MAX_RESUMES {
+            resumes += 1;
+            if let Some(m) = body["messages"].as_array_mut() {
+                if m.last().is_some_and(|l| l["role"] == "assistant") {
+                    m.pop();
+                }
+                m.push(json!({"role": "assistant", "content": s.content()}));
+            }
+            let (next, _) = self.stream(&body, on_delta).await?;
+            s.absorb(next);
+        }
         self.remember(req.messages.len(), &s);
         Ok(s.into_response(ttft))
     }
@@ -750,6 +846,29 @@ mod tests {
         );
         m.remember(2, &s);
         assert!(m.turns.lock().unwrap().is_empty());
+    }
+
+    #[test]
+    fn a_turn_that_searched_is_kept_with_its_results_and_citations() {
+        let mut s = Stream::default();
+        feed_all(
+            &mut s,
+            &[
+                r#"{"type":"content_block_start","index":0,"content_block":{"type":"server_tool_use","id":"s1","name":"web_fetch","input":{}}}"#,
+                r#"{"type":"content_block_delta","index":0,"delta":{"type":"input_json_delta","partial_json":"{\"url\":\"https://x.example\"}"}}"#,
+                r#"{"type":"content_block_start","index":1,"content_block":{"type":"web_fetch_tool_result","tool_use_id":"s1","content":{"type":"web_fetch_result","url":"https://x.example"}}}"#,
+                r#"{"type":"content_block_start","index":2,"content_block":{"type":"text","text":""}}"#,
+                r#"{"type":"content_block_delta","index":2,"delta":{"type":"text_delta","text":"It says so."}}"#,
+                r#"{"type":"content_block_delta","index":2,"delta":{"type":"citations_delta","citation":{"type":"char_location","cited_text":"so"}}}"#,
+                r#"{"type":"message_stop"}"#,
+            ],
+        );
+        assert!(s.thought());
+        let c = s.content();
+        assert_eq!(c[0]["input"]["url"], "https://x.example");
+        assert_eq!(c[1]["type"], "web_fetch_tool_result");
+        assert_eq!(c[2]["citations"][0]["cited_text"], "so");
+        assert!(server_tool("bash").is_err());
     }
 
     #[test]

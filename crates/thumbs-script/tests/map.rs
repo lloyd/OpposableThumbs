@@ -23,6 +23,7 @@ const SPEC: &str = "https://example.com/openapi.json";
 struct Rec {
     events: Mutex<Vec<String>>,
     put: Mutex<Vec<String>>,
+    spawned: Mutex<Vec<Option<Json>>>,
 }
 
 #[async_trait]
@@ -30,11 +31,11 @@ impl Host for Rec {
     async fn invoke(&self, _: &ToolCx, name: &str, _: Json) -> ToolResult {
         ToolResult::err(format!("no {name}"))
     }
-    fn emit(&self, _: &SessionId, _: Option<Seq>, kind: EventKind) -> Seq {
-        self.events
-            .lock()
-            .unwrap()
-            .push(serde_json::to_string(&kind).unwrap());
+    fn emit(&self, session: &SessionId, _: Option<Seq>, kind: EventKind) -> Seq {
+        self.events.lock().unwrap().push(format!(
+            "{session} {}",
+            serde_json::to_string(&kind).unwrap()
+        ));
         0
     }
     async fn spawn_agent(
@@ -42,8 +43,9 @@ impl Host for Rec {
         _: &SessionId,
         name: &str,
         _: &str,
-        _: Option<Json>,
+        config: Option<Json>,
     ) -> anyhow::Result<SessionId> {
+        self.spawned.lock().unwrap().push(config);
         Ok(format!("main.{name}"))
     }
     async fn send(&self, _: &SessionId, _: &str, _: &str) -> anyhow::Result<()> {
@@ -194,6 +196,8 @@ async fn map_sign_in_write_a_tool_and_use_it() {
             r#"{device = {code_url = "https://github.com/login/device/code", token_url = "https://github.com/login/oauth/access_token", client_id = "Iv1.demo", scope = "repo"}}"#.to_string(),
         )]
         .into(),
+        research: None,
+        ask: None,
     };
     let all = tools(Arc::new(learn));
     let host = Arc::new(Rec::default());
@@ -395,6 +399,8 @@ async fn live_github_maps_and_a_saved_tool_runs() {
         vault: Arc::new(MemVault::default()),
         net: Arc::new(thumbs_script::net::RealNet::new().unwrap()),
         sign_in: Default::default(),
+        research: None,
+        ask: None,
     };
     let all = tools(Arc::new(learn));
     let host = Arc::new(Rec::default());
@@ -486,6 +492,8 @@ async fn a_token_already_in_the_vault_signs_in_without_the_device_flow() {
             r#"{send = {header = "Authorization", prefix = "Bearer "}}"#.to_string(),
         )]
         .into(),
+        research: None,
+        ask: None,
     };
     let all = tools(Arc::new(learn));
     let host = Arc::new(Rec::default());
@@ -559,6 +567,8 @@ async fn a_site_name_finds_its_published_description() {
         vault: Arc::new(MemVault::default()),
         net: Arc::new(FakeSites),
         sign_in: Default::default(),
+        research: None,
+        ask: None,
     };
     let all = tools(Arc::new(learn));
     let host = Arc::new(Rec::default());
@@ -594,7 +604,7 @@ async fn a_site_name_finds_its_published_description() {
     )
     .await;
     assert!(
-        !r.ok && r.content.contains("adapter_learn"),
+        !r.ok && r.content.contains("adapter_research"),
         "{}",
         r.content
     );
@@ -623,6 +633,8 @@ async fn live_sites_map_from_their_names() {
         vault: Arc::new(MemVault::default()),
         net: Arc::new(thumbs_script::net::RealNet::new().unwrap()),
         sign_in: Default::default(),
+        research: None,
+        ask: None,
     };
     let all = tools(Arc::new(learn));
     let host = Arc::new(Rec::default());
@@ -656,4 +668,84 @@ async fn live_sites_map_from_their_names() {
             base.trim()
         );
     }
+}
+
+#[tokio::test]
+async fn a_researcher_runs_on_its_model_asks_for_a_key_outside_the_chat_and_shows_its_progress() {
+    let dir = tempfile::tempdir().unwrap();
+    let vault = Arc::new(MemVault::default());
+    let asked = Arc::new(Mutex::new(Vec::new()));
+    let seen = asked.clone();
+    let learn = Learn {
+        adapters: Adapters::default(),
+        dir: dir.path().join("adapters"),
+        captures: Arc::new(Store::new(dir.path().join("captures"))),
+        vault: vault.clone(),
+        net: Arc::new(FakeSites),
+        sign_in: Default::default(),
+        research: Some(json!({"model": "big", "server_tools": ["web_search", "web_fetch"]})),
+        ask: Some(Arc::new(move |prompt: &str, hidden: bool| {
+            seen.lock().unwrap().push((prompt.to_string(), hidden));
+            Some(format!("{TOKEN}\n"))
+        })),
+    };
+    let all = tools(Arc::new(learn));
+    let host = Arc::new(Rec::default());
+    let r = call(
+        &all,
+        &host,
+        "adapter_research",
+        json!({"site": "teamworks.com", "name": "teamworks", "goal": "next game"}),
+    )
+    .await;
+    assert!(r.ok, "{}", r.content);
+    let config = host.spawned.lock().unwrap()[0].clone().unwrap();
+    assert_eq!(config["model"]["model"], "big");
+    let start: Vec<&str> = config["tools"]["start"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|v| v.as_str())
+        .collect();
+    assert!(start.contains(&"credential_ask") && start.contains(&"adapter_write"));
+
+    // The researcher's own calls run in its session; their lines show in main.
+    let child = |host: Arc<Rec>| ToolCx {
+        session: "main.research_teamworks".into(),
+        ..cx(host)
+    };
+    let note = all.iter().find(|t| t.spec().name == "note").unwrap();
+    let r = note
+        .call(
+            child(host.clone()),
+            json!({"text": "No public API; reading a client"}),
+        )
+        .await;
+    assert!(r.ok);
+    let ask = all
+        .iter()
+        .find(|t| t.spec().name == "credential_ask")
+        .unwrap();
+    let r = ask
+        .call(
+            child(host.clone()),
+            json!({"connection": "teamworks", "name": "token", "why": "Settings, API tokens"}),
+        )
+        .await;
+    assert!(r.ok, "{}", r.content);
+    assert_eq!(vault.get("teamworks", "token").as_deref(), Some(TOKEN));
+    assert!(asked.lock().unwrap()[0].1, "a token is typed hidden");
+    let shown = host.events.lock().unwrap().join("\n");
+    assert!(!shown.contains(TOKEN) && !r.content.contains(TOKEN));
+    assert!(
+        shown.contains("main {") && shown.contains("No public API; reading a client"),
+        "{shown}"
+    );
+    let r = ask
+        .call(
+            child(host.clone()),
+            json!({"connection": "teamworks", "name": "password", "why": "x"}),
+        )
+        .await;
+    assert!(!r.ok, "only token or cred:<field> names a secret");
 }

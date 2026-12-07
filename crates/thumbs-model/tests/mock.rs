@@ -476,3 +476,59 @@ async fn anthropic_replays_thinking_and_drops_it_when_refused() {
     assert_eq!(assistant(4, 5)[0]["type"], "tool_use");
     assert_eq!(assistant(5, 1)[0]["type"], "tool_use");
 }
+
+#[tokio::test]
+async fn anthropic_resumes_a_paused_search_turn_and_sends_its_blocks_back() {
+    let (base, seen) = serve(vec![
+        sse(&[
+            ("message_start", r#"{"type":"message_start","message":{"usage":{"input_tokens":5}}}"#),
+            ("content_block_start", r#"{"type":"content_block_start","index":0,"content_block":{"type":"server_tool_use","id":"srv1","name":"web_search","input":{}}}"#),
+            ("content_block_delta", r#"{"type":"content_block_delta","index":0,"delta":{"type":"input_json_delta","partial_json":"{\"query\":\"teamworks api\"}"}}"#),
+            ("content_block_start", r#"{"type":"content_block_start","index":1,"content_block":{"type":"web_search_tool_result","tool_use_id":"srv1","content":[{"type":"web_search_result","url":"https://example.com/docs","title":"Docs","encrypted_content":"enc"}]}}"#),
+            ("message_delta", r#"{"type":"message_delta","delta":{"stop_reason":"pause_turn"},"usage":{"output_tokens":3}}"#),
+            ("message_stop", r#"{"type":"message_stop"}"#),
+        ]),
+        sse(&[
+            ("message_start", r#"{"type":"message_start","message":{"usage":{"input_tokens":7}}}"#),
+            ("content_block_start", r#"{"type":"content_block_start","index":0,"content_block":{"type":"text","text":""}}"#),
+            ("content_block_delta", r#"{"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":"No public API."}}"#),
+            ("content_block_delta", r#"{"type":"content_block_delta","index":0,"delta":{"type":"citations_delta","citation":{"type":"web_search_result_location","url":"https://example.com/docs","cited_text":"x","encrypted_index":"i"}}}"#),
+            ("message_delta", r#"{"type":"message_delta","delta":{"stop_reason":"end_turn"},"usage":{"output_tokens":4}}"#),
+            ("message_stop", r#"{"type":"message_stop"}"#),
+        ]),
+    ])
+    .await;
+    // SAFETY: set once, before any thread reads it.
+    unsafe { std::env::set_var("THUMBS_MODEL_TEST_SEARCH_KEY", "ak-test") };
+    let model = from_settings(&ModelSettings {
+        kind: "anthropic".into(),
+        base_url: base,
+        model: "claude-test".into(),
+        api_key_env: Some("THUMBS_MODEL_TEST_SEARCH_KEY".into()),
+        server_tools: vec!["web_search".into(), "web_fetch".into()],
+        ..Default::default()
+    })
+    .unwrap();
+    let resp = model.complete(&request(), &mut |_: &str| {}).await.unwrap();
+    assert_eq!(resp.text, "No public API.");
+    assert_eq!(resp.finish, "stop");
+    assert_eq!(resp.usage.prompt, 12);
+    assert!(resp.tool_calls.is_empty());
+
+    let seen = seen.lock().unwrap();
+    assert_eq!(seen.len(), 2);
+    let tools = &seen[0].body["tools"];
+    assert_eq!(tools[0]["type"], "web_search_20260318");
+    assert_eq!(tools[1]["type"], "web_fetch_20260318");
+    assert_eq!(tools[2]["name"], "read");
+    assert!(tools[1].get("cache_control").is_none());
+    assert_eq!(tools[2]["cache_control"]["type"], "ephemeral");
+    // The resume carries the paused turn back as it came.
+    let msgs = seen[1].body["messages"].as_array().unwrap();
+    let last = msgs.last().unwrap();
+    assert_eq!(last["role"], "assistant");
+    assert_eq!(last["content"][0]["type"], "server_tool_use");
+    assert_eq!(last["content"][0]["input"]["query"], "teamworks api");
+    assert_eq!(last["content"][1]["type"], "web_search_tool_result");
+    assert_eq!(last["content"][1]["content"][0]["encrypted_content"], "enc");
+}

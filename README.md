@@ -262,7 +262,7 @@ Operations and saved tools are registry tools named `<adapter>_<name>`, with the
 
 A site that publishes an OpenAPI description needs no capture.  `adapter_map {name, spec_url}` reads the description and writes `~/.thumbs/adapters/<name>/adapter.lua` with one operation per method and path, every one a registry tool: GitHub's is 1,288 tools, a 356 KB manifest Lantern loads in about 10 ms.  Mapping again keeps the tools saved on top.  `adapter_ops {adapter, query}` searches a connection's operations, `adapter_test {adapter, source, live}` runs a script against them, where `ops.pulls_list{owner = "lloyd", repo = "lantern"}` calls an operation, and `tool_save {adapter, name, description, input, source}` keeps a script as `<adapter>_<name>`, the tier a model writes on top of the operations, in the same Lua.  Operations that need no account, such as public data, work before anyone signs in.
 
-`adapter_map` takes the site's domain (`{name: "stripe", site: "stripe.com"}`) or the description's URL.  Given a domain, the harness looks in the public API directory at api.apis.guru, then at `openapi.json`, `swagger.json` and the like on the site and on `api.<site>`.  Swagger 2.0 descriptions map too.  A site that publishes none gets an answer that says so and points at learning it from a capture (below).
+`adapter_map` takes the site's domain (`{name: "stripe", site: "stripe.com"}`) or the description's URL.  Given a domain, the harness looks in the public API directory at api.apis.guru, then at `openapi.json`, `swagger.json` and the like on the site and on `api.<site>`.  Swagger 2.0 descriptions map too.  A site that publishes none gets an answer that says so and points at `adapter_research` (below).
 
 `sign_in {connection}` signs in with the device flow: the harness asks the site for a code, every client shows it as a `sign_in` step, the user approves it in their own browser, and the token goes to the vault and is sent on each request to the connection's hosts, never shown to a script, a trace or the model (rule 28).  How a host signs in is node config, since the OAuth app is the user's, not the tree's:
 
@@ -288,8 +288,25 @@ Each step a client should show as it happens is a `status` step: "Building a con
 [profiles.connect]
 system_prompt_file = "~/dev/anthdemo/OpposableThumbs/demo/connect.txt"
 [profiles.connect.tools]
-start = ["adapter_map", "adapter_ops", "adapter_test", "tool_save", "sign_in"]
+start = ["adapter_map", "adapter_ops", "adapter_test", "tool_save", "sign_in", "adapter_research"]
 ```
+
+### Researching a site
+
+A site with no API description gets a researcher.  `adapter_research {site, name, goal}` starts a subagent on a model that can search and read the web (Anthropic's server-side `web_search` and `web_fetch`, which an Anthropic model gets from `server_tools`).  It looks for a description on the site or on GitHub and hands it to `adapter_map`, else writes a manifest from the docs, else from an open source client that already calls the site's private API, and as a last resort says what to capture with the extension.  It tests its tools live, then reports to the inbox of the session that started it.  Its `note` lines, statuses and requests show in that session too, so a client watching one session sees the research go by.
+
+It never asks for a secret in words.  `credential_ask {connection, name, why, url}` opens the page where the user makes a token, shows them a prompt the harness owns (a native dialog on macOS, typed hidden), and puts the answer in the vault under `token` or `cred:<field>`; the model learns only whether it was saved.  Where the harness can't ask, the answer says how to store it with `security add-generic-password` or in `~/.thumbs/vault.json`.
+
+The researcher's model is merged over the session's, so it keeps the key and endpoint:
+
+```toml
+[profiles.connect.research.model]
+model = "claude-opus-5-5"
+effort = "high"
+server_tools = ["web_search", "web_fetch"]
+```
+
+A paused server-tool turn (`pause_turn`) is sent back and resumed inside the client, so the loop sees one finished turn, and search results and citations go back to the model verbatim.
 
 ### Teaching it a site
 

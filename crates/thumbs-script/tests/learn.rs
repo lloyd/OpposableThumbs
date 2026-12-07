@@ -91,6 +91,8 @@ fn setup() -> Setup {
         vault: Arc::new(MemVault::default()),
         net: Arc::new(FakeNet::new(vec![])),
         sign_in: Default::default(),
+        research: None,
+        ask: None,
     };
     Setup {
         _dir: dir,

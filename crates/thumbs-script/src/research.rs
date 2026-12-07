@@ -1,0 +1,318 @@
+//! Connecting any site, published API or not.  `adapter_research` starts a
+//! researcher: a subagent, on a model that can search and read the web,
+//! that finds how the site can be reached (an API description, documented
+//! endpoints, the private API its own web app calls, an open source client
+//! on GitHub that already knows it) and builds an adapter from what it
+//! finds, the same adapter `adapter_map` and `adapter_learn` make.
+//!
+//! What the researcher needs from the user it asks the harness for, never
+//! the chat: `credential_ask` shows the user a prompt the harness owns and
+//! puts the answer in the vault (rule 28), and a capture with the teaching
+//! extension is the user's to start when nothing else works.  What it is
+//! doing shows as status lines in the session that asked for it, so a
+//! client watching only that session sees the work go by.
+
+use std::collections::HashMap;
+use std::sync::{Arc, LazyLock, Mutex};
+
+use async_trait::async_trait;
+use serde_json::{Value as Json, json};
+use thumbs_core::{Tool, ToolCx, ToolResult};
+use thumbs_proto::{EventKind, SessionId, ToolSpec};
+
+use crate::learn::{Learn, spec, word};
+
+/// A researcher's session to the session that started it, so its status
+/// lines show where the user is looking.
+static WATCHED: LazyLock<Mutex<HashMap<SessionId, SessionId>>> =
+    LazyLock::new(|| Mutex::new(HashMap::new()));
+
+/// Shows a step of a researcher's work in the session that started it.
+/// Steps of any other session stay where they are.
+pub(crate) fn forward(cx: &ToolCx, what: &str, text: &str) {
+    if !matches!(what, "status" | "sign_in" | "http") {
+        return;
+    }
+    let Some(parent) = WATCHED.lock().unwrap().get(&cx.session).cloned() else {
+        return;
+    };
+    cx.host.emit(
+        &parent,
+        None,
+        EventKind::ScriptStep {
+            what: what.into(),
+            text: text.into(),
+            body: None,
+        },
+    );
+}
+
+/// Asks the user for a secret, outside the chat: the prompt, and whether
+/// the answer is hidden as it is typed.  `None` when they cancel.
+pub type Ask = Arc<dyn Fn(&str, bool) -> Option<String> + Send + Sync>;
+
+/// A native dialog on macOS, which is where a node with a user runs.
+pub fn dialog() -> Option<Ask> {
+    if !cfg!(target_os = "macos") {
+        return None;
+    }
+    Some(Arc::new(|prompt: &str, hidden: bool| {
+        // The prompt goes in as an argument, never into the script's text.
+        let show = format!(
+            "text returned of (display dialog (item 1 of argv) default answer \"\"{} \
+             with title \"Opposable Thumbs\" buttons {{\"Cancel\", \"Save\"}} \
+             default button \"Save\" giving up after 600)",
+            if hidden { " with hidden answer" } else { "" }
+        );
+        let out = std::process::Command::new("osascript")
+            .args(["-e", "on run argv", "-e", &show, "-e", "end run", prompt])
+            .output()
+            .ok()?;
+        if !out.status.success() {
+            return None;
+        }
+        let v = String::from_utf8_lossy(&out.stdout).trim_end().to_string();
+        (!v.is_empty()).then_some(v)
+    }))
+}
+
+/// What a researcher may spend: more than a builder, since reading the web
+/// takes turns, and still bounded (rule 29).
+fn budget() -> Json {
+    json!({"turns": 3, "steps": 200, "tokens": 8_000_000, "minutes": 45})
+}
+
+/// The tools a researcher starts with.  Search and fetch are the model's
+/// own, from its config.
+const TOOLS: &[&str] = &[
+    "note",
+    "adapter_map",
+    "adapter_ops",
+    "adapter_write",
+    "adapter_test",
+    "credential_ask",
+    "capture_read",
+    "sign_in",
+    "tool_save",
+];
+
+/// What the researcher is told.  The site and the goal go at the end.
+const TASK: &str = r#"You connect a website so an assistant can answer questions from the user's account on it. You build an adapter: a Lua manifest the harness loads, whose operations become tools, plus saved Lua tools that answer questions in one run. The harness signs in and holds every token and password; you never see one and never ask for one in words.
+
+Research first, with web search and web fetch. Fetch only URLs that a search or an earlier page gave you. In order of preference:
+1. An OpenAPI or Swagger description: on the site's developer pages, in the public API directory, or in a GitHub repository (the site's own, or an SDK's; fetch it from raw.githubusercontent.com). Give its URL to adapter_map as spec_url and the harness maps every operation for you.
+2. Documented REST endpoints with no description: write the manifest yourself from the docs with adapter_write, one operation per endpoint you need.
+3. No public API: the site's own web app calls a private JSON API. Look on GitHub for open source clients, scrapers, Home Assistant integrations, browser extensions or scripts that call it; their code shows the base URL, the login and the endpoints. Write the manifest from that.
+4. If none of that works, stop and say the user should capture a session with the teaching extension (adapter_learn builds from a capture), and what to click while it records.
+
+Every few steps call note with one short line on what you found or are doing, written for the user, such as "Teamworks has no public API; reading an open source client's calls". Keep notes under 70 characters, and don't repeat yourself.
+
+The manifest is Lua returning a table:
+
+   return {
+     name = "NAME", description = "...",
+     hosts = {"api.example.com"},             -- every host a request goes to
+     base_url = "https://api.example.com",
+     auth = { ... },                          -- how the harness signs in; scripts never do
+     operations = {                           -- one request each, become tools NAME_op
+       events = {method = "GET", path = "/v1/teams/{team}/events", query = {"from", "to"}, description = "..."},
+     },
+     tools = {                                -- saved tools: tools/<name>.lua, become NAME_tool
+       next_events = {description = "...", input = {type = "object", properties = {days = {type = "integer"}}}},
+     },
+   }
+
+Sign-in, in the auth table, the harness's job:
+- A personal access token or API key the user creates on the site: auth = {send = {header = "Authorization", prefix = "Bearer "}}. Then call credential_ask with name "token" and the URL of the page where the user makes one; the harness asks the user and keeps it.
+- A login with email and password, replayed by the harness: auth = {login = {url = "...", headers = {["Content-Type"] = "application/json"}, body = '{"email": "{{cred:email}}", "password": "{{cred:password}}"}'}, token = {json = "path.to.token"}, send = {header = "Authorization", prefix = "Bearer "}}, or token = {cookie = "session"} for a cookie. Then credential_ask for cred:email and cred:password. The placeholders are filled only in the login.
+- OAuth's device flow, if the site offers it and an app is configured: call sign_in.
+
+A tool script reads the global `args` and returns its answer. Call operations as ops.<operation>{...}, which returns the decoded body; or http.send{method, url, headers, body}, which returns {status, headers, body}. Also json.decode and json.encode, parallel{f, g} to fetch at once (results in order), now() in milliseconds, log(level, msg). There is no os or io. Never put a credential, token or placeholder in a script.
+
+Test with adapter_test with live = true and fix until the goal's tool gives the right answer. Then reply with: the tools you made and what each answers, the live answer to the goal, and anything the user still has to do. Then stop.
+"#;
+
+/// `adapter_research`, `credential_ask` and `note`.
+pub fn tools(learn: Arc<Learn>) -> Vec<Arc<dyn Tool>> {
+    vec![
+        Arc::new(Research(learn.clone())),
+        Arc::new(CredentialAsk(learn)),
+        Arc::new(Note),
+    ]
+}
+
+struct Research(Arc<Learn>);
+
+#[async_trait]
+impl Tool for Research {
+    fn spec(&self) -> ToolSpec {
+        spec(
+            "adapter_research",
+            "Connect any website, with or without a published API. Starts a researcher that \
+             searches the web and GitHub for the site's API (documented, or the private one its \
+             web app uses), builds and tests tools for the goal, and reports to your inbox when \
+             they work. Use it when adapter_map finds no API description. Its progress shows \
+             to the user as it goes.",
+            json!({
+                "type": "object",
+                "properties": {
+                    "site": {"type": "string", "description": "The site's name or domain, such as teamworks.com"},
+                    "name": {"type": "string", "description": "The connection's name: letters, digits and _"},
+                    "goal": {"type": "string", "description": "What the tools should answer"}
+                },
+                "required": ["site", "name", "goal"]
+            }),
+        )
+    }
+
+    async fn call(&self, cx: ToolCx, input: Json) -> ToolResult {
+        let site = input["site"].as_str().unwrap_or("").trim();
+        let name = input["name"].as_str().unwrap_or("").trim();
+        let goal = input["goal"].as_str().unwrap_or("").trim();
+        if site.is_empty() || goal.is_empty() || !word(name) {
+            return ToolResult::err(
+                "adapter_research needs a site, a name (letters, digits and _) and a goal",
+            );
+        }
+        let mut config = json!({
+            "tools": {"start": TOOLS},
+            "budget": budget(),
+        });
+        if let Some(m) = &self.0.research {
+            config["model"] = m.clone();
+        }
+        let task = format!("{TASK}\nThe site: {site}. Name the adapter {name}. The goal: {goal}\n");
+        crate::map::status(&cx, &format!("Researching how to connect {site}"));
+        match cx
+            .host
+            .spawn_agent(
+                &cx.session,
+                &format!("research_{name}"),
+                &task,
+                Some(config),
+            )
+            .await
+        {
+            Ok(id) => {
+                WATCHED
+                    .lock()
+                    .unwrap()
+                    .insert(id.clone(), cx.session.clone());
+                ToolResult::ok(format!(
+                    "Started the researcher (session {id}) on {site}. Its progress shows to the \
+                     user as it goes, and it reports to your inbox when the tools work; they \
+                     appear as {name}_<name> in tool_search. Tell the user in one line that it's \
+                     working, then wait."
+                ))
+            }
+            Err(e) => ToolResult::err(format!("could not start the researcher: {e}")),
+        }
+    }
+}
+
+struct CredentialAsk(Arc<Learn>);
+
+#[async_trait]
+impl Tool for CredentialAsk {
+    fn spec(&self) -> ToolSpec {
+        spec(
+            "credential_ask",
+            "Have the harness ask the user for a token, key or login and keep it in the vault \
+             for a connection. The user answers in a prompt the harness shows, not the chat; \
+             you only learn whether it was saved. Names: token, or cred:<field> for a login's \
+             placeholder.",
+            json!({
+                "type": "object",
+                "properties": {
+                    "connection": {"type": "string"},
+                    "name": {"type": "string", "description": "token, or cred:email, cred:password ..."},
+                    "why": {"type": "string", "description": "One line for the user: what it is and where to find it"},
+                    "url": {"type": "string", "description": "The https page where the user gets it, opened for them"}
+                },
+                "required": ["connection", "name", "why"]
+            }),
+        )
+    }
+
+    async fn call(&self, cx: ToolCx, input: Json) -> ToolResult {
+        let connection = input["connection"].as_str().unwrap_or("");
+        let name = input["name"].as_str().unwrap_or("");
+        let why = input["why"].as_str().unwrap_or("").trim();
+        let named = name == "token"
+            || name
+                .strip_prefix("cred:")
+                .is_some_and(|f| word(f) && f.len() <= 32);
+        if !word(connection) || !named {
+            return ToolResult::err(
+                "credential_ask needs a connection and a name: token or cred:<field>",
+            );
+        }
+        let Some(ask) = self.0.ask.clone() else {
+            let hint = if cfg!(target_os = "macos") {
+                format!("security add-generic-password -s thumbs:{connection} -a {name} -w")
+            } else {
+                format!("~/.thumbs/vault.json, under {connection} / {name}")
+            };
+            return ToolResult::err(format!(
+                "this node can't ask the user; they can store it themselves: {hint}"
+            ));
+        };
+        if let Some(url) = input["url"].as_str().filter(|u| u.starts_with("https://")) {
+            crate::map::open_browser(url);
+        }
+        let field = name.strip_prefix("cred:").unwrap_or("token");
+        let hidden = !matches!(field, "email" | "username" | "user" | "login");
+        let what = field.replace('_', " ");
+        crate::map::status(&cx, &format!("Asking you for your {connection} {what}"));
+        let prompt = format!("{connection} {what}\n\n{why}");
+        let answer = tokio::task::spawn_blocking(move || ask(&prompt, hidden))
+            .await
+            .ok()
+            .flatten();
+        let Some(value) = answer else {
+            return ToolResult::err("the user didn't give it");
+        };
+        match self.0.vault.set(connection, name, value.trim()) {
+            Ok(()) => {
+                crate::map::status(&cx, &format!("Saved your {connection} {what}"));
+                ToolResult::ok(format!(
+                    "Saved {name} for {connection} in the vault. The harness uses it; you never \
+                     see it."
+                ))
+            }
+            Err(e) => ToolResult::err(format!("couldn't keep it: {e}")),
+        }
+    }
+}
+
+struct Note;
+
+#[async_trait]
+impl Tool for Note {
+    fn spec(&self) -> ToolSpec {
+        spec(
+            "note",
+            "Show the user one short line on what you're doing or found.",
+            json!({
+                "type": "object",
+                "properties": {"text": {"type": "string"}},
+                "required": ["text"]
+            }),
+        )
+    }
+
+    async fn call(&self, cx: ToolCx, input: Json) -> ToolResult {
+        let text: String = input["text"]
+            .as_str()
+            .unwrap_or("")
+            .trim()
+            .chars()
+            .take(120)
+            .collect();
+        if text.is_empty() {
+            return ToolResult::err("note needs text");
+        }
+        crate::map::status(&cx, &text);
+        ToolResult::ok("shown")
+    }
+}
