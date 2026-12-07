@@ -80,6 +80,11 @@ impl App {
         }
     }
 
+    /// What the window shows, for tests that drive it against a real node.
+    pub fn chat(&self) -> &Chat {
+        &self.chat
+    }
+
     /// Whether the replay has caught up and events arrive as they happen.
     pub fn is_live(&self) -> bool {
         self.chat.live
