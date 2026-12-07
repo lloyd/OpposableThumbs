@@ -370,8 +370,59 @@ fn item_ui(ui: &mut egui::Ui, n: usize, item: &Item) {
         Item::Note { text } => {
             ui.label(RichText::new(text).small().color(MUTED));
         }
+        Item::Status { text } => {
+            ui.label(RichText::new(format!("\u{2726}  {text}")).color(ACCENT));
+        }
+        Item::SignIn { url, code, done } => sign_in_ui(ui, url, code, *done),
+        Item::ToolsAdded { count, last } => {
+            let text = if *count == 1 {
+                format!("tool {last} added")
+            } else {
+                format!("{count} tools added")
+            };
+            ui.label(RichText::new(text).small().color(MUTED));
+        }
+        Item::Requests { count, last } => {
+            let text = if *count == 1 {
+                last.clone()
+            } else {
+                format!("{count} requests \u{b7} {last}")
+            };
+            ui.label(RichText::new(text).small().color(MUTED));
+        }
         Item::Tool(row) => tool_ui(ui, n, row),
     }
+}
+
+/// The code to type on the site, big enough to read across a room, and the
+/// page to type it on.  Greys out once the site has said yes.
+fn sign_in_ui(ui: &mut egui::Ui, url: &str, code: &str, done: bool) {
+    let (fill, fg) = if done {
+        (ASSISTANT_FILL, MUTED)
+    } else {
+        (INBOX_FILL, TEXT)
+    };
+    egui::Frame::new()
+        .fill(fill)
+        .corner_radius(CornerRadius::same(12))
+        .inner_margin(Margin::symmetric(16, 12))
+        .show(ui, |ui| {
+            let head = if done { "signed in" } else { "sign in" };
+            ui.label(RichText::new(head).small().strong().color(MUTED));
+            ui.label(
+                RichText::new(code)
+                    .font(FontId::monospace(28.0))
+                    .strong()
+                    .color(fg),
+            );
+            if !url.is_empty() {
+                if done {
+                    ui.label(RichText::new(url).small().color(MUTED));
+                } else {
+                    ui.hyperlink_to(RichText::new(url).color(ACCENT), url);
+                }
+            }
+        });
 }
 
 /// A laid-out piece of a bubble: prose, or a code block on a dark panel.

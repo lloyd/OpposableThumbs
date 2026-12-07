@@ -36,6 +36,26 @@ pub enum Item {
     Note {
         text: String,
     },
+    /// What the harness is doing, in a few words: "Mapping 1288 operations".
+    Status {
+        text: String,
+    },
+    /// A code for the user to approve on a site; `done` once signed in.
+    SignIn {
+        url: String,
+        code: String,
+        done: bool,
+    },
+    /// Tools the registry gained in a row, as one line, however many.
+    ToolsAdded {
+        count: usize,
+        last: String,
+    },
+    /// Requests scripts made in a row, as one line.
+    Requests {
+        count: usize,
+        last: String,
+    },
     Error {
         text: String,
     },
@@ -242,6 +262,18 @@ impl Chat {
                 };
                 self.note(format!("searched ({searcher}) \"{looking_for}\": {found}"));
             }
+            EventKind::ToolsChanged { name, change, .. } if change == "added" => {
+                match self.items.last_mut() {
+                    Some(Item::ToolsAdded { count, last }) => {
+                        *count += 1;
+                        *last = name;
+                    }
+                    _ => self.items.push(Item::ToolsAdded {
+                        count: 1,
+                        last: name,
+                    }),
+                }
+            }
             EventKind::ToolsChanged {
                 name,
                 version,
@@ -277,7 +309,7 @@ impl Chat {
             EventKind::FilesRestored { files, score, .. } => {
                 self.note(format!("restored {} at score {score:.3}", files.join(", ")))
             }
-            EventKind::ScriptStep { what, text, .. } => self.note(format!("{what} · {text}")),
+            EventKind::ScriptStep { what, text, .. } => self.step(&what, text),
             EventKind::Error { message } => {
                 self.items.push(Item::Error {
                     text: message.clone(),
@@ -335,6 +367,55 @@ impl Chat {
 
     fn note(&mut self, text: String) {
         self.items.push(Item::Note { text });
+    }
+
+    /// A script's or the harness's step: status lines and sign-in codes
+    /// stand out, requests fold into one line, and a run's end is left to
+    /// its tool row.
+    fn step(&mut self, what: &str, text: String) {
+        match what {
+            "status" => {
+                if text.starts_with("Signed in")
+                    && let Some(Item::SignIn { done, .. }) = self
+                        .items
+                        .iter_mut()
+                        .rev()
+                        .find(|i| matches!(i, Item::SignIn { .. }))
+                {
+                    *done = true;
+                }
+                self.items.push(Item::Status { text });
+            }
+            "sign_in" => {
+                let (url, code) = sign_in_parts(&text);
+                self.items.push(Item::SignIn {
+                    url,
+                    code,
+                    done: false,
+                });
+            }
+            "http" => match self.items.last_mut() {
+                Some(Item::Requests { count, last }) => {
+                    *count += 1;
+                    *last = text;
+                }
+                _ => self.items.push(Item::Requests {
+                    count: 1,
+                    last: text,
+                }),
+            },
+            "end" if !text.starts_with("ended:") => {}
+            _ => self.note(format!("{what} · {text}")),
+        }
+    }
+}
+
+/// The page and code in "Sign in at <url> with code <code>".
+fn sign_in_parts(text: &str) -> (String, String) {
+    let rest = text.strip_prefix("Sign in at ").unwrap_or(text);
+    match rest.split_once(" with code ") {
+        Some((url, code)) => (url.trim().to_string(), code.trim().to_string()),
+        None => (String::new(), rest.to_string()),
     }
 }
 
@@ -707,6 +788,78 @@ mod tests {
             vec![Item::Error {
                 text: "no such session".into()
             }]
+        );
+    }
+
+    fn step(seq: u64, what: &str, text: &str) -> ServerMsg {
+        ev(
+            seq,
+            EventKind::ScriptStep {
+                what: what.into(),
+                text: text.into(),
+                body: None,
+            },
+        )
+    }
+
+    #[test]
+    fn building_a_connector_reads_as_a_few_lines() {
+        let mut c = Chat::new("main");
+        c.apply(step(
+            1,
+            "status",
+            "Mapping 1288 operations from api.github.com",
+        ));
+        for (n, name) in ["github_a", "github_b", "github_c"].iter().enumerate() {
+            c.apply(ev(
+                2 + n as u64,
+                EventKind::ToolsChanged {
+                    name: (*name).into(),
+                    version: 1,
+                    change: "added".into(),
+                },
+            ));
+        }
+        c.apply(step(
+            5,
+            "sign_in",
+            "Sign in at https://github.com/login/device with code WDJB-MJHT",
+        ));
+        c.apply(step(6, "status", "Signed in to api.github.com"));
+        c.apply(step(7, "http", "GET https://api.github.com/user/repos 200"));
+        c.apply(step(
+            8,
+            "http",
+            "GET https://api.github.com/repos/a/b/pulls 200",
+        ));
+        c.apply(step(9, "end", "ended ok  fuel=1 requests=2 memory=1KB 3ms"));
+        c.apply(step(10, "end", "ended: boom"));
+        assert_eq!(
+            c.items,
+            vec![
+                Item::Status {
+                    text: "Mapping 1288 operations from api.github.com".into()
+                },
+                Item::ToolsAdded {
+                    count: 3,
+                    last: "github_c".into()
+                },
+                Item::SignIn {
+                    url: "https://github.com/login/device".into(),
+                    code: "WDJB-MJHT".into(),
+                    done: true
+                },
+                Item::Status {
+                    text: "Signed in to api.github.com".into()
+                },
+                Item::Requests {
+                    count: 2,
+                    last: "GET https://api.github.com/repos/a/b/pulls 200".into()
+                },
+                Item::Note {
+                    text: "end \u{b7} ended: boom".into()
+                },
+            ]
         );
     }
 }
