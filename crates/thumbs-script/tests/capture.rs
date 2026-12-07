@@ -193,3 +193,40 @@ fn a_bad_name_or_url_is_refused_and_bodies_are_cut() {
     let body = store.read("x").unwrap()[0].response_body.clone().unwrap();
     assert!(body.len() <= thumbs_script::capture::MAX_BODY + 8 && body.ends_with("...[cut]"));
 }
+
+#[test]
+fn the_host_and_an_author_stay_readable() {
+    let mut store_dir = std::env::temp_dir();
+    store_dir.push(format!("thumbs-capture-host-{}", std::process::id()));
+    let store = Store::new(store_dir.clone());
+    let ex = Exchange {
+        method: "POST".into(),
+        url: "https://api.example.com/api/v1/graphql".into(),
+        status: 200,
+        request_headers: h(&[
+            (":authority", "api.example.com"),
+            (":path", "/api/v1/graphql"),
+            ("Origin", "https://app.example.com"),
+            ("X-Auth-Token", "tok_5b0c9d1e7f"),
+        ]),
+        request_body: Some(json!({"query": "{ viewer { name } }"}).to_string()),
+        response_headers: h(&[("Content-Type", "application/json")]),
+        response_body: Some(json!({"author": "Sam Lee", "commits": 3}).to_string()),
+        mime: "application/json".into(),
+    };
+    store
+        .put(Put {
+            capture: "host".into(),
+            exchange: ex,
+        })
+        .unwrap();
+    let kept = std::fs::read_to_string(store_dir.join("host.jsonl")).unwrap();
+    let _ = std::fs::remove_dir_all(&store_dir);
+    assert!(
+        kept.contains("https://api.example.com/api/v1/graphql"),
+        "{kept}"
+    );
+    assert!(kept.contains("api.example.com\""), "{kept}");
+    assert!(kept.contains("Sam Lee"), "{kept}");
+    assert!(!kept.contains("tok_5b0c9d1e7f"), "{kept}");
+}

@@ -56,7 +56,6 @@ const SECRET_KEYS: &[&str] = &[
     "secret",
     "token",
     "jwt",
-    "auth",
     "apikey",
     "api_key",
     "api-key",
@@ -73,9 +72,36 @@ const SECRET_KEYS: &[&str] = &[
 /// Key names that hold the account name in a login.
 const ACCOUNT_KEYS: &[&str] = &["email", "username", "user", "login", "userid", "user_id"];
 
+/// Names that say where a request goes, never what proves who sent it.
+const ROUTING_KEYS: &[&str] = &[
+    "host",
+    "origin",
+    "referer",
+    "authority",
+    "author",
+    "authors",
+];
+
 fn secret_key(k: &str) -> bool {
     let k = k.to_ascii_lowercase();
-    SECRET_KEYS.iter().any(|s| k.contains(s)) || k == "pass" || k == "pwd" || k == "key"
+    // HTTP/2's pseudo-headers (`:authority`, `:path`) name the request itself.
+    if k.starts_with(':') || ROUTING_KEYS.contains(&k.as_str()) {
+        return false;
+    }
+    SECRET_KEYS.iter().any(|s| k.contains(s))
+        || auth_word(&k)
+        || k == "pass"
+        || k == "pwd"
+        || k == "key"
+}
+
+/// "auth" as a word of the name (`auth`, `x-auth-token`, `authorization`,
+/// `authToken`), not inside another word, so an `author` stays readable.
+fn auth_word(k: &str) -> bool {
+    k.contains("authoriz")
+        || k.contains("authentic")
+        || k.split(|c: char| !c.is_ascii_alphanumeric())
+            .any(|w| w == "auth" || w.starts_with("authtoken") || w.ends_with("auth"))
 }
 
 fn password_key(k: &str) -> bool {
