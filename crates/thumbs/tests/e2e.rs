@@ -785,3 +785,163 @@ bash_output = "tail"
         "one"
     );
 }
+
+/// A site with a published API, as far as the connect demo goes: its
+/// description, one public operation and a commits list.
+async fn fake_site() -> String {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let base = format!("http://{}", listener.local_addr().unwrap());
+    let doc = json!({
+        "openapi": "3.0.3",
+        "servers": [{"url": base}],
+        "paths": {
+            "/repos/{owner}/{repo}/commits": {"get": {"operationId": "repos/list-commits",
+                "summary": "List commits",
+                "parameters": [{"name": "per_page", "in": "query"}]}},
+            "/repos/{owner}/{repo}/pulls": {"get": {"operationId": "pulls/list",
+                "summary": "List pull requests",
+                "parameters": [{"name": "state", "in": "query"}]}}
+        }
+    })
+    .to_string();
+    tokio::spawn(async move {
+        loop {
+            let (mut sock, _) = listener.accept().await.unwrap();
+            let doc = doc.clone();
+            tokio::spawn(async move {
+                let mut buf = vec![0u8; 8192];
+                let n = sock.read(&mut buf).await.unwrap_or(0);
+                let head = String::from_utf8_lossy(&buf[..n]).to_string();
+                let path = head.split_whitespace().nth(1).unwrap_or("").to_string();
+                let body = if path == "/openapi.json" {
+                    doc
+                } else if path.starts_with("/repos/lloyd/lantern/commits") {
+                    json!([{"sha": "40be13b0", "commit": {"message": "Merge integers\n\nmore"}}])
+                        .to_string()
+                } else if path.starts_with("/repos/lloyd/lantern/pulls") {
+                    json!([{"number": 7, "title": "Faster tables"}]).to_string()
+                } else {
+                    "{}".to_string()
+                };
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                let _ = sock.write_all(resp.as_bytes()).await;
+                let _ = sock.shutdown().await;
+            });
+        }
+    });
+    base
+}
+
+const PULSE: &str = r#"
+local got = parallel({
+  function() return ops.repos_list_commits{owner = args.owner, repo = args.repo, per_page = 5}.body end,
+  function() return ops.pulls_list{owner = args.owner, repo = args.repo, state = "open"}.body end,
+})
+return {last = got[1][1].sha, open_pulls = #got[2]}
+"#;
+
+/// The connect demo through the binary, with the model scripted: the
+/// profile's start list, mapping a site, a tool written, tested and saved,
+/// then a second turn finding the saved tool with search and calling it.
+#[tokio::test]
+async fn the_connect_profile_maps_a_site_saves_a_tool_and_reuses_it() {
+    let site = fake_site().await;
+    let prompt = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../demo/connect.txt");
+    let s = Scratch::new(
+        "connect",
+        &format!(
+            "[profiles.connect]\nsystem_prompt_file = {:?}\n[profiles.connect.tools]\n\
+             start = [\"adapter_map\", \"adapter_ops\", \"adapter_test\", \"tool_save\", \"sign_in\"]\n",
+            prompt.display().to_string()
+        ),
+    );
+    let args = json!({"owner": "lloyd", "repo": "lantern"});
+    let fake = Fake::start(vec![
+        Reply::Call(
+            "tool_search".into(),
+            json!({"looking_for": "recent commits in a github repo", "goal": "answer the user"}),
+        ),
+        Reply::Call(
+            "adapter_map".into(),
+            json!({"name": "github", "spec_url": format!("{site}/openapi.json")}),
+        ),
+        Reply::Call(
+            "adapter_test".into(),
+            json!({"adapter": "github", "source": PULSE, "live": true, "args": args}),
+        ),
+        Reply::Call(
+            "tool_save".into(),
+            json!({"adapter": "github", "name": "repo_pulse",
+                   "description": "A repository's latest commit and how many pull requests are open",
+                   "input": {"type": "object", "properties": {"owner": {"type": "string"}, "repo": {"type": "string"}}},
+                   "source": PULSE}),
+        ),
+        Reply::Text("One open pull request; the last commit is 40be13b0."),
+        Reply::Call(
+            "tool_search".into(),
+            json!({"looking_for": "repository latest commit and open pull requests", "goal": "answer again"}),
+        ),
+        Reply::Call(
+            "tool_call".into(),
+            json!({"name": "github_repo_pulse", "input": args}),
+        ),
+        Reply::Text("Still one open."),
+    ])
+    .await;
+    let home = s.root.join("home");
+    std::fs::create_dir_all(&home).unwrap();
+    let run = |text: &'static str, more: bool| {
+        let mut c = s.cmd(Some(&fake), &["run", "--json"]);
+        c.arg("--profile").arg("connect");
+        if more {
+            c.arg("--continue");
+        }
+        c.arg(text).env("HOME", &home).env("NO_PROXY", "127.0.0.1");
+        c
+    };
+    for (text, more) in [("What's new in lloyd/lantern?", false), ("And now?", true)] {
+        let o = timeout(WAIT, run(text, more).output())
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(
+            o.status.success(),
+            "{}\n{}",
+            String::from_utf8_lossy(&o.stdout),
+            String::from_utf8_lossy(&o.stderr)
+        );
+    }
+    let reqs = fake.requests();
+    // The start list, not the site's tools, is what the model is shown.
+    let first = tool_names(&reqs[0]);
+    assert!(first.contains(&"adapter_map".to_string()), "{first:?}");
+    assert!(!first.iter().any(|n| n.starts_with("github_")), "{first:?}");
+    assert!(
+        reqs[0]["messages"][0]["content"]
+            .as_str()
+            .unwrap()
+            .contains("tools you build yourself")
+    );
+    let result = |i: usize| -> String {
+        let msgs = reqs[i]["messages"].as_array().unwrap();
+        msgs.last().unwrap()["content"]
+            .as_str()
+            .unwrap_or("")
+            .to_string()
+    };
+    assert!(result(2).contains("2 operations"), "{}", result(2));
+    assert!(result(3).contains("\"open_pulls\": 1"), "{}", result(3));
+    assert!(
+        result(6).contains("github_repo_pulse"),
+        "search: {}",
+        result(6)
+    );
+    assert!(result(7).contains("40be13b0"), "saved tool: {}", result(7));
+    assert!(
+        home.join(".thumbs/adapters/github/tools/repo_pulse.lua")
+            .exists()
+    );
+}
