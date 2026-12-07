@@ -2,7 +2,7 @@
 
 ## Purpose
 
-Opposable thumbs is an efficient, ultralight agent harness in Rust with sophisticated tool support, including extensions authored in Lua.  It exists to find out how far tool search can go.  The engine is a node that runs agent sessions, and every UI is a client of that node.  One node can drive a Mac app, a TUI, a web view, a voice loop, a watch-sized screen or nothing at all, and several of them at once.
+Opposable thumbs, thumbs for short, is an efficient, ultralight agent harness in Rust with sophisticated tool support, including extensions authored in Lua.  It exists to find out how far tool search can go.  The engine is a node that runs agent sessions, and every UI is a client of that node.  One node can drive a Mac app, a TUI, a web view, a voice loop, a watch-sized screen or nothing at all, and several of them at once.
 
 We built it because the interesting questions about agents and tools are now about scale and shape.  What happens with 30,000 tools?  With tools behind other agents?  With tools written the moment they're needed?  The harnesses we'd ask with are big, closed or built around one UI.  A harness small enough to read in an afternoon, that logs everything it does, lets us change one thing and measure what happened.
 
@@ -87,6 +87,15 @@ Each rule must always hold.  Changing one is an amendment, and Lloyd rules on am
 27. **Async all the way down.**  Nothing in the harness or in a script waits by holding a thread.  A script reads as straight-line code, and every host function that does I/O yields its coroutine while the harness drives the I/O, so one node runs many scripts at once.  Scripts never see a callback.  Fan-out returns results by position, and a run ends only when every branch has.  A cancel reaches a script at its next yield or fuel slice, and the script can't catch it.  Every host result is recorded in the order the script received it, so a run replays exactly.  Work that outlives a call is a job (rule 12): a poll, a subscription, a long-running export.  The harness owns its timer or connection, and the extension supplies handlers.  Each tick or delivery runs as a fresh, budgeted script, one at a time per job, and its state is saved only when it succeeds.  What it finds arrives in the session's inbox as a message.  Why: an agent's tools wait on networks, people and other agents, and a harness that blocks on any of them can't answer while it waits.
 28. **Scripts never hold a secret.**  The harness owns the network, credentials and policy.  It adds auth to a request the way the adapter's manifest says, sends requests only to hosts the manifest names, and strips credentials from everything a script, a trace or a fixture can see.  Why: a script is code an agent may have just written.
 29. **Every script runs on a budget, and its trace says what it did.**  Instructions, wall time, memory and requests are capped, and running out ends the run with a typed error.  Each request, store write and log line a script makes is an event under the call that ran it (rules 7 and 14).  Big bodies go to the blob store.  Why: a script is a loop the model wrote, and "what did it do?" should be as easy to answer as for any other tool.
+
+### Design
+
+Made to make tools.  Ask for the outcome, keep the tool.  The mark is an ink gorilla gripping a copper wrench, the thumb crossing the handle; at 16 px it is just the wrench and thumb.  The wordmark is lowercase `thumbs`.
+
+30. **Every status is a real event.**  A line on screen is a `note`, `status`, `http`, `sign_in` or saved tool from the trace.  No percentages, fake logs, typing effects or a mascot that moves to look busy.  Why: the product's claim is that the work is real, and a faked step spends that.
+31. **The answer comes first, the tool second.**  A finished request shows the result, then the tool it kept, with Run again and Inspect.  A partial result says what is missing and never wears the done headline.  Lua, requests and logs live behind Inspect.  Why: people asked for an outcome; the tool is the bonus.
+32. **Secrets are asked for by the harness, in its own sheet,** never in the chat, and the sheet says the model never sees them (rule 28).  Why: where you type a password is how you know who gets it.
+33. **One palette, two appearances.**  Bone (light, the default) and Workshop (dark).  Copper `#F28B54` is making and the primary action, always with ink text on it; as text on bone it is `#9B4524`.  Sage `#A7C6A0` is ready, `#355C3D` as text.  Ink `#202722`, muted `#626E63`, divider `#D6DCD1`; Workshop `#171D1A` with `#222B25` raised.  Native system sans; a serif (Fraunces) only for the wordmark and one headline per screen; monospace only in Inspect.  Space on 4 px; radii 8 buttons (pills where they stand alone), 14 cards, 20 tool cards.  Motion 120, 180 and 240 ms, none under reduced motion.  Color never carries state alone.  Why: a small system kept in one place doesn't drift.
 
 ## How it works
 

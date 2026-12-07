@@ -17,13 +17,13 @@ fn main() -> eframe::Result {
     }
     let options = eframe::NativeOptions {
         viewport: eframe::egui::ViewportBuilder::default()
-            .with_title("Opposable Thumbs")
+            .with_title("thumbs")
             .with_inner_size([860.0, 920.0])
             .with_min_inner_size([480.0, 420.0]),
         ..Default::default()
     };
     let result = eframe::run_native(
-        "Opposable Thumbs",
+        "thumbs",
         options,
         Box::new(move |cc| Ok(Box::new(App::new(cc, url, session, note)))),
     );

@@ -75,7 +75,7 @@ pub fn info_plist(version: &str) -> String {
 <plist version="1.0">
 <dict>
   <key>CFBundleName</key><string>{APP_NAME}</string>
-  <key>CFBundleDisplayName</key><string>Opposable Thumbs</string>
+  <key>CFBundleDisplayName</key><string>thumbs</string>
   <key>CFBundleIdentifier</key><string>{BUNDLE_ID}</string>
   <key>CFBundleExecutable</key><string>{EXECUTABLE}</string>
   <key>CFBundlePackageType</key><string>APPL</string>

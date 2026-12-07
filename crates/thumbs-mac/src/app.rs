@@ -14,21 +14,25 @@ use crate::conn::{Conn, Incoming};
 use crate::md::{self, Block, Inline, Line};
 use crate::state::{Chat, Item, ToolRow};
 
-const ACCENT: Color32 = Color32::from_rgb(0x2f, 0x6f, 0xeb);
-const ACCENT_SOFT: Color32 = Color32::from_rgb(0xe8, 0xef, 0xfd);
-const USER_FILL: Color32 = Color32::from_rgb(0xdc, 0xe8, 0xff);
-const ASSISTANT_FILL: Color32 = Color32::from_rgb(0xf3, 0xf3, 0xf5);
-const INBOX_FILL: Color32 = Color32::from_rgb(0xff, 0xf4, 0xd6);
-const ERROR_FILL: Color32 = Color32::from_rgb(0xfd, 0xe4, 0xe4);
-const CODE_FILL: Color32 = Color32::from_rgb(0x1f, 0x23, 0x29);
-const CODE_TEXT: Color32 = Color32::from_rgb(0xe6, 0xe6, 0xe6);
-const INLINE_CODE_FILL: Color32 = Color32::from_rgb(0xe4, 0xe5, 0xea);
-const OK: Color32 = Color32::from_rgb(0x1f, 0x8a, 0x4c);
-const ERR: Color32 = Color32::from_rgb(0xc6, 0x2b, 0x2b);
-const BORDER: Color32 = Color32::from_rgb(0xe3, 0xe4, 0xe8);
-const MUTED: Color32 = Color32::from_rgb(0x80, 0x84, 0x8c);
-const TEXT: Color32 = Color32::from_rgb(0x1d, 0x1f, 0x23);
-const STRONG: Color32 = Color32::from_rgb(0x00, 0x00, 0x00);
+// The light "bone" appearance of the design guide.  Copper fills take ink
+// labels; copper as text or a line is the darker copper, which reads on bone.
+const ACCENT: Color32 = Color32::from_rgb(0x9b, 0x45, 0x24);
+const COPPER: Color32 = Color32::from_rgb(0xf2, 0x8b, 0x54);
+const ACCENT_SOFT: Color32 = Color32::from_rgb(0xf8, 0xe4, 0xd6);
+const BONE: Color32 = Color32::from_rgb(0xf4, 0xf1, 0xe9);
+const USER_FILL: Color32 = Color32::from_rgb(0xe8, 0xe4, 0xd9);
+const ASSISTANT_FILL: Color32 = Color32::from_rgb(0xff, 0xff, 0xff);
+const INBOX_FILL: Color32 = Color32::from_rgb(0xf6, 0xeb, 0xcf);
+const ERROR_FILL: Color32 = Color32::from_rgb(0xf8, 0xde, 0xdc);
+const CODE_FILL: Color32 = Color32::from_rgb(0x20, 0x27, 0x22);
+const CODE_TEXT: Color32 = Color32::from_rgb(0xf4, 0xf1, 0xe9);
+const INLINE_CODE_FILL: Color32 = Color32::from_rgb(0xe8, 0xe4, 0xd9);
+const OK: Color32 = Color32::from_rgb(0x35, 0x5c, 0x3d);
+const ERR: Color32 = Color32::from_rgb(0x9e, 0x2f, 0x2a);
+const BORDER: Color32 = Color32::from_rgb(0xd6, 0xdc, 0xd1);
+const MUTED: Color32 = Color32::from_rgb(0x62, 0x6e, 0x63);
+const TEXT: Color32 = Color32::from_rgb(0x20, 0x27, 0x22);
+const STRONG: Color32 = Color32::from_rgb(0x17, 0x1d, 0x1a);
 /// Bubbles stop short of the far edge so who said what reads at a glance.
 const BUBBLE_SHARE: f32 = 0.78;
 const CODE_PAD: i8 = 10;
@@ -179,7 +183,7 @@ impl App {
                     pill(ui, "working", ACCENT, ACCENT_SOFT);
                     ui.add(egui::Spinner::new().size(14.0).color(ACCENT));
                 } else if self.chat.connected {
-                    pill(ui, "idle", OK, Color32::from_rgb(0xe6, 0xf4, 0xea));
+                    pill(ui, "idle", OK, Color32::from_rgb(0xdd, 0xe9, 0xd9));
                 } else {
                     pill(ui, "offline", ERR, ERROR_FILL);
                 }
@@ -254,10 +258,14 @@ impl App {
                 } else {
                     "Send"
                 };
-                let fill = if self.urgent { ERR } else { ACCENT };
-                let button = egui::Button::new(RichText::new(label).color(Color32::WHITE))
+                let (fill, ink) = if self.urgent {
+                    (ERR, Color32::WHITE)
+                } else {
+                    (COPPER, TEXT)
+                };
+                let button = egui::Button::new(RichText::new(label).color(ink).strong())
                     .fill(fill)
-                    .corner_radius(CornerRadius::same(6));
+                    .corner_radius(CornerRadius::same(16));
                 clicked_send = ui.add_enabled(self.chat.connected, button).clicked();
                 let stop = ui.add_enabled(working, egui::Button::new("Stop"));
                 if stop.clicked() {
@@ -334,7 +342,7 @@ impl App {
             .resizable(false)
             .show(ui, |ui| self.composer(ui));
         let body = egui::Frame::new()
-            .fill(Color32::from_rgb(0xfa, 0xfa, 0xfb))
+            .fill(BONE)
             .inner_margin(Margin::symmetric(18, 0));
         egui::CentralPanel::default_margins()
             .frame(body)
@@ -608,11 +616,7 @@ fn code_panel(ui: &mut egui::Ui, galley: Arc<Galley>, lang: &str) {
         .show(ui, |ui| {
             ui.set_width(ui.available_width());
             if !lang.is_empty() {
-                ui.label(
-                    RichText::new(lang)
-                        .small()
-                        .color(Color32::from_rgb(0x9a, 0xa0, 0xa6)),
-                );
+                ui.label(RichText::new(lang).small().color(MUTED));
             }
             ui.add(egui::Label::new(galley).selectable(true));
         });
@@ -668,7 +672,7 @@ fn tool_ui(ui: &mut egui::Ui, n: usize, row: &ToolRow) {
                         ui.add_space(4.0);
                         ui.label(RichText::new("result").small().color(MUTED));
                         egui::Frame::new()
-                            .fill(Color32::from_rgb(0xf7, 0xf7, 0xf8))
+                            .fill(BONE)
                             .corner_radius(CornerRadius::same(6))
                             .inner_margin(Margin::same(8))
                             .show(ui, |ui| {
@@ -699,6 +703,10 @@ pub fn style(ctx: &egui::Context) {
         s.spacing.item_spacing = egui::vec2(8.0, 6.0);
         s.spacing.button_padding = egui::vec2(12.0, 5.0);
         s.visuals.selection.bg_fill = USER_FILL;
+        s.visuals.panel_fill = BONE;
+        s.visuals.window_fill = ASSISTANT_FILL;
+        s.visuals.extreme_bg_color = ASSISTANT_FILL;
+        s.visuals.hyperlink_color = ACCENT;
     });
 }
 
