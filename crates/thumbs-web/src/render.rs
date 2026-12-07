@@ -349,6 +349,10 @@ body{background:var(--bg)}
 .tool.ret.fail{border-color:#f3c4c4}
 .tool.ret.fail .name{color:var(--bad)}
 .meta{margin:8px 0;font-size:12px;color:var(--muted)}
+.status{margin:8px 0;font-size:14px;color:var(--accent)}
+.signin{margin:10px 0;padding:12px 16px;width:fit-content;border-radius:12px;background:#fff8e6;border:1px solid #f0d9a8}
+.signin .code{font:700 28px/1.3 var(--mono);letter-spacing:.06em;margin:2px 0 4px}
+.signin a{color:var(--accent);font-size:13px}
 .turn{display:flex;align-items:center;gap:10px;margin:14px 0 18px;font-size:12px;color:var(--muted)}
 .turn::before,.turn::after{content:"";flex:1;border-top:1px solid var(--line)}
 .err{margin:10px 0;padding:8px 12px;border-radius:10px;background:#fdecea;color:var(--bad);font-size:14px}
@@ -440,6 +444,10 @@ pub struct Transcript {
     bubbles: u32,
     /// A turn is running, so user input that arrives now is a steer.
     working: bool,
+    /// A run of tool registrations or requests shown as one line: what, how
+    /// many, and the line's number, so the next one can hide it.
+    fold: Option<(&'static str, u32, u32)>,
+    folds: u32,
 }
 
 impl Transcript {
@@ -499,7 +507,72 @@ impl Transcript {
         }
     }
 
+    /// One more of a run: the line for the run so far, hiding the last.
+    fn folded(&mut self, what: &'static str, line: impl Fn(u32) -> String) -> String {
+        let (n, hide) = match self.fold {
+            Some((w, n, id)) if w == what => (n + 1, Some(id)),
+            _ => (1, None),
+        };
+        self.folds += 1;
+        self.fold = Some((what, n, self.folds));
+        let mut out = String::new();
+        if let Some(id) = hide {
+            let _ = write!(out, "<style>#f{id}{{display:none}}</style>");
+        }
+        let _ = writeln!(out, "<div class=meta id=f{}>{}</div>", self.folds, line(n));
+        out
+    }
+
+    /// A script's or the harness's step: status lines and sign-in codes
+    /// stand out, requests fold into one line, and a run's end is left to
+    /// its tool row.
+    fn step(&mut self, what: &str, text: &str) -> String {
+        match what {
+            "status" => {
+                let mut out = String::new();
+                if text.starts_with("Signed in") {
+                    out.push_str(
+                        "<style>.signin{opacity:.55}.signin a{pointer-events:none}</style>",
+                    );
+                }
+                let _ = writeln!(out, "<div class=status>\u{2726} {}</div>", esc(text));
+                out
+            }
+            "sign_in" => {
+                let rest = text.strip_prefix("Sign in at ").unwrap_or(text);
+                let (url, code) = rest.split_once(" with code ").unwrap_or(("", rest));
+                format!(
+                    "<div class=signin><span class=from>sign in</span><div class=code>{}</div>\
+                     <a href=\"{}\" target=_blank rel=noopener>{}</a></div>\n",
+                    esc(code.trim()),
+                    esc(url.trim()),
+                    esc(url.trim())
+                )
+            }
+            "http" => {
+                let text = esc(text);
+                self.folded("http", |n| {
+                    if n == 1 {
+                        text.clone()
+                    } else {
+                        format!("{n} requests \u{b7} {text}")
+                    }
+                })
+            }
+            "end" if !text.starts_with("ended:") => String::new(),
+            _ => format!("<div class=meta>{} \u{b7} {}</div>\n", esc(what), esc(text)),
+        }
+    }
+
     fn fragment(&mut self, kind: &EventKind, time: Option<&str>) -> String {
+        let folds = match kind {
+            EventKind::ToolsChanged { change, .. } => change == "added",
+            EventKind::ScriptStep { what, .. } => what == "http",
+            _ => false,
+        };
+        if !folds {
+            self.fold = None;
+        }
         match kind {
             EventKind::SessionOpened { model, cwd, .. } => {
                 format!(
@@ -624,6 +697,16 @@ impl Transcript {
                     esc(&detail)
                 )
             }
+            EventKind::ToolsChanged { name, change, .. } if change == "added" => {
+                let name = esc(name);
+                self.folded("added", |n| {
+                    if n == 1 {
+                        format!("tool {name} added")
+                    } else {
+                        format!("{n} tools added")
+                    }
+                })
+            }
             EventKind::ToolsChanged {
                 name,
                 version,
@@ -658,9 +741,7 @@ impl Transcript {
                 format!("<div class=meta>session closed: {}</div>\n", esc(reason))
             }
             EventKind::Error { message } => error_fragment(message),
-            EventKind::ScriptStep { what, text, .. } => {
-                format!("<div class=meta>{} · {}</div>\n", esc(what), esc(text))
-            }
+            EventKind::ScriptStep { what, text, .. } => self.step(what, text),
             EventKind::VerifyRan {
                 why, exit, score, ..
             } => format!(
@@ -891,5 +972,52 @@ mod tests {
         assert_eq!(endpoint(&config), "openai \u{b7} 127.0.0.1:8080");
         let config = serde_json::json!({"profile": "haiku", "model": {"kind": "anthropic"}});
         assert_eq!(endpoint(&config), "profile haiku \u{b7} anthropic");
+    }
+
+    #[test]
+    fn building_a_connector_reads_as_a_few_lines() {
+        let mut t = Transcript::default();
+        let step = |what: &str, text: &str| {
+            ev(EventKind::ScriptStep {
+                what: what.into(),
+                text: text.into(),
+                body: None,
+            })
+        };
+        let added = |name: &str| {
+            ev(EventKind::ToolsChanged {
+                name: name.into(),
+                version: 1,
+                change: "added".into(),
+            })
+        };
+        let out = t.event(&step("status", "Building a connector for github"));
+        assert!(
+            out.contains("class=status>\u{2726} Building a connector"),
+            "{out}"
+        );
+        assert!(t.event(&added("github_a")).contains("tool github_a added"));
+        let out = t.event(&added("github_b"));
+        assert!(
+            out.contains("2 tools added") && out.contains("#f1{display:none}"),
+            "{out}"
+        );
+        let out = t.event(&step(
+            "sign_in",
+            "Sign in at https://github.com/login/device with code WDJB-MJHT",
+        ));
+        assert!(out.contains("<div class=code>WDJB-MJHT</div>"), "{out}");
+        assert!(
+            out.contains("href=\"https://github.com/login/device\""),
+            "{out}"
+        );
+        assert!(
+            t.event(&step("status", "Signed in to github"))
+                .contains(".signin{opacity")
+        );
+        // A new run of registrations starts its own line.
+        assert!(t.event(&added("github_c")).contains("tool github_c added"));
+        assert_eq!(t.event(&step("end", "ended ok  fuel=1")), "");
+        assert!(t.event(&step("end", "ended: boom")).contains("ended: boom"));
     }
 }
