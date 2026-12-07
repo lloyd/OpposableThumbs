@@ -365,6 +365,29 @@ impl Node {
     }
 
     /// A session by id, or a subagent by name.
+    /// Closes a session and every session it started, removing them from
+    /// the node.  Their traces stay.  Returns false if there was none.
+    pub fn close_session(&self, id: &str, reason: &str) -> bool {
+        let (gone, children) = {
+            let mut all = self.sessions.lock().unwrap();
+            let Some(i) = all.iter().position(|s| s.id == id) else {
+                return false;
+            };
+            let gone = all.remove(i);
+            let children: Vec<SessionId> = all
+                .iter()
+                .filter(|s| s.parent.as_deref() == Some(id))
+                .map(|s| s.id.clone())
+                .collect();
+            (gone, children)
+        };
+        gone.close(reason);
+        for c in children {
+            self.close_session(&c, "its parent closed");
+        }
+        true
+    }
+
     fn resolve(&self, to: &str) -> Option<Arc<Session>> {
         self.session(to).or_else(|| {
             self.sessions
@@ -1042,6 +1065,22 @@ impl Host for Node {
         Ok(())
     }
 
+    async fn stop_agent(&self, parent: &SessionId, name: &str) -> anyhow::Result<SessionId> {
+        let child = self
+            .sessions
+            .lock()
+            .unwrap()
+            .iter()
+            .find(|s| {
+                s.parent.as_deref() == Some(parent.as_str())
+                    && (s.id == name || s.name.as_deref() == Some(name))
+            })
+            .cloned()
+            .ok_or_else(|| anyhow!("{name} isn't a running subagent you started"))?;
+        self.close_session(&child.id, "stopped by its parent");
+        Ok(child.id.clone())
+    }
+
     fn sessions(&self) -> Vec<SessionInfo> {
         Node::sessions(self)
     }
@@ -1056,5 +1095,9 @@ impl Host for Node {
 
     fn trace_dir(&self) -> PathBuf {
         Node::trace_dir(self)
+    }
+
+    fn put_blob(&self, bytes: &[u8]) -> thumbs_proto::BlobRef {
+        self.blobs.put(bytes)
     }
 }

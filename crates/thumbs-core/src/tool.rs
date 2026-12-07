@@ -6,7 +6,7 @@ use std::sync::Arc;
 
 use async_trait::async_trait;
 use serde_json::Value;
-use thumbs_proto::{EventKind, Seq, SessionId, SessionInfo, ToolSource, ToolSpec};
+use thumbs_proto::{BlobRef, EventKind, Seq, SessionId, SessionInfo, ToolSource, ToolSpec};
 use tokio_util::sync::CancellationToken;
 
 /// What a tool hands back to the model: text, and whether it worked.
@@ -101,6 +101,12 @@ pub trait Host: Send + Sync {
     ) -> anyhow::Result<SessionId>;
     /// Puts a message in another session's inbox.  `to` is a session id or agent name.
     async fn send(&self, from: &SessionId, to: &str, text: &str) -> anyhow::Result<()>;
+    /// Stops and closes `name`, which must be a subagent `parent` started.
+    /// Returns its session id.
+    async fn stop_agent(&self, parent: &SessionId, name: &str) -> anyhow::Result<SessionId> {
+        let _ = (parent, name);
+        anyhow::bail!("this host can't stop agents")
+    }
     fn sessions(&self) -> Vec<SessionInfo>;
     /// Every tool in the registry, whether or not a session has it loaded.
     fn tools(&self) -> Vec<ToolSpec>;
@@ -108,4 +114,9 @@ pub trait Host: Send + Sync {
     async fn put_tool(&self, spec: ToolSpec, source: ToolSource) -> anyhow::Result<u32>;
     /// Where traces live, for tools that read them.
     fn trace_dir(&self) -> PathBuf;
+    /// Stores a big payload beside the trace (rule 14), for an event to name.
+    fn put_blob(&self, bytes: &[u8]) -> BlobRef {
+        let _ = bytes;
+        BlobRef::new()
+    }
 }

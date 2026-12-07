@@ -494,7 +494,8 @@ async fn node_stdio_speaks_the_protocol_and_exits_when_stdin_closes() {
     ] {
         assert!(kinds.contains(&k), "no {k} in {kinds:?}");
     }
-    assert_eq!(tool_names(&fake.requests()[0]).len(), 16);
+    // The built-ins, the trace tools, `run` and the four builder tools.
+    assert_eq!(tool_names(&fake.requests()[0]).len(), 22);
     drop(stdin);
     let status = timeout(WAIT, child.wait()).await.unwrap().unwrap();
     assert!(status.success());

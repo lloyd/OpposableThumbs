@@ -38,6 +38,24 @@ pub async fn node(s: &Settings, cwd: PathBuf, main: bool) -> anyhow::Result<Arc<
     for t in tools(s).await {
         node.register(t);
     }
+    let adapters = adapters(s).await;
+    if s.preset != Some(Preset::Pi) {
+        for t in thumbs_script::tool::tools(adapters.clone()) {
+            node.register(t);
+        }
+        if let Some(net) = net() {
+            let learn = thumbs_script::learn::Learn {
+                adapters: adapters.clone(),
+                dir: s.adapters[0].clone(),
+                captures: captures(s),
+                vault: vault(s),
+                net,
+            };
+            for t in thumbs_script::learn::tools(Arc::new(learn)) {
+                node.register(t);
+            }
+        }
+    }
     let model = s.session.model.clone();
     node.set_put_hook(Arc::new(move |mut spec, source| {
         let tool: Arc<dyn Tool> = match source {
@@ -56,6 +74,10 @@ pub async fn node(s: &Settings, cwd: PathBuf, main: bool) -> anyhow::Result<Arc<
                 }
                 prompt_tool(spec, prompt, factory(&model)?)
             }
+            ToolSource::Script { adapter, source } => {
+                thumbs_script::tool::saved(&adapters, spec, &adapter, source)
+                    .map_err(|e| anyhow::anyhow!(e))?
+            }
         };
         Ok(tool)
     }));
@@ -63,6 +85,72 @@ pub async fn node(s: &Settings, cwd: PathBuf, main: bool) -> anyhow::Result<Arc<
         node.open_main()?;
     }
     Ok(node)
+}
+
+/// Where adapters' secrets live: the keychain on macOS, else a file only
+/// the user can read.  One per process, so writes don't race.
+pub fn vault(s: &Settings) -> Arc<dyn thumbs_script::auth::Vault> {
+    static VAULT: std::sync::OnceLock<Arc<dyn thumbs_script::auth::Vault>> =
+        std::sync::OnceLock::new();
+    VAULT
+        .get_or_init(|| thumbs_script::auth::default_vault(&s.home))
+        .clone()
+}
+
+/// The teaching extension's captures, one store per process.
+pub fn captures(s: &Settings) -> Arc<thumbs_script::capture::Store> {
+    static STORE: std::sync::OnceLock<Arc<thumbs_script::capture::Store>> =
+        std::sync::OnceLock::new();
+    STORE
+        .get_or_init(|| Arc::new(thumbs_script::capture::Store::new(&s.captures)))
+        .clone()
+}
+
+/// Every adapter under the configured dirs, none for Pi's baseline.  One that won't load is
+/// reported and skipped, like a bad MCP server.  A name seen twice keeps
+/// the first.
+pub async fn adapters(s: &Settings) -> thumbs_script::tool::Adapters {
+    let mut out = std::collections::BTreeMap::new();
+    if s.preset == Some(Preset::Pi) {
+        return thumbs_script::tool::Adapters::default();
+    }
+    let Some(net) = net() else {
+        return thumbs_script::tool::Adapters::default();
+    };
+    for dir in &s.adapters {
+        let Ok(entries) = std::fs::read_dir(dir) else {
+            continue;
+        };
+        let mut dirs: Vec<PathBuf> = entries
+            .flatten()
+            .map(|e| e.path())
+            .filter(|p| p.join("adapter.lua").is_file())
+            .collect();
+        dirs.sort();
+        for d in dirs {
+            match thumbs_script::adapter::Adapter::load(&d, net.clone(), vault(s)).await {
+                Ok(a) => {
+                    out.entry(a.spec.name.clone()).or_insert(a);
+                }
+                Err(e) => eprintln!("thumbs: skipping adapter {e}"),
+            }
+        }
+    }
+    thumbs_script::tool::Adapters::new(out.into_values())
+}
+
+/// The network adapters' scripts use, one per process.
+pub fn net() -> Option<Arc<dyn thumbs_script::connect::Net>> {
+    static NET: std::sync::OnceLock<Option<Arc<dyn thumbs_script::connect::Net>>> =
+        std::sync::OnceLock::new();
+    NET.get_or_init(|| match thumbs_script::net::RealNet::new() {
+        Ok(n) => Some(Arc::new(n) as Arc<dyn thumbs_script::connect::Net>),
+        Err(e) => {
+            eprintln!("thumbs: no network for adapters: {e}");
+            None
+        }
+    })
+    .clone()
 }
 
 /// The tools a preset registers.  Pi's baseline gets Pi's four and nothing

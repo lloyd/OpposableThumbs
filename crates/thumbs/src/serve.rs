@@ -10,7 +10,7 @@ use anyhow::Context;
 use clap::Args;
 use thumbs_core::Node;
 use thumbs_proto::{ClientMsg, ServerMsg, SessionState, to_line};
-use thumbs_web::{Connect, TraceIndex, TracePage, WebOptions};
+use thumbs_web::{CaptureSink, Connect, TraceIndex, TracePage, WebOptions};
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::net::TcpListener;
 use tokio::sync::mpsc;
@@ -31,6 +31,9 @@ pub struct NodeArgs {
     /// The main session's working directory [default: .]
     #[arg(long)]
     pub cwd: Option<PathBuf>,
+    /// Serve a made-up club schedule site at /site/, to teach and test the builder on
+    #[arg(long)]
+    pub test_site: bool,
 }
 
 pub async fn node(cf: &ConfigFlags, a: NodeArgs) -> anyhow::Result<()> {
@@ -50,8 +53,9 @@ pub async fn node(cf: &ConfigFlags, a: NodeArgs) -> anyhow::Result<()> {
         .with_context(|| format!("can't listen on {}", a.listen))?;
     let addr = listener.local_addr()?;
     println!(
-        "thumbs node on http://{addr}/ (WebSocket ws://{addr}/ws), traces in {}",
-        settings.trace_dir.display()
+        "thumbs node on http://{addr}/ (WebSocket ws://{addr}/ws), traces in {}, captures in {}",
+        settings.trace_dir.display(),
+        settings.captures.display()
     );
     let connect: Connect = {
         let node = node.clone();
@@ -64,6 +68,15 @@ pub async fn node(cf: &ConfigFlags, a: NodeArgs) -> anyhow::Result<()> {
     let dir = settings.trace_dir.clone();
     let trace_page: TracePage =
         Arc::new(move |s| thumbs_trace::render_session_html_with(&dir, s, &link));
+    let store = setup::captures(&settings);
+    let vault = setup::vault(&settings);
+    let capture: CaptureSink = Arc::new(move |msg| {
+        let put: thumbs_script::capture::Put =
+            serde_json::from_value(msg).map_err(|e| format!("bad capture.put: {e}"))?;
+        let line = format!("{} {}", put.exchange.method, put.exchange.url);
+        let moved = store.put_into(put, vault.as_ref())?;
+        Ok(format!("kept {line}, {moved} secrets moved to the vault"))
+    });
     thumbs_web::serve_on(
         listener,
         WebOptions {
@@ -71,9 +84,33 @@ pub async fn node(cf: &ConfigFlags, a: NodeArgs) -> anyhow::Result<()> {
             connect,
             trace_index: Some(trace_index),
             trace_page: Some(trace_page),
+            capture: Some(capture),
+            site: a.test_site.then(|| {
+                println!(
+                    "test site on http://{addr}/site/ (sign in as {} / {})",
+                    thumbs_script::testsite::EMAIL,
+                    thumbs_script::testsite::PASSWORD
+                );
+                test_site()
+            }),
         },
     )
     .await
+}
+
+/// The made-up site, answering through the node's own listener.
+fn test_site() -> thumbs_web::SiteHandler {
+    let site = Arc::new(thumbs_script::testsite::Site::default());
+    Arc::new(move |method, path, headers, body| {
+        let req = thumbs_script::connect::HttpRequest {
+            method: method.into(),
+            url: path.into(),
+            headers,
+            body: Some(body),
+        };
+        let r = site.handle(&req, path);
+        (r.status, r.headers, r.body)
+    })
 }
 
 /// Bridges stdin and stdout to one node connection.  When stdin closes, the

@@ -145,8 +145,14 @@ pub fn foreign_code(rel: &str, bytes: &[u8]) -> bool {
     if rel.starts_with("bench/") {
         return false;
     }
-    let lua = ext(rel).is_some_and(|e| e == "lua");
+    let e = ext(rel);
+    let lua = e.as_deref() == Some("lua");
     if lua && rel.starts_with("adapters/") && !bytes.starts_with(b"#!") {
+        return false;
+    }
+    // The teaching extension: a browser runs only JavaScript and HTML.
+    let web = matches!(e.as_deref(), Some("js" | "html"));
+    if web && rel.starts_with("extension/") && !bytes.starts_with(b"#!") {
         return false;
     }
     match ext(rel) {
@@ -215,6 +221,17 @@ mod tests {
         assert!(!foreign_code("Cargo.toml", b""));
         assert!(!foreign_code(".gitignore", b"/target\n"));
         assert!(!foreign_code(".claude/settings.json", b"{}"));
+    }
+
+    #[test]
+    fn javascript_only_in_extension() {
+        assert!(!foreign_code("extension/background.js", b""));
+        assert!(!foreign_code("extension/popup.html", b""));
+        assert!(foreign_code("extension/build.sh", b""));
+        assert!(foreign_code("extension/x.ts", b""));
+        assert!(foreign_code("extension/run.js", b"#!/usr/bin/env node\n"));
+        assert!(foreign_code("crates/thumbs-web/static/app.js", b""));
+        assert!(foreign_code("adapters/x/helper.js", b""));
     }
 
     #[test]
