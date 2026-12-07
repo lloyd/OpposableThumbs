@@ -104,6 +104,9 @@ pub(crate) struct Session {
     opened: Instant,
     /// Set once the session is closed; it runs no more turns.
     closed: AtomicBool,
+    /// A caller waiting on this session's next reply, which goes there
+    /// instead of to the parent's inbox (`Host::ask_agent`).
+    answer: Mutex<Option<tokio::sync::oneshot::Sender<String>>>,
 }
 
 /// A call as tool name, normalized arguments and a hash of its result.
@@ -198,6 +201,7 @@ impl Session {
             spent: Mutex::new((0, 0, 0)),
             opened: Instant::now(),
             closed: AtomicBool::new(false),
+            answer: Mutex::new(None),
         });
         tokio::spawn(s.clone().run(node, rx, convo));
         s
@@ -327,6 +331,11 @@ impl Session {
         // Wakes the loop so it sees the flag and ends.
         self.note_tool_change("", String::new());
         true
+    }
+
+    /// Sends the next reply to `to` rather than to the parent.
+    pub fn answer_to(&self, to: tokio::sync::oneshot::Sender<String>) {
+        *self.answer.lock().unwrap() = Some(to);
     }
 
     pub fn is_closed(&self) -> bool {
@@ -607,12 +616,15 @@ impl Session {
         if self.is_closed() {
             return;
         }
-        if let Some(parent) = self.parent.as_deref().and_then(|p| node.session(p)) {
-            let reply = if text.is_empty() {
-                format!("(turn ended: {reason}, no reply)")
-            } else {
-                text
-            };
+        let reply = if text.is_empty() {
+            format!("(turn ended: {reason}, no reply)")
+        } else {
+            text
+        };
+        let waiting = self.answer.lock().unwrap().take();
+        if let Some(to) = waiting {
+            let _ = to.send(reply);
+        } else if let Some(parent) = self.parent.as_deref().and_then(|p| node.session(p)) {
             parent.post(&self.label(), &reply, false, None);
         }
         let out_of_turns = self.config.budget.turns.is_some_and(|max| turns >= max);

@@ -371,6 +371,11 @@ pub struct ToolsConfig {
     pub loading: Loading,
     /// `all`, `lexical`, or the name of a searcher added with `Node::add_searcher`.
     pub searcher: String,
+    /// Groups the node's tools into chests, one text tool each backed by a
+    /// tier-two agent, and starts sessions with the chests: `source` (E3)
+    /// or `domain` (E4).  Read where the node is wired, not by sessions.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub chests: Option<String>,
 }
 
 impl Default for ToolsConfig {
@@ -380,6 +385,7 @@ impl Default for ToolsConfig {
             scope: Scope::Turn,
             loading: Loading::Inline,
             searcher: "lexical".into(),
+            chests: None,
         }
     }
 }
