@@ -28,14 +28,26 @@ pub fn model_factory() -> ModelFactory {
 /// tools, when asked for, so its tool list has them (rule 11).
 pub async fn node(s: &Settings, cwd: PathBuf, main: bool) -> anyhow::Result<Arc<Node>> {
     let factory = model_factory();
+    let mut all = tools(s).await;
+    let mut defaults = s.session.clone();
+    if let Some(by) = defaults.tools.chests.clone() {
+        let by = thumbs_tools::chest::ChestsBy::parse(&by)
+            .with_context(|| format!("tools.chests is {by:?}; it takes source or domain"))?;
+        let specs: Vec<_> = all.iter().map(|t| t.spec()).collect();
+        let chests = thumbs_tools::chest::chests(&specs, by, None);
+        // The first tier starts with the chests; tier two gets the tools.
+        defaults.tools.start =
+            thumbs_core::ToolStart::List(chests.iter().map(|t| t.spec().name).collect());
+        all.extend(chests);
+    }
     let node = Node::try_new(NodeOptions {
         trace_dir: s.trace_dir.clone(),
-        defaults: s.session.clone(),
+        defaults,
         cwd,
         model_factory: factory.clone(),
         main_session: false,
     })?;
-    for t in tools(s).await {
+    for t in all {
         node.register(t);
     }
     let adapters = adapters(s).await;

@@ -13,6 +13,7 @@ use thumbs_proto::ToolSpec;
 
 mod agent;
 mod bash;
+pub mod chest;
 mod command;
 pub mod design;
 mod edit;

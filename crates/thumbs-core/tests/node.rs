@@ -182,6 +182,27 @@ impl Tool for Spawn {
     }
 }
 
+/// Asks a tier-two agent holding only `echo`, as a chest does.
+struct Ask;
+
+#[async_trait]
+impl Tool for Ask {
+    fn spec(&self) -> ToolSpec {
+        spec("ask", "asks the echo agent")
+    }
+    async fn call(&self, cx: ToolCx, _input: Value) -> ToolResult {
+        let cfg = json!({"model": {"model": "child"}, "tools": {"start": ["echo"]}});
+        match cx
+            .host
+            .ask_agent(&cx.session, "chest_echo", "echo 7", Some(cfg))
+            .await
+        {
+            Ok(reply) => ToolResult::ok(format!("answer: {reply}")),
+            Err(e) => ToolResult::err(e.to_string()),
+        }
+    }
+}
+
 fn temp_dir(name: &str) -> PathBuf {
     let nanos = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
@@ -2160,4 +2181,49 @@ async fn a_cancel_during_verify_ends_the_turn_cancelled_and_leaves_the_files() {
         std::fs::read_to_string(cwd.join("out.txt")).unwrap(),
         "worse"
     );
+}
+
+#[tokio::test]
+async fn an_asked_agent_answers_the_tool_and_closes() {
+    let parent = FakeModel::new(
+        "parent",
+        vec![
+            Reply::Calls(vec![("ask", "{}".into())]),
+            Reply::Text("done"),
+        ],
+    );
+    let child = FakeModel::new(
+        "child",
+        vec![
+            Reply::Calls(vec![("echo", r#"{"n":7}"#.into())]),
+            Reply::Text("7, echoed"),
+        ],
+    );
+    let (node, _) = node_with(
+        "ask",
+        vec![parent.clone(), child.clone()],
+        vec![echo("echo", "echoes"), Arc::new(Ask)],
+    );
+    let s = node.open_session(Some("boss".into()), None, None).unwrap();
+    node.run_turn(&s, "go").await.unwrap();
+    wait_for(&node, &s, "the turn's end", |e| {
+        e.iter()
+            .any(|e| matches!(&e.kind, EventKind::TurnEnded { .. }))
+    })
+    .await;
+    // The reply came back as the tool's result, not as mail.
+    let results = tool_messages(&parent.requests()[1]);
+    assert_eq!(results, ["answer: 7, echoed"]);
+    let events = node.events(&s).unwrap();
+    assert!(!events.iter().any(
+        |e| matches!(&e.kind, EventKind::InboxReceived { from, .. } if from.contains("chest_echo"))
+    ));
+    // The tier-two agent had echo, used it, and is gone.
+    let names: Vec<String> = child.requests()[0]
+        .tools
+        .iter()
+        .map(|t| t.name.clone())
+        .collect();
+    assert!(names.contains(&"echo".to_string()) && !names.contains(&"ask".to_string()));
+    assert!(!node.sessions().iter().any(|i| i.id == "chest_echo"));
 }

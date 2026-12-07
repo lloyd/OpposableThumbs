@@ -99,6 +99,20 @@ pub trait Host: Send + Sync {
         task: &str,
         config: Option<Value>,
     ) -> anyhow::Result<SessionId>;
+    /// Starts a subagent under `parent`, gives it `task` and waits for its
+    /// reply, which comes back here rather than to `parent`'s inbox.  The
+    /// subagent closes once it has answered.  A tool that asks an agent is
+    /// how one tier calls the next (E3).
+    async fn ask_agent(
+        &self,
+        parent: &SessionId,
+        name: &str,
+        task: &str,
+        config: Option<Value>,
+    ) -> anyhow::Result<String> {
+        let _ = (parent, name, task, config);
+        anyhow::bail!("this host can't ask agents")
+    }
     /// Puts a message in another session's inbox.  `to` is a session id or agent name.
     async fn send(&self, from: &SessionId, to: &str, text: &str) -> anyhow::Result<()>;
     /// Stops and closes `name`, which must be a subagent `parent` started.

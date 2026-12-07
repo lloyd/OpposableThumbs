@@ -212,6 +212,10 @@ Pi's prompt and tool text aren't ours to commit, so `python3 bench/pi_profile.py
 
 `budget = {turns, steps, tokens, minutes}` caps what a session spends over its life; any part left out is unlimited.  Steps (model calls) and tokens are checked before each model call, and a timer cuts off a call in flight when time runs out.  Running out ends the turn with `budget: <part>`, which the parent reads like any other ending, and closes the session.  `turns = 1` is a child that replies once and is gone.  A closed session emits `session.closed` with why, leaves the node and takes its children with it.  Its trace stays.  Budgets are session config, so a profile can set one for every session.
 
+### Tool chests
+
+`[tools] chests = "source"` groups the node's tools into chests, one per MCP server or adapter (E3), and `"domain"` one per domain, falling back to the source (E4).  Each chest is a text tool, `chest_<name>` taking `{text, respond_with}`, whose description lists what's in it.  Sessions start with the chests and the search builtins.  Calling one asks a tier-two agent that starts with that chest's tools: a session under the caller with the prompt in `thumbs_tools::chest::TIER_TWO`, which does the job, replies, and closes.  Its reply is the call's result, never mail in the caller's inbox (`Host::ask_agent`), and its trace sits beside the caller's, so a run's tokens are the sum of every session's `turn.ended`.
+
 ### Adapters
 
 An adapter is a directory: `adapter.lua` returns its manifest, and `tools/<name>.lua` holds each saved tool.  The node loads every adapter under `~/.thumbs/adapters/` and under each path in `adapters = ["..."]` in the config; one that won't load is reported and skipped.  `adapters/demo` is a synthetic one:

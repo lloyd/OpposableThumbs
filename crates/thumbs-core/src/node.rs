@@ -1054,6 +1054,44 @@ impl Host for Node {
         Ok(id)
     }
 
+    async fn ask_agent(
+        &self,
+        parent: &SessionId,
+        name: &str,
+        task: &str,
+        config: Option<Value>,
+    ) -> anyhow::Result<String> {
+        let p = self.session_or_err(parent)?;
+        let mut id = name.to_string();
+        let mut n = 1;
+        while self.session(&id).is_some() {
+            n += 1;
+            id = format!("{name}-{n}");
+        }
+        let child = self.open(
+            Some(id.clone()),
+            Some(p.cwd.clone()),
+            config,
+            Some(p.id.clone()),
+            Some(name.into()),
+            true,
+            None,
+        )?;
+        p.emit(
+            None,
+            EventKind::AgentSpawned {
+                name: name.into(),
+                session: id.clone(),
+            },
+        );
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        child.answer_to(tx);
+        child.post(&p.label(), task, false, None);
+        let reply = rx.await;
+        self.close_session(&id, "answered");
+        reply.map_err(|_| anyhow!("{name} closed without answering"))
+    }
+
     async fn send(&self, from: &SessionId, to: &str, text: &str) -> anyhow::Result<()> {
         let target = self
             .resolve(to)
