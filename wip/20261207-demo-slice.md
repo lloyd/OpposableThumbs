@@ -22,6 +22,7 @@
 - Scripts run on Lantern and nothing else, behind the engine seam. That the interpreter is ours is part of what the video shows. Its host API already has natives, limits and host yields, which is what `http.send` needs.
 - The builder writes Lua, never bash, so rule 28 holds: a script names its hosts and never sees the password.
 - Sign-in is an event any client can answer (rule 4). The reply goes to the credential store and never into the trace.
+- A problem found in Lantern or in a benchmark on the way is fixed there, under that repo's own rules and with its own SOW where it asks for one, and pushed. They are assets in their own right, not scaffolding for the video.
 - A stand-in site in the tree's tests comes first, so the loop can be rehearsed with a scripted model.
 
 ## Plan
