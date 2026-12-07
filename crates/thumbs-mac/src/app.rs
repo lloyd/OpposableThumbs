@@ -293,7 +293,19 @@ impl App {
                         }
                     });
                 }
+                // The newest status line is the step under way while a turn runs.
+                let current = self
+                    .chat
+                    .items
+                    .iter()
+                    .rposition(|i| matches!(i, Item::Status { .. }))
+                    .filter(|_| self.chat.working);
                 for (n, item) in self.chat.items.iter().enumerate() {
+                    if let Item::Status { text } = item {
+                        status_ui(ui, text, current == Some(n));
+                        ui.add_space(4.0);
+                        continue;
+                    }
                     item_ui(ui, n, item);
                     ui.add_space(8.0);
                 }
@@ -370,9 +382,7 @@ fn item_ui(ui: &mut egui::Ui, n: usize, item: &Item) {
         Item::Note { text } => {
             ui.label(RichText::new(text).small().color(MUTED));
         }
-        Item::Status { text } => {
-            ui.label(RichText::new(format!("\u{2726}  {text}")).color(ACCENT));
-        }
+        Item::Status { text } => status_ui(ui, text, false),
         Item::SignIn { url, code, done } => sign_in_ui(ui, url, code, *done),
         Item::ToolsAdded { count, last } => {
             let text = if *count == 1 {
@@ -392,6 +402,19 @@ fn item_ui(ui: &mut egui::Ui, n: usize, item: &Item) {
         }
         Item::Tool(row) => tool_ui(ui, n, row),
     }
+}
+
+/// A step of the harness's work: a spinner while it's under way, a check
+/// once something has come after it.
+fn status_ui(ui: &mut egui::Ui, text: &str, current: bool) {
+    ui.horizontal(|ui| {
+        if current {
+            ui.add(egui::Spinner::new().size(13.0).color(ACCENT));
+        } else {
+            ui.label(RichText::new("\u{2714}").color(OK));
+        }
+        ui.label(RichText::new(text).color(if current { ACCENT } else { TEXT }));
+    });
 }
 
 /// The code to type on the site, big enough to read across a room, and the
@@ -822,5 +845,102 @@ mod tests {
         assert_eq!(short(950), "950");
         assert_eq!(short(12_345), "12.3k");
         assert_eq!(short(4_100_000), "4.1M");
+    }
+
+    /// The connect demo as the app shows it, written to the PNG that
+    /// THUMBS_DEMO_PNG names, for looking at without a Mac.  Needs a GPU
+    /// adapter, so it does nothing unless asked.
+    #[test]
+    fn the_connect_demo_renders() {
+        let Some(out) = std::env::var_os("THUMBS_DEMO_PNG") else {
+            return;
+        };
+        let (commands, _sent) = mpsc::channel();
+        let (node, incoming) = mpsc::channel();
+        node.send(Incoming::Connected {
+            session: "main".into(),
+        })
+        .unwrap();
+        let app = App::with_conn(
+            Conn::from_channels(commands, incoming),
+            "ws://127.0.0.1:7878".into(),
+            "main".into(),
+        );
+        let mut seq = 0;
+        let mut send = |kind: EventKind| {
+            seq += 1;
+            let e = Event {
+                seq,
+                parent: None,
+                session: "main".into(),
+                at: "2026-12-08T09:30:01.120Z".into(),
+                kind,
+            };
+            node.send(Incoming::Msg(ServerMsg::Event(e))).unwrap();
+        };
+        let step = |what: &str, text: &str| EventKind::ScriptStep {
+            what: what.into(),
+            text: text.into(),
+            body: None,
+        };
+        send(EventKind::Message {
+            role: "user".into(),
+            text: "What's going on in lloyd/lantern lately?".into(),
+            from: None,
+        });
+        send(step("status", "Building a connector for github"));
+        send(step(
+            "status",
+            "Mapping 1288 operations from api.github.com",
+        ));
+        for n in 0..1288 {
+            send(EventKind::ToolsChanged {
+                name: format!("github_op_{n}"),
+                version: 1,
+                change: "added".into(),
+            });
+        }
+        send(step("status", "Connected github: 1288 tools"));
+        send(step(
+            "sign_in",
+            "Sign in at https://github.com/login/device with code WDJB-MJHT",
+        ));
+        send(step("status", "Signed in to github"));
+        send(step("status", "Looking through github for list commits"));
+        send(step("status", "Trying a new tool on github"));
+        for path in [
+            "commits?per_page=5",
+            "pulls?state=open",
+            "issues?state=open",
+        ] {
+            send(step(
+                "http",
+                &format!("GET api.github.com/repos/lloyd/lantern/{path} -> 200  180ms  4KB"),
+            ));
+        }
+        send(step("status", "It works: 3 calls to github"));
+        send(step("status", "Saved github_repo_pulse"));
+        send(EventKind::TurnStarted {});
+        send(EventKind::Message {
+            role: "assistant".into(),
+            text: "Quiet on issues and pull requests (none open). The last five commits \
+                   finish the int64 and fuel work: **40be13b** merged async embedding with \
+                   integers, varargs and the fuel rework into main."
+                .into(),
+            from: None,
+        });
+        let mut h = Harness::builder()
+            .with_size(egui::vec2(760.0, 900.0))
+            .with_pixels_per_point(2.0)
+            .build_ui_state(
+                |ui, app: &mut App| {
+                    style(ui.ctx());
+                    app.draw(ui)
+                },
+                app,
+            );
+        h.run_steps(4);
+        let image = h.render().expect("a GPU adapter to render with");
+        image.save(&out).unwrap();
     }
 }
