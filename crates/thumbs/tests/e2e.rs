@@ -494,8 +494,9 @@ async fn node_stdio_speaks_the_protocol_and_exits_when_stdin_closes() {
     ] {
         assert!(kinds.contains(&k), "no {k} in {kinds:?}");
     }
-    // The built-ins, the trace tools, `run` and the four builder tools.
-    assert_eq!(tool_names(&fake.requests()[0]).len(), 22);
+    // The built-ins, the trace tools, `run`, the four builder tools and the
+    // four for a published API: adapter_map, adapter_ops, tool_save, sign_in.
+    assert_eq!(tool_names(&fake.requests()[0]).len(), 26);
     drop(stdin);
     let status = timeout(WAIT, child.wait()).await.unwrap().unwrap();
     assert!(status.success());

@@ -150,7 +150,8 @@ impl Tool for ScriptTool {
         self.spec.clone()
     }
     async fn call(&self, cx: ToolCx, input: Json) -> ToolResult {
-        traced_run(&cx, &self.adapter.connect, &self.source, input).await
+        let src = self.adapter.with_ops(&self.source);
+        traced_run(&cx, &self.adapter.connect, &src, input).await
     }
 }
 
@@ -173,7 +174,9 @@ impl Tool for RunTool {
                 "Run a Lua script against a connection ({}). Scripts read as straight-line code: \
                  http.send{{method, url, headers, body}} returns {{status, headers, body}}; also \
                  json.encode/decode/array, parallel{{f, g}}, deadline(ms, f), sleep(ms), now(), \
-                 kv.get/set, log(level, msg). The input is the global `args`; return the answer.",
+                 kv.get/set, log(level, msg). ops.<operation>{{...}} calls one of the \
+                 connection's operations by name and returns {{status, body}}. The input is the \
+                 global `args`; return the answer.",
                 names.join(", ")
             ),
             input_schema: json!({
@@ -208,7 +211,7 @@ impl Tool for RunTool {
             return ToolResult::err("run needs a Lua `source`");
         };
         let args = input.get("args").cloned().unwrap_or(Json::Null);
-        traced_run(&cx, &a.connect, src, args).await
+        traced_run(&cx, &a.connect, &a.with_ops(src), args).await
     }
 }
 

@@ -90,6 +90,7 @@ fn setup() -> Setup {
         captures,
         vault: Arc::new(MemVault::default()),
         net: Arc::new(FakeNet::new(vec![])),
+        sign_in: Default::default(),
     };
     Setup {
         _dir: dir,

@@ -91,7 +91,7 @@ fn get() -> String {
     "GET".into()
 }
 
-#[derive(Clone, Debug, Default, Deserialize)]
+#[derive(Clone, Debug, Default, Deserialize, serde::Serialize)]
 pub struct ToolMeta {
     #[serde(default)]
     pub description: String,
@@ -139,6 +139,24 @@ impl Adapter {
                 dir.display()
             ));
         }
+        let mut spec = spec;
+        // A tool saved on its own (tool_save) sits beside its Lua as
+        // tools/<name>.json, so a mapped manifest never has to be rewritten.
+        if let Ok(entries) = std::fs::read_dir(dir.join("tools")) {
+            for e in entries.flatten() {
+                let path = e.path();
+                if path.extension().is_some_and(|x| x == "json")
+                    && let Some(stem) = path.file_stem().and_then(|s| s.to_str())
+                    && !spec.tools.contains_key(stem)
+                {
+                    let text = std::fs::read_to_string(&path)
+                        .map_err(|e| format!("{}: {e}", path.display()))?;
+                    let meta: ToolMeta = serde_json::from_str(&text)
+                        .map_err(|e| format!("{}: {e}", path.display()))?;
+                    spec.tools.insert(stem.to_string(), meta);
+                }
+            }
+        }
         let mut sources = BTreeMap::new();
         for name in spec.tools.keys() {
             let path = dir.join("tools").join(format!("{name}.lua"));
@@ -163,8 +181,14 @@ impl Adapter {
         })
     }
 
-    /// The Lua that makes operation `op`'s call.
+    /// The Lua that makes operation `op`'s call, as a tool's whole source.
     pub fn operation_source(&self, op: &Operation) -> String {
+        format!("return ({})(args)\n", self.operation_fn(op))
+    }
+
+    /// Operation `op` as a Lua function of its input, on one line, so a
+    /// script that calls it as `ops.name{...}` keeps its own line numbers.
+    pub fn operation_fn(&self, op: &Operation) -> String {
         let query = op
             .query
             .iter()
@@ -172,28 +196,49 @@ impl Adapter {
             .collect::<Vec<_>>()
             .join(", ");
         format!(
-            r#"local args = args or {{}}
-local function enc(s)
-  return (string.gsub(tostring(s), "[^%w%-%._~]", function(c) return string.format("%%%02X", string.byte(c)) end))
-end
-local path = string.gsub({path}, "{{([%w_]+)}}", function(k) return enc(args[k]) end)
-local q = ""
-for _, k in ipairs({{{query}}}) do
-  if args[k] ~= nil then q = q .. (q == "" and "?" or "&") .. k .. "=" .. enc(args[k]) end
-end
-local req = {{method = {method}, url = {base} .. path .. q}}
-if args.body ~= nil then
-  req.body = json.encode(args.body)
-  req.headers = {{["Content-Type"] = "application/json"}}
-end
-local r = http.send(req)
-local ok, data = pcall(json.decode, r.body)
-return {{status = r.status, body = ok and data or r.body}}
-"#,
+            r#"function(args) args = args or {{}} local function enc(s) return (string.gsub(tostring(s), "[^%w%-%._~]", function(c) return string.format("%%%02X", string.byte(c)) end)) end local path = string.gsub({path}, "{{([%w_]+)}}", function(k) return enc(args[k]) end) local q = "" for _, k in ipairs({{{query}}}) do if args[k] ~= nil then q = q .. (q == "" and "?" or "&") .. k .. "=" .. enc(args[k]) end end local req = {{method = {method}, url = {base} .. path .. q}} if args.body ~= nil then req.body = json.encode(args.body) req.headers = {{["Content-Type"] = "application/json"}} end local r = http.send(req) local ok, data = pcall(json.decode, r.body) return {{status = r.status, body = ok and data or r.body}} end"#,
             path = lua_str(&op.path),
             method = lua_str(&op.method),
             base = lua_str(&self.spec.base_url),
         )
+    }
+
+    /// `src` with `ops` defined for every operation it names as `ops.name`,
+    /// so a tool a model writes calls the mapped API by name, on the same
+    /// Lantern and the same harness-held auth.  Only the operations it
+    /// names are built, so an adapter with a thousand costs nothing extra.
+    pub fn with_ops(&self, src: &str) -> String {
+        let mut names = Vec::new();
+        let bytes = src.as_bytes();
+        let mut i = 0;
+        while let Some(at) = src[i..].find("ops.") {
+            let at = i + at;
+            i = at + 4;
+            let before = at.checked_sub(1).map(|j| bytes[j]);
+            if before.is_some_and(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'.') {
+                continue;
+            }
+            let name: String = src[i..]
+                .chars()
+                .take_while(|c| c.is_ascii_alphanumeric() || *c == '_')
+                .collect();
+            if self.spec.operations.contains_key(&name) && !names.contains(&name) {
+                names.push(name);
+            }
+        }
+        if names.is_empty() {
+            return src.to_string();
+        }
+        let mut out = String::from("local ops = {}");
+        for n in &names {
+            out.push_str(&format!(
+                " ops.{n} = {}",
+                self.operation_fn(&self.spec.operations[n])
+            ));
+        }
+        out.push(' ');
+        out.push_str(src);
+        out
     }
 
     /// The input schema for operation `op`: its path and query names.

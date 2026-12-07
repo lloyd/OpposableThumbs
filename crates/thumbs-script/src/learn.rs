@@ -37,6 +37,9 @@ pub struct Learn {
     pub captures: Arc<Store>,
     pub vault: Arc<dyn Vault>,
     pub net: Arc<dyn Net>,
+    /// How a mapped adapter signs in, by host: the Lua of its manifest's
+    /// `auth` table, from the node's config.
+    pub sign_in: BTreeMap<String, String>,
 }
 
 pub fn tools(learn: Arc<Learn>) -> Vec<Arc<dyn Tool>> {
@@ -44,11 +47,15 @@ pub fn tools(learn: Arc<Learn>) -> Vec<Arc<dyn Tool>> {
         Arc::new(LearnTool(learn.clone())),
         Arc::new(CaptureRead(learn.clone())),
         Arc::new(AdapterWrite(learn.clone())),
-        Arc::new(AdapterTest(learn)),
+        Arc::new(AdapterTest(learn.clone())),
+        Arc::new(crate::map::AdapterMap(learn.clone())),
+        Arc::new(crate::map::AdapterOps(learn.clone())),
+        Arc::new(crate::map::ToolSave(learn.clone())),
+        Arc::new(crate::map::SignIn(learn)),
     ]
 }
 
-fn spec(name: &str, description: &str, input_schema: Json) -> ToolSpec {
+pub(crate) fn spec(name: &str, description: &str, input_schema: Json) -> ToolSpec {
     ToolSpec {
         name: name.into(),
         description: description.into(),
@@ -60,14 +67,14 @@ fn spec(name: &str, description: &str, input_schema: Json) -> ToolSpec {
     }
 }
 
-fn word(s: &str) -> bool {
+pub(crate) fn word(s: &str) -> bool {
     !s.is_empty() && s.len() <= 64 && s.chars().all(|c| c.is_ascii_alphanumeric() || c == '_')
 }
 
 /// What a builder may spend before it stops and closes: a few turns, so it
 /// can answer a question from its parent, then it's done (rule 29's
 /// budgets, for an agent).
-fn builder_budget() -> Json {
+pub(crate) fn builder_budget() -> Json {
     json!({"turns": 3, "steps": 120, "tokens": 4_000_000, "minutes": 30})
 }
 
@@ -366,7 +373,7 @@ impl AdapterWrite {
 }
 
 /// The Lua behind one of an adapter's tools, by its registry name.
-fn script_of(a: &Adapter, tool: &str) -> Option<String> {
+pub(crate) fn script_of(a: &Adapter, tool: &str) -> Option<String> {
     let short = tool.strip_prefix(&format!("{}_", a.spec.name))?;
     if let Some(src) = a.sources.get(short) {
         return Some(src.clone());
@@ -422,6 +429,7 @@ impl Tool for AdapterTest {
             }
             (None, None) => return ToolResult::err("give a tool or a source"),
         };
+        let src = a.with_ops(&src);
         let live = input["live"].as_bool().unwrap_or(false);
         let mut c: Connect = if live {
             a.connect.clone()
@@ -478,13 +486,15 @@ impl AdapterTest {
         c.kv = Arc::new(MemKv::default());
         if let Some(auth) = &a.connect.auth {
             let vault = MemVault::default();
-            let l = &auth.recipe.login;
-            let text = format!(
-                "{} {:?} {}",
-                l.url,
-                l.headers,
-                l.body.as_deref().unwrap_or("")
-            );
+            let text = match &auth.recipe.login {
+                Some(l) => format!(
+                    "{} {:?} {}",
+                    l.url,
+                    l.headers,
+                    l.body.as_deref().unwrap_or("")
+                ),
+                None => String::new(),
+            };
             for name in text
                 .split("{{")
                 .skip(1)

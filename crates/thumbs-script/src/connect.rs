@@ -270,14 +270,20 @@ impl Connect {
             let mut token = None;
             if let Some(a) = &self.auth {
                 let t = match a.token() {
-                    Some(t) => t,
-                    None => self
-                        .login(a, None)
-                        .await
-                        .map_err(|e| format!("http.send: {e}"))?,
+                    Some(t) => Some(t),
+                    // Signed out of a site with no login to replay: public
+                    // data still works, and sign_in is how to get the rest.
+                    None if a.recipe.login.is_none() => None,
+                    None => Some(
+                        self.login(a, None)
+                            .await
+                            .map_err(|e| format!("http.send: {e}"))?,
+                    ),
                 };
-                a.apply(&mut wire, &t);
-                token = Some(t);
+                if let Some(t) = &t {
+                    a.apply(&mut wire, t);
+                }
+                token = t;
             }
             let started = Instant::now();
             let resp = self
@@ -287,6 +293,7 @@ impl Connect {
                 .map_err(|e| format!("http.send: {}", self.redact(&e)))?;
             if let Some(a) = &self.auth
                 && !renewed
+                && a.recipe.login.is_some()
                 && a.recipe.renew.contains(&resp.status)
             {
                 (self.sink)(Event::Auth {
