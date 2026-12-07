@@ -496,9 +496,9 @@ async fn node_stdio_speaks_the_protocol_and_exits_when_stdin_closes() {
     }
     // The built-ins, the trace tools, `run`, the four builder tools and the
     // four for a published API: adapter_map, adapter_ops, tool_save, sign_in,
-    // code mode's code_run and code_save, and the researcher's three:
-    // adapter_research, credential_ask, note.
-    assert_eq!(tool_names(&fake.requests()[0]).len(), 31);
+    // code mode's code_run and code_save, and the researcher's five:
+    // adapter_research, credential_ask, note, github_search, fetch.
+    assert_eq!(tool_names(&fake.requests()[0]).len(), 33);
     drop(stdin);
     let status = timeout(WAIT, child.wait()).await.unwrap().unwrap();
     assert!(status.success());

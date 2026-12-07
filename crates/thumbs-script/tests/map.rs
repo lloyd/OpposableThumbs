@@ -749,3 +749,123 @@ async fn a_researcher_runs_on_its_model_asks_for_a_key_outside_the_chat_and_show
         .await;
     assert!(!r.ok, "only token or cred:<field> names a secret");
 }
+
+/// GitHub's code search and two pages, for the researcher's own tools.
+#[derive(Default)]
+struct FakeWeb {
+    sent: Mutex<Vec<HttpRequest>>,
+}
+
+#[async_trait]
+impl Net for FakeWeb {
+    async fn send(&self, req: &HttpRequest) -> Result<HttpResponse, String> {
+        self.sent.lock().unwrap().push(req.clone());
+        let page = |ct: &str, body: &str| HttpResponse {
+            status: 200,
+            headers: vec![("Content-Type".into(), ct.into())],
+            body: body.into(),
+        };
+        Ok(
+            if req.url.starts_with("https://api.github.com/search/code?") {
+                page(
+                "application/json",
+                &json!({"total_count": 3, "items": [{
+                    "path": "teamworks/client.py",
+                    "repository": {"full_name": "someone/teamworks-unofficial"},
+                    "html_url": "https://github.com/someone/teamworks-unofficial/blob/abc123/teamworks/client.py",
+                    "text_matches": [{"fragment": "BASE = \"https://app.teamworks.example/api\"\n  def login(self, email,"}]
+                }]})
+                .to_string(),
+            )
+            } else if req.url == "https://docs.example/start" {
+                page(
+                    "text/html; charset=utf-8",
+                    "<html><head><style>p{color:red}</style><script>var k = 1;</script></head>\
+                 <body><h1>Getting  started</h1><p>POST /api/login with email.</p></body></html>",
+                )
+            } else {
+                HttpResponse {
+                    status: 404,
+                    headers: vec![],
+                    body: String::new(),
+                }
+            },
+        )
+    }
+}
+
+#[tokio::test]
+async fn the_researcher_searches_github_code_signed_in_and_reads_pages_as_text() {
+    let dir = tempfile::tempdir().unwrap();
+    let net = Arc::new(FakeWeb::default());
+    let vault = Arc::new(MemVault::default());
+    let learn = Learn {
+        adapters: Adapters::default(),
+        dir: dir.path().join("adapters"),
+        captures: Arc::new(Store::new(dir.path().join("captures"))),
+        vault: vault.clone(),
+        net: net.clone(),
+        sign_in: Default::default(),
+        research: None,
+        ask: None,
+    };
+    let all = tools(Arc::new(learn));
+    let host = Arc::new(Rec::default());
+    let q = json!({"query": "app.teamworks.example/api"});
+
+    let r = call(&all, &host, "github_search", q.clone()).await;
+    assert!(
+        !r.ok && r.content.contains("credential_ask"),
+        "{}",
+        r.content
+    );
+
+    vault.set("github", "token", TOKEN).unwrap();
+    let r = call(&all, &host, "github_search", q).await;
+    assert!(r.ok, "{}", r.content);
+    assert!(
+        r.content
+            .contains("someone/teamworks-unofficial  teamworks/client.py")
+    );
+    assert!(r.content.contains(
+        "raw: https://raw.githubusercontent.com/someone/teamworks-unofficial/abc123/teamworks/client.py"
+    ));
+    assert!(r.content.contains("def login(self, email,"));
+    let sent = net.sent.lock().unwrap().last().cloned().unwrap();
+    assert!(
+        sent.url.contains("q=app.teamworks.example%2Fapi"),
+        "{}",
+        sent.url
+    );
+    assert!(
+        sent.headers
+            .iter()
+            .any(|(k, v)| k == "Authorization" && v.ends_with(TOKEN))
+    );
+    let shown = host.events.lock().unwrap().join("\n");
+    assert!(!shown.contains(TOKEN) && !r.content.contains(TOKEN));
+
+    let r = call(
+        &all,
+        &host,
+        "fetch",
+        json!({"url": "https://docs.example/start"}),
+    )
+    .await;
+    assert_eq!(r.content, "Getting started POST /api/login with email.");
+    let sent = net.sent.lock().unwrap().last().cloned().unwrap();
+    assert!(
+        !sent
+            .headers
+            .iter()
+            .any(|(k, _)| k == "Authorization" || k == "Cookie")
+    );
+    let r = call(
+        &all,
+        &host,
+        "fetch",
+        json!({"url": "http://docs.example/start"}),
+    )
+    .await;
+    assert!(!r.ok, "plain http off loopback is refused");
+}
