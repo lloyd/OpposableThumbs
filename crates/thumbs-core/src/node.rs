@@ -29,7 +29,7 @@ use crate::search::{
 };
 use crate::session::{Filter, Session, SessionParts, Subscriber, preview};
 use crate::sources;
-use crate::tool::{Effect, Host, Tool, ToolCx, ToolResult};
+use crate::tool::{Effect, Host, SecretAsk, Tool, ToolCx, ToolResult};
 use crate::trace::{Blobs, TraceFile, now_rfc3339, sha256_hex};
 
 /// Builds a model from config.  A hook, because core never depends on the
@@ -83,6 +83,8 @@ pub struct Node {
     put_hook: RwLock<Option<PutHook>>,
     next_conn: AtomicU64,
     next_id: AtomicU64,
+    /// Secrets asked of a client and not yet answered, by ask id.
+    secrets: Mutex<HashMap<String, tokio::sync::oneshot::Sender<Option<String>>>>,
 }
 
 impl Node {
@@ -111,6 +113,7 @@ impl Node {
             put_hook: RwLock::new(None),
             next_conn: AtomicU64::new(1),
             next_id: AtomicU64::new(1),
+            secrets: Mutex::new(HashMap::new()),
         });
         if node.opts.main_session {
             node.open_main()?;
@@ -589,6 +592,13 @@ impl Node {
                     tools: self.tools(),
                 });
             }
+            ClientMsg::Secret { ask, value } => {
+                let tx = self.secrets.lock().unwrap().remove(&ask);
+                let Some(tx) = tx else {
+                    bail!("nothing is waiting on {ask:?}");
+                };
+                let _ = tx.send(value.map(|v| v.0));
+            }
             ClientMsg::ToolsDrop { name } => {
                 if !self.unregister(&name) {
                     bail!("no tool named {name:?}");
@@ -976,8 +986,43 @@ fn check_id(id: &str) -> anyhow::Result<()> {
     }
 }
 
+/// The longest the harness waits for someone to answer a secret prompt.
+const SECRET_WAIT: std::time::Duration = std::time::Duration::from_secs(600);
+
 #[async_trait]
 impl Host for Node {
+    async fn ask_secret(
+        &self,
+        session: &SessionId,
+        ask: SecretAsk,
+    ) -> anyhow::Result<Option<String>> {
+        // The user watches main, not the researcher under it.
+        let mut at = self.session_or_err(session)?;
+        while !at.watched() {
+            let up = at.parent.clone().and_then(|p| self.session(&p));
+            match up {
+                Some(p) => at = p,
+                None => bail!("no client is attached to ask"),
+            }
+        }
+        let id = format!("secret-{}", self.next_id.fetch_add(1, Ordering::SeqCst));
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        self.secrets.lock().unwrap().insert(id.clone(), tx);
+        at.emit(
+            None,
+            EventKind::SecretAsked {
+                ask: id.clone(),
+                connection: ask.connection,
+                name: ask.name,
+                why: ask.why,
+                hidden: ask.hidden,
+            },
+        );
+        let answer = tokio::time::timeout(SECRET_WAIT, rx).await;
+        self.secrets.lock().unwrap().remove(&id);
+        Ok(answer.ok().and_then(Result::ok).flatten())
+    }
+
     async fn invoke(&self, parent: &ToolCx, name: &str, input: Value) -> ToolResult {
         let Some(s) = self.session(&parent.session) else {
             return ToolResult::err(format!("no session {}", parent.session));

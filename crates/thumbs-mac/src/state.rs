@@ -95,6 +95,19 @@ pub struct Chat {
     pub last_error: Option<String>,
     /// Seconds east of UTC, for message times.
     pub offset: i64,
+    /// A secret the harness is waiting on, shown as a sheet until answered.
+    pub secret: Option<SecretPrompt>,
+}
+
+/// What the sheet for a `secret.asked` shows.
+#[derive(Clone, Debug, PartialEq)]
+pub struct SecretPrompt {
+    pub ask: String,
+    pub connection: String,
+    /// What is asked for, in words: token, email, password.
+    pub what: String,
+    pub why: String,
+    pub hidden: bool,
 }
 
 impl Chat {
@@ -175,7 +188,28 @@ impl Chat {
                 self.endpoint = endpoint(&config);
             }
             EventKind::TurnStarted {} => self.working = true,
+            EventKind::SecretAsked {
+                ask,
+                connection,
+                name,
+                why,
+                hidden,
+            } => {
+                let what = name
+                    .strip_prefix("cred:")
+                    .unwrap_or(&name)
+                    .replace('_', " ");
+                self.note(format!("asked for your {connection} {what}"));
+                self.secret = Some(SecretPrompt {
+                    ask,
+                    connection,
+                    what,
+                    why,
+                    hidden,
+                });
+            }
             EventKind::TurnEnded { reason, .. } => {
+                self.secret = None;
                 self.working = false;
                 self.finish_streaming();
                 if reason != "done" && reason != "stop" && reason != "end" {
@@ -800,6 +834,36 @@ mod tests {
                 body: None,
             },
         )
+    }
+
+    #[test]
+    fn a_secret_asked_opens_the_sheet_until_the_turn_ends() {
+        let mut c = Chat::new("main");
+        c.apply(ev(
+            1,
+            EventKind::SecretAsked {
+                ask: "secret-4".into(),
+                connection: "teamworks".into(),
+                name: "cred:password".into(),
+                why: "Your Teamworks login".into(),
+                hidden: true,
+            },
+        ));
+        let p = c.secret.clone().unwrap();
+        assert_eq!((p.ask.as_str(), p.what.as_str()), ("secret-4", "password"));
+        assert!(p.hidden);
+        c.apply(ev(
+            2,
+            EventKind::TurnEnded {
+                reason: "done".into(),
+                ms: 9,
+                steps: 1,
+                tokens_in: 0,
+                tokens_out: 0,
+                cached: 0,
+            },
+        ));
+        assert!(c.secret.is_none());
     }
 
     #[test]

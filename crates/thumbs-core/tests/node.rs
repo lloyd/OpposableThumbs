@@ -2227,3 +2227,106 @@ async fn an_asked_agent_answers_the_tool_and_closes() {
     assert!(names.contains(&"echo".to_string()) && !names.contains(&"ask".to_string()));
     assert!(!node.sessions().iter().any(|i| i.id == "chest_echo"));
 }
+
+/// Asks the user for a token through the host, and says only how long it was.
+struct KeyAsk;
+
+#[async_trait]
+impl Tool for KeyAsk {
+    fn spec(&self) -> ToolSpec {
+        spec("key_ask", "asks for a token")
+    }
+    async fn call(&self, cx: ToolCx, _input: Value) -> ToolResult {
+        let ask = thumbs_core::SecretAsk {
+            connection: "teamworks".into(),
+            name: "token".into(),
+            why: "Settings, API tokens".into(),
+            hidden: true,
+        };
+        match cx.host.ask_secret(&cx.session, ask).await {
+            Ok(Some(v)) => ToolResult::ok(format!("got {} chars", v.len())),
+            Ok(None) => ToolResult::err("declined"),
+            Err(e) => ToolResult::err(e.to_string()),
+        }
+    }
+}
+
+#[tokio::test]
+async fn a_secret_is_asked_of_the_watching_client_and_never_traced() {
+    let model = FakeModel::new(
+        "fake",
+        vec![
+            Reply::Calls(vec![("key_ask", "{}".into())]),
+            Reply::Text("saved"),
+        ],
+    );
+    let (node, trace_dir) = node_with("secret", vec![model], vec![Arc::new(KeyAsk)]);
+    let s = node.open_session(Some("asked".into()), None, None).unwrap();
+
+    // Nobody watching: the tool hears that no client can ask.
+    let ask = thumbs_core::SecretAsk {
+        connection: "c".into(),
+        name: "token".into(),
+        why: String::new(),
+        hidden: true,
+    };
+    assert!(
+        thumbs_core::Host::ask_secret(&*node, &s, ask)
+            .await
+            .is_err()
+    );
+
+    let (tx, mut rx) = node.connect();
+    tx.send(ClientMsg::Attach {
+        session: s.clone(),
+        from: 0,
+    })
+    .unwrap();
+    tx.send(ClientMsg::Say {
+        session: s.clone(),
+        text: "connect teamworks".into(),
+    })
+    .unwrap();
+    let secret = "s3cret-value-xyz";
+    let mut seen = vec![];
+    loop {
+        let m = tokio::time::timeout(Duration::from_secs(5), rx.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        if let ServerMsg::Event(e) = &m
+            && let EventKind::SecretAsked {
+                ask,
+                connection,
+                hidden,
+                ..
+            } = &e.kind
+        {
+            assert_eq!(connection, "teamworks");
+            assert!(hidden);
+            tx.send(ClientMsg::Secret {
+                ask: ask.clone(),
+                value: Some(thumbs_proto::Hidden(secret.into())),
+            })
+            .unwrap();
+        }
+        let end = matches!(&m, ServerMsg::Event(e) if e.kind.name() == "turn.ended");
+        seen.push(serde_json::to_string(&m).unwrap());
+        if end {
+            break;
+        }
+    }
+    let all = seen.join("\n");
+    assert!(all.contains("got 16 chars"), "{all}");
+    assert!(!all.contains(secret));
+    let trace = std::fs::read_to_string(trace_dir.join("asked.jsonl")).unwrap();
+    assert!(trace.contains("secret.asked") && !trace.contains(secret));
+    let shown = format!(
+        "{:?}",
+        ClientMsg::Secret {
+            ask: "a".into(),
+            value: Some(thumbs_proto::Hidden(secret.into()))
+        }
+    );
+    assert!(!shown.contains(secret), "{shown}");
+}

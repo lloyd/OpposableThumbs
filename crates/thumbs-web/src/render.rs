@@ -742,6 +742,13 @@ impl Transcript {
             }
             EventKind::Error { message } => error_fragment(message),
             EventKind::ScriptStep { what, text, .. } => self.step(what, text),
+            EventKind::SecretAsked {
+                connection, name, ..
+            } => format!(
+                "<div class=meta>asked for your {} {}</div>\n",
+                esc(connection),
+                esc(name)
+            ),
             EventKind::VerifyRan {
                 why, exit, score, ..
             } => format!(
