@@ -72,8 +72,10 @@ pub fn adapter_tools(a: &Arc<Adapter>) -> Vec<Arc<dyn Tool>> {
             } else {
                 op.description.clone()
             };
+            let mut op_spec = spec(a, name, description, a.operation_schema(op));
+            op_spec.source = "api".into();
             out.push(Arc::new(ScriptTool {
-                spec: spec(a, name, description, a.operation_schema(op)),
+                spec: op_spec,
                 adapter: a.clone(),
                 source: a.operation_source(op),
             }));
@@ -100,7 +102,7 @@ fn spec(a: &Adapter, name: &str, description: String, input_schema: Json) -> Too
         description,
         input_schema,
         version: 1,
-        source: "script".into(),
+        source: "lua".into(),
         domains: a.spec.hosts.clone(),
         chest: Some(a.spec.name.clone()),
     }
@@ -148,6 +150,9 @@ struct ScriptTool {
 impl Tool for ScriptTool {
     fn spec(&self) -> ToolSpec {
         self.spec.clone()
+    }
+    fn source(&self) -> Option<(String, String)> {
+        Some(("lua".into(), self.source.clone()))
     }
     async fn call(&self, cx: ToolCx, input: Json) -> ToolResult {
         let src = self.adapter.with_ops(&self.source);

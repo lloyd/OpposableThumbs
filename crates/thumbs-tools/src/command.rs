@@ -46,6 +46,9 @@ impl Tool for CommandTool {
     fn spec(&self) -> ToolSpec {
         self.spec.clone()
     }
+    fn source(&self) -> Option<(String, String)> {
+        Some(("sh".into(), self.command.clone()))
+    }
 
     async fn call(&self, cx: ToolCx, input: Value) -> ToolResult {
         let spec = Spec {

@@ -10,29 +10,33 @@ use eframe::egui::{
 };
 use thumbs_proto::{ClientMsg, ToolSpec};
 
+mod views;
+
+pub use views::View;
+
 use crate::conn::{Conn, Incoming};
 use crate::md::{self, Block, Inline, Line};
-use crate::state::{Chat, Item, Stage, ToolRow};
+use crate::state::{Chat, Item, ToolRow};
 
 // The light "bone" appearance of the design guide.  Copper fills take ink
 // labels; copper as text or a line is the darker copper, which reads on bone.
-const ACCENT: Color32 = Color32::from_rgb(0x9b, 0x45, 0x24);
-const COPPER: Color32 = Color32::from_rgb(0xf2, 0x8b, 0x54);
-const ACCENT_SOFT: Color32 = Color32::from_rgb(0xf8, 0xe4, 0xd6);
-const BONE: Color32 = Color32::from_rgb(0xf4, 0xf1, 0xe9);
-const USER_FILL: Color32 = Color32::from_rgb(0xe8, 0xe4, 0xd9);
-const ASSISTANT_FILL: Color32 = Color32::from_rgb(0xff, 0xff, 0xff);
-const INBOX_FILL: Color32 = Color32::from_rgb(0xf6, 0xeb, 0xcf);
-const ERROR_FILL: Color32 = Color32::from_rgb(0xf8, 0xde, 0xdc);
-const CODE_FILL: Color32 = Color32::from_rgb(0x20, 0x27, 0x22);
-const CODE_TEXT: Color32 = Color32::from_rgb(0xf4, 0xf1, 0xe9);
-const INLINE_CODE_FILL: Color32 = Color32::from_rgb(0xe8, 0xe4, 0xd9);
-const OK: Color32 = Color32::from_rgb(0x35, 0x5c, 0x3d);
-const ERR: Color32 = Color32::from_rgb(0x9e, 0x2f, 0x2a);
-const BORDER: Color32 = Color32::from_rgb(0xd6, 0xdc, 0xd1);
-const MUTED: Color32 = Color32::from_rgb(0x62, 0x6e, 0x63);
-const TEXT: Color32 = Color32::from_rgb(0x20, 0x27, 0x22);
-const STRONG: Color32 = Color32::from_rgb(0x17, 0x1d, 0x1a);
+pub(crate) const ACCENT: Color32 = Color32::from_rgb(0x9b, 0x45, 0x24);
+pub(crate) const COPPER: Color32 = Color32::from_rgb(0xf2, 0x8b, 0x54);
+pub(crate) const ACCENT_SOFT: Color32 = Color32::from_rgb(0xf8, 0xe4, 0xd6);
+pub(crate) const BONE: Color32 = Color32::from_rgb(0xf4, 0xf1, 0xe9);
+pub(crate) const USER_FILL: Color32 = Color32::from_rgb(0xe8, 0xe4, 0xd9);
+pub(crate) const ASSISTANT_FILL: Color32 = Color32::from_rgb(0xff, 0xff, 0xff);
+pub(crate) const INBOX_FILL: Color32 = Color32::from_rgb(0xf6, 0xeb, 0xcf);
+pub(crate) const ERROR_FILL: Color32 = Color32::from_rgb(0xf8, 0xde, 0xdc);
+pub(crate) const CODE_FILL: Color32 = Color32::from_rgb(0x20, 0x27, 0x22);
+pub(crate) const CODE_TEXT: Color32 = Color32::from_rgb(0xf4, 0xf1, 0xe9);
+pub(crate) const INLINE_CODE_FILL: Color32 = Color32::from_rgb(0xe8, 0xe4, 0xd9);
+pub(crate) const OK: Color32 = Color32::from_rgb(0x35, 0x5c, 0x3d);
+pub(crate) const ERR: Color32 = Color32::from_rgb(0x9e, 0x2f, 0x2a);
+pub(crate) const BORDER: Color32 = Color32::from_rgb(0xd6, 0xdc, 0xd1);
+pub(crate) const MUTED: Color32 = Color32::from_rgb(0x62, 0x6e, 0x63);
+pub(crate) const TEXT: Color32 = Color32::from_rgb(0x20, 0x27, 0x22);
+pub(crate) const STRONG: Color32 = Color32::from_rgb(0x17, 0x1d, 0x1a);
 /// Bubbles stop short of the far edge so who said what reads at a glance.
 const BUBBLE_SHARE: f32 = 0.78;
 const CODE_PAD: i8 = 10;
@@ -50,6 +54,13 @@ pub struct App {
     secret: String,
     /// The tool card whose Inspect is open, by the tool's full name.
     inspect: Option<String>,
+    /// Which place the window shows.
+    view: View,
+    /// What the Tools list is filtered by, and the tool picked in it.
+    tool_query: String,
+    tool_pick: Option<String>,
+    /// The turn the Sessions waterfall shows; none for the whole session.
+    turn_pick: Option<usize>,
 }
 
 impl App {
@@ -80,6 +91,10 @@ impl App {
             launch: String::new(),
             secret: String::new(),
             inspect: None,
+            view: View::Ask,
+            tool_query: String::new(),
+            tool_pick: None,
+            turn_pick: None,
         }
     }
 
@@ -382,6 +397,41 @@ impl eframe::App for App {
 impl App {
     pub fn draw(&mut self, ui: &mut egui::Ui) {
         self.pump();
+        egui::Panel::left("places")
+            .frame(
+                egui::Frame::new()
+                    .fill(views::WORKSHOP)
+                    .inner_margin(Margin::symmetric(14, 10)),
+            )
+            .resizable(false)
+            .exact_size(196.0)
+            .show(ui, |ui| self.sidebar(ui));
+        match self.view {
+            View::Ask => self.ask(ui),
+            View::Tools | View::Sessions => {
+                let body = egui::Frame::new()
+                    .fill(BONE)
+                    .inner_margin(Margin::symmetric(20, 0));
+                egui::CentralPanel::default_margins()
+                    .frame(body)
+                    .show(ui, |ui| {
+                        if self.view == View::Tools {
+                            self.tools_view(ui)
+                        } else {
+                            self.sessions_view(ui)
+                        }
+                    });
+            }
+        }
+        self.secret_sheet(ui.ctx());
+    }
+
+    /// Which place the window shows.
+    pub fn view(&self) -> View {
+        self.view
+    }
+
+    fn ask(&mut self, ui: &mut egui::Ui) {
         let bar = egui::Frame::new()
             .fill(Color32::WHITE)
             .inner_margin(Margin::symmetric(16, 10));
@@ -392,14 +442,14 @@ impl App {
             .frame(bar.inner_margin(Margin::same(14)))
             .resizable(false)
             .show(ui, |ui| self.composer(ui));
-        if let Some((stage, detail)) = self.chat.stage() {
+        if let Some((stage, _)) = self.chat.stage() {
             egui::Panel::top("stage")
                 .frame(
                     egui::Frame::new()
                         .fill(BONE)
                         .inner_margin(Margin::symmetric(18, 12)),
                 )
-                .show(ui, |ui| stage_ui(ui, stage, detail.as_deref()));
+                .show(ui, |ui| views::build_panel(ui, self, stage));
         }
         let body = egui::Frame::new()
             .fill(BONE)
@@ -407,7 +457,6 @@ impl App {
         egui::CentralPanel::default_margins()
             .frame(body)
             .show(ui, |ui| self.transcript(ui));
-        self.secret_sheet(ui.ctx());
     }
 
     /// The harness's own prompt for a token or password.  What is typed goes
@@ -486,7 +535,7 @@ impl App {
     }
 }
 
-fn pill(ui: &mut egui::Ui, text: &str, fg: Color32, bg: Color32) {
+pub(crate) fn pill(ui: &mut egui::Ui, text: &str, fg: Color32, bg: Color32) {
     egui::Frame::new()
         .fill(bg)
         .corner_radius(CornerRadius::same(10))
@@ -553,25 +602,6 @@ fn item_ui(ui: &mut egui::Ui, n: usize, item: &Item) {
         }
         Item::Tool(row) => tool_ui(ui, n, row),
     }
-}
-
-/// The one headline: what thumbs is doing for you right now, and the
-/// newest thing the harness said under it.
-fn stage_ui(ui: &mut egui::Ui, stage: Stage, detail: Option<&str>) {
-    ui.horizontal(|ui| {
-        ui.add(egui::Spinner::new().size(18.0).color(ACCENT));
-        ui.vertical(|ui| {
-            ui.label(
-                RichText::new(stage.headline())
-                    .size(20.0)
-                    .strong()
-                    .color(STRONG),
-            );
-            if let Some(d) = detail {
-                ui.label(RichText::new(one_line(d, 90)).color(MUTED));
-            }
-        });
-    });
 }
 
 /// A step of the harness's work: a spinner while it's under way, a check
@@ -1018,7 +1048,7 @@ fn args_pretty(args: &str) -> String {
         .unwrap_or_else(|| args.to_string())
 }
 
-fn seconds(ms: u64) -> String {
+pub(crate) fn seconds(ms: u64) -> String {
     if ms < 1000 {
         format!("{ms} ms")
     } else {
@@ -1208,6 +1238,212 @@ mod tests {
         h.get_by_label("Hide").click();
         h.step();
         assert!(h.query_by_label("club.example").is_none());
+    }
+
+    /// The three places drawn from a canned run, to PNGs under
+    /// `THUMBS_VIEWS_DIR`: the build moment, Tools with a source open, and
+    /// the Sessions waterfall.
+    #[test]
+    fn the_places_render() {
+        let Some(dir) = std::env::var_os("THUMBS_VIEWS_DIR") else {
+            return;
+        };
+        let dir = std::path::PathBuf::from(dir);
+        let (commands, _sent) = mpsc::channel();
+        let (node, incoming) = mpsc::channel();
+        node.send(Incoming::Connected {
+            session: "main".into(),
+        })
+        .unwrap();
+        let app = App::with_conn(
+            Conn::from_channels(commands, incoming),
+            "ws://127.0.0.1:7878".into(),
+            "main".into(),
+        );
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_millis() as i64;
+        let mut seq = 0;
+        // Each event at `ms` after a start nine seconds ago.
+        let mut send = |ms: i64, kind: EventKind| {
+            seq += 1;
+            let t = now - 9_000 + ms;
+            let secs = t / 1000;
+            let (days, rem) = (secs / 86_400, secs % 86_400);
+            // Civil date from days (Hinnant), for an RFC 3339 stamp.
+            let z = days + 719_468;
+            let era = z.div_euclid(146_097);
+            let doe = z - era * 146_097;
+            let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
+            let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+            let mp = (5 * doy + 2) / 153;
+            let d = doy - (153 * mp + 2) / 5 + 1;
+            let m = if mp < 10 { mp + 3 } else { mp - 9 };
+            let y = yoe + era * 400 + i64::from(m <= 2);
+            let at = format!(
+                "{y:04}-{m:02}-{d:02}T{:02}:{:02}:{:02}.{:03}Z",
+                rem / 3600,
+                rem / 60 % 60,
+                rem % 60,
+                t % 1000
+            );
+            let e = Event {
+                seq,
+                parent: None,
+                session: "main".into(),
+                at,
+                kind,
+            };
+            node.send(Incoming::Msg(ServerMsg::Event(e))).unwrap();
+        };
+        let step = |what: &str, text: &str| EventKind::ScriptStep {
+            what: what.into(),
+            text: text.into(),
+            body: None,
+        };
+        let model = |ms: u64| EventKind::ModelCalled {
+            model: "claude-haiku-5-5".into(),
+            req: String::new(),
+            resp: String::new(),
+            tokens_in: 16_000,
+            tokens_out: 300,
+            cached: 11_000,
+            ms,
+            ttft_ms: 0,
+            finish: "tool_use".into(),
+        };
+        let call = |id: &str, tool: &str, args: &str| EventKind::ToolCalled {
+            call_id: id.into(),
+            tool: tool.into(),
+            version: 1,
+            args: args.into(),
+            input: String::new(),
+        };
+        let ret = |id: &str, tool: &str, ms: u64| EventKind::ToolReturned {
+            call_id: id.into(),
+            tool: tool.into(),
+            ok: true,
+            ms,
+            preview: "ok".into(),
+            output: String::new(),
+            bytes: 2,
+            effect: String::new(),
+        };
+        send(
+            0,
+            EventKind::Message {
+                role: "user".into(),
+                text: "analyze my github activity for the last week".into(),
+                from: None,
+            },
+        );
+        send(10, EventKind::TurnStarted {});
+        send(900, model(890));
+        send(
+            910,
+            call("a", "tool_search", r#"{"looking_for":"github activity"}"#),
+        );
+        send(935, ret("a", "tool_search", 23));
+        send(1700, model(760));
+        send(
+            1710,
+            call(
+                "b",
+                "adapter_map",
+                r#"{"name":"github","site":"github.com"}"#,
+            ),
+        );
+        send(1800, step("status", "Building a connector for github"));
+        send(
+            1900,
+            step("status", "Mapping 1288 operations from api.github.com"),
+        );
+        send(2090, ret("b", "adapter_map", 378));
+        send(3000, model(900));
+        send(
+            3010,
+            call("c", "adapter_test", r#"{"adapter":"github","live":true}"#),
+        );
+        send(3020, step("status", "Trying a new tool on github"));
+        send(
+            3660,
+            step(
+                "http",
+                "GET api.github.com/users/lloyd/events/public -> 200  640ms  44665B",
+            ),
+        );
+        send(3670, step("status", "It works: 1 calls to github"));
+        send(3680, ret("c", "adapter_test", 670));
+        send(4600, model(910));
+        send(
+            4610,
+            call("d", "adapter_test", r#"{"adapter":"github","live":true}"#),
+        );
+        send(
+            4660,
+            step(
+                "http",
+                "GET api.github.com/users/lloyd/events/public -> 200  47ms  44665B",
+            ),
+        );
+        send(4670, ret("d", "adapter_test", 60));
+        let mut h = Harness::builder()
+            .with_size(egui::vec2(1280.0, 800.0))
+            .with_pixels_per_point(2.0)
+            .build_ui_state(
+                |ui, app: &mut App| {
+                    style(ui.ctx());
+                    app.draw(ui)
+                },
+                app,
+            );
+        h.run_steps(4);
+        let shot = |h: &mut Harness<'_, App>, name: &str| {
+            let image = h.render().expect("a GPU adapter to render with");
+            image.save(dir.join(name)).unwrap();
+        };
+        shot(&mut h, "build.png");
+
+        node.send(Incoming::Msg(ServerMsg::Tools {
+            tools: vec![
+                ToolSpec {
+                    name: "github_user_public_activity_summary".into(),
+                    description: "Summarize a GitHub user's recent public activity: event counts by repo and by type, with the time range covered. Input username.".into(),
+                    input_schema: serde_json::json!({"type":"object","properties":{"username":{"type":"string"}},"required":["username"]}),
+                    version: 1,
+                    source: "lua".into(),
+                    domains: vec!["api.github.com".into()],
+                    chest: Some("github".into()),
+                },
+                ToolSpec {
+                    name: "github_activity_list_public_events_for_user".into(),
+                    description: "List public events for a user".into(),
+                    input_schema: serde_json::json!({"type":"object","properties":{"username":{"type":"string"},"per_page":{"type":"string"}}}),
+                    version: 1,
+                    source: "api".into(),
+                    domains: vec!["api.github.com".into()],
+                    chest: Some("github".into()),
+                },
+            ],
+        }))
+        .unwrap();
+        node.send(Incoming::Msg(ServerMsg::ToolSource {
+            name: "github_user_public_activity_summary".into(),
+            language: "lua".into(),
+            source: Some(
+                "-- Counts a user's public events by repo and by type.\nlocal r = ops.activity_list_public_events_for_user{username = args.username, per_page = 100}\nlocal by_repo, by_type = {}, {}\nfor _, e in ipairs(r.body) do\n  by_repo[e.repo.name] = (by_repo[e.repo.name] or 0) + 1\n  by_type[e.type] = (by_type[e.type] or 0) + 1\nend\nreturn {events = #r.body, by_repo = by_repo, by_type = by_type}\n".into(),
+            ),
+        }))
+        .unwrap();
+        h.state_mut().go(View::Tools);
+        h.state_mut().tool_pick = Some("github_user_public_activity_summary".into());
+        h.run_steps(4);
+        shot(&mut h, "tools.png");
+
+        h.state_mut().go(View::Sessions);
+        h.run_steps(4);
+        shot(&mut h, "sessions.png");
     }
 
     #[test]

@@ -89,6 +89,9 @@ impl Tool for CommandTool {
     fn spec(&self) -> ToolSpec {
         self.spec.clone()
     }
+    fn source(&self) -> Option<(String, String)> {
+        Some(("sh".into(), self.command.clone()))
+    }
     async fn call(&self, cx: ToolCx, input: Value) -> ToolResult {
         let child = tokio::process::Command::new("sh")
             .arg("-c")
@@ -165,6 +168,9 @@ struct Respec {
 impl Tool for Respec {
     fn spec(&self) -> ToolSpec {
         self.spec.clone()
+    }
+    fn source(&self) -> Option<(String, String)> {
+        self.inner.source()
     }
     async fn call(&self, cx: ToolCx, input: Value) -> ToolResult {
         self.inner.call(cx, input).await

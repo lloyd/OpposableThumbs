@@ -8,6 +8,7 @@ pub mod conn;
 pub mod launch;
 pub mod md;
 pub mod state;
+pub mod timeline;
 
 /// Where a node listens unless told otherwise.
 pub const DEFAULT_URL: &str = "ws://127.0.0.1:7878/ws";
