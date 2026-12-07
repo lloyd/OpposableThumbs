@@ -531,11 +531,15 @@ fn item_ui(ui: &mut egui::Ui, n: usize, item: &Item) {
         Item::ToolCard { source, name } => {
             tool_card_ui(ui, source, name, false, false, None);
         }
-        Item::ToolsAdded { count, last } => {
+        Item::ToolsAdded {
+            count,
+            last,
+            change,
+        } => {
             let text = if *count == 1 {
-                format!("tool {last} added")
+                format!("tool {last} {change}")
             } else {
-                format!("{count} tools added")
+                format!("{count} tools {change}")
             };
             ui.label(RichText::new(text).small().color(MUTED));
         }

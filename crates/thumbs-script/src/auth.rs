@@ -195,6 +195,10 @@ pub struct Recipe {
     /// as that cookie, anything else as `Authorization: Bearer`.
     #[serde(default)]
     pub send: Option<Carry>,
+    /// Where the user makes a token by hand, for a site with neither a
+    /// login nor a device flow: `sign_in` opens it and asks for the token.
+    #[serde(default)]
+    pub page: Option<String>,
     /// Statuses that mean the token has expired.
     #[serde(default = "renew", deserialize_with = "crate::adapter::list")]
     pub renew: Vec<u16>,

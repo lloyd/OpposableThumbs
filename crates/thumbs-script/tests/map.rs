@@ -525,6 +525,62 @@ async fn a_token_already_in_the_vault_signs_in_without_the_device_flow() {
     assert!(!shown.contains(TOKEN), "the token leaked:\n{shown}");
 }
 
+#[tokio::test]
+async fn sign_in_asks_for_a_token_made_by_hand_where_there_is_no_device_flow() {
+    let dir = tempfile::tempdir().unwrap();
+    let net = Arc::new(FakeGitHub::default());
+    let vault = Arc::new(MemVault::default());
+    let asked = Arc::new(Mutex::new(Vec::new()));
+    let seen = asked.clone();
+    let learn = Learn {
+        adapters: Adapters::default(),
+        dir: dir.path().join("adapters"),
+        captures: Arc::new(Store::new(dir.path().join("captures"))),
+        vault: vault.clone(),
+        net: net.clone(),
+        sign_in: [(
+            "api.github.com".to_string(),
+            r#"{page = "https://github.com/settings/personal-access-tokens/new"}"#.to_string(),
+        )]
+        .into(),
+        research: None,
+        ask: Some(Arc::new(move |prompt: &str, hidden: bool| {
+            seen.lock().unwrap().push((prompt.to_string(), hidden));
+            Some(format!(" {TOKEN}\n"))
+        })),
+    };
+    let all = tools(Arc::new(learn));
+    let host = Arc::new(Rec::default());
+    let r = call(
+        &all,
+        &host,
+        "adapter_map",
+        json!({"name": "github", "spec_url": SPEC}),
+    )
+    .await;
+    assert!(r.ok, "{}", r.content);
+    let r = call(&all, &host, "sign_in", json!({"connection": "github"})).await;
+    assert!(r.ok, "{}", r.content);
+    assert!(!r.content.contains(TOKEN));
+    assert_eq!(vault.get("github", "token").as_deref(), Some(TOKEN));
+    let (prompt, hidden) = asked.lock().unwrap()[0].clone();
+    assert!(
+        hidden && prompt.contains("personal-access-tokens"),
+        "{prompt}"
+    );
+    let r = call(
+        &all,
+        &host,
+        "adapter_test",
+        json!({"adapter": "github", "source": OPEN_PULLS, "live": true}),
+    )
+    .await;
+    assert!(r.ok && r.content.contains("lantern#7"), "{}", r.content);
+    let shown = host.events.lock().unwrap().join("\n");
+    assert!(!shown.contains(TOKEN), "the token leaked:\n{shown}");
+    assert!(shown.contains("Signed in to github"), "{shown}");
+}
+
 /// The public directory, a Swagger 2.0 description it lists, and a site
 /// that serves its own OpenAPI description at the usual path.
 struct FakeSites;

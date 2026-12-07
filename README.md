@@ -291,7 +291,14 @@ header = "Authorization"
 prefix = "Bearer "
 ```
 
-Each step a client should show as it happens is a `status` step: "Building a connector for github", "Mapping 1288 operations from api.github.com", "Signed in to github", "Saved github_open_pulls".  The Mac app shows them as lines of their own, the code in a card, and a run of tool registrations or requests as one line.  `demo/connect.txt` is the prompt for a session that does all of this on its own; start it with a start list, so a thousand tools stay out of the prompt and are reached with `tool_search`:
+Or let `sign_in` ask for it: give the host the page where a token is made, and `sign_in` opens that page and asks for the token in the client's sheet, the same way `credential_ask` does, then keeps it in the vault:
+
+```toml
+[sign_in."api.github.com"]
+page = "https://github.com/settings/personal-access-tokens/new"
+```
+
+Each step a client should show as it happens is a `status` step: "Building a connector for github", "Mapping 1288 operations from api.github.com", "Signed in to github", "Saved github_open_pulls".  The Mac app shows them as lines of their own, the code in a card, and a run of tool registrations, replacements or requests as one line.  `demo/connect.txt` is the prompt for a session that does all of this on its own; start it with a start list, so a thousand tools stay out of the prompt and are reached with `tool_search`:
 
 ```toml
 [profiles.connect]
