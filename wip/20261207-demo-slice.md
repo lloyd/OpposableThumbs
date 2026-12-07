@@ -24,6 +24,7 @@
 - Sign-in is an event any client can answer (rule 4). The reply goes to the credential store and never into the trace.
 - A problem found in Lantern or in a benchmark on the way is fixed there, under that repo's own rules and with its own SOW where it asks for one, and pushed. They are assets in their own right, not scaffolding for the video.
 - A stand-in site in the tree's tests comes first, so the loop can be rehearsed with a scripted model.
+- Getting better with use is the second phase and is not needed for the video. It gets its own SOW: thumbs works a Toolapalooza stream, reads its own traces, saves scripts as tools, and works a second stream of tasks it has not seen. The gain has to show on those, or it is memory.
 
 ## Plan
 
