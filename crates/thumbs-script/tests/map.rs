@@ -1,0 +1,352 @@
+//! A site with a published API, end to end on a fake GitHub: map its
+//! description into operations, sign in with a device code, write a tool
+//! over the operations in Lua, and call it, with the token never shown.
+
+use std::path::PathBuf;
+use std::sync::{Arc, Mutex};
+
+use async_trait::async_trait;
+use serde_json::{Value as Json, json};
+use thumbs_core::{Host, Tool, ToolCx, ToolResult};
+use thumbs_proto::{EventKind, Seq, SessionId, SessionInfo, ToolSource, ToolSpec};
+use thumbs_script::auth::MemVault;
+use thumbs_script::capture::Store;
+use thumbs_script::connect::{HttpRequest, HttpResponse, Net};
+use thumbs_script::learn::{Learn, tools};
+use thumbs_script::tool::Adapters;
+use tokio_util::sync::CancellationToken;
+
+const TOKEN: &str = "gho_s3cret-t0ken-value";
+const SPEC: &str = "https://example.com/openapi.json";
+
+#[derive(Default)]
+struct Rec {
+    events: Mutex<Vec<String>>,
+    put: Mutex<Vec<String>>,
+}
+
+#[async_trait]
+impl Host for Rec {
+    async fn invoke(&self, _: &ToolCx, name: &str, _: Json) -> ToolResult {
+        ToolResult::err(format!("no {name}"))
+    }
+    fn emit(&self, _: &SessionId, _: Option<Seq>, kind: EventKind) -> Seq {
+        self.events
+            .lock()
+            .unwrap()
+            .push(serde_json::to_string(&kind).unwrap());
+        0
+    }
+    async fn spawn_agent(
+        &self,
+        _: &SessionId,
+        name: &str,
+        _: &str,
+        _: Option<Json>,
+    ) -> anyhow::Result<SessionId> {
+        Ok(format!("main.{name}"))
+    }
+    async fn send(&self, _: &SessionId, _: &str, _: &str) -> anyhow::Result<()> {
+        Ok(())
+    }
+    fn sessions(&self) -> Vec<SessionInfo> {
+        vec![]
+    }
+    fn tools(&self) -> Vec<ToolSpec> {
+        vec![]
+    }
+    async fn put_tool(&self, spec: ToolSpec, _: ToolSource) -> anyhow::Result<u32> {
+        self.put.lock().unwrap().push(spec.name);
+        Ok(1)
+    }
+    fn trace_dir(&self) -> PathBuf {
+        "/tmp".into()
+    }
+}
+
+fn spec_doc() -> Json {
+    json!({
+        "openapi": "3.0.3",
+        "info": {"title": "GitHub v3 REST API"},
+        "servers": [{"url": "https://api.github.com"}],
+        "paths": {
+            "/user/repos": {"get": {"operationId": "repos/list-for-authenticated-user",
+                "summary": "List repositories for the authenticated user",
+                "parameters": [{"name": "per_page", "in": "query"}]}},
+            "/repos/{owner}/{repo}/pulls": {"get": {"operationId": "pulls/list",
+                "summary": "List pull requests",
+                "parameters": [{"name": "owner", "in": "path"}, {"name": "repo", "in": "path"},
+                               {"name": "state", "in": "query"}]}},
+            "/repos/{owner}/{repo}/issues": {"get": {"operationId": "issues/list-for-repo",
+                "summary": "List repository issues"}},
+            "/zen": {"get": {"operationId": "meta/get-zen", "summary": "Get the Zen of GitHub"}}
+        }
+    })
+}
+
+/// GitHub as far as the test goes: the description, the device flow, and
+/// two calls that need the token.
+#[derive(Default)]
+struct FakeGitHub {
+    polls: Mutex<u32>,
+    sent: Mutex<Vec<HttpRequest>>,
+}
+
+fn ok(body: Json) -> HttpResponse {
+    HttpResponse {
+        status: 200,
+        headers: vec![("Content-Type".into(), "application/json".into())],
+        body: body.to_string(),
+    }
+}
+
+#[async_trait]
+impl Net for FakeGitHub {
+    async fn send(&self, req: &HttpRequest) -> Result<HttpResponse, String> {
+        self.sent.lock().unwrap().push(req.clone());
+        let authed = req
+            .headers
+            .iter()
+            .any(|(k, v)| k == "Authorization" && *v == format!("Bearer {TOKEN}"));
+        Ok(match (req.method.as_str(), req.url.as_str()) {
+            ("GET", SPEC) => ok(spec_doc()),
+            ("POST", "https://github.com/login/device/code") => ok(json!({
+                "device_code": "dev-123", "user_code": "WDJB-MJHT",
+                "verification_uri": "https://github.com/login/device",
+                "interval": 1, "expires_in": 900
+            })),
+            ("POST", "https://github.com/login/oauth/access_token") => {
+                let mut n = self.polls.lock().unwrap();
+                *n += 1;
+                if *n == 1 {
+                    ok(json!({"error": "authorization_pending"}))
+                } else {
+                    ok(json!({"access_token": TOKEN, "token_type": "bearer"}))
+                }
+            }
+            ("GET", "https://api.github.com/zen") => ok(json!("Keep it logically awesome.")),
+            (_, _) if !authed => HttpResponse {
+                status: 401,
+                headers: vec![],
+                body: json!({"message": "Requires authentication"}).to_string(),
+            },
+            ("GET", "https://api.github.com/user/repos?per_page=100") => ok(json!([
+                {"name": "lantern", "owner": {"login": "lloyd"}},
+                {"name": "sassy", "owner": {"login": "lloyd"}}
+            ])),
+            ("GET", "https://api.github.com/repos/lloyd/lantern/pulls?state=open") => {
+                ok(json!([{"title": "Faster tables", "number": 7}]))
+            }
+            ("GET", "https://api.github.com/repos/lloyd/sassy/pulls?state=open") => {
+                ok(json!([{"title": "Lint the TL;DR", "number": 3}]))
+            }
+            (m, u) => return Err(format!("no fake for {m} {u}")),
+        })
+    }
+}
+
+fn cx(host: Arc<Rec>) -> ToolCx {
+    ToolCx {
+        session: "main".into(),
+        cwd: "/tmp".into(),
+        call_seq: 1,
+        host,
+        cancel: CancellationToken::new(),
+    }
+}
+
+async fn call(all: &[Arc<dyn Tool>], host: &Arc<Rec>, name: &str, input: Json) -> ToolResult {
+    let t = all
+        .iter()
+        .find(|t| t.spec().name == name)
+        .unwrap_or_else(|| panic!("no tool {name}"));
+    t.call(cx(host.clone()), input).await
+}
+
+const OPEN_PULLS: &str = r##"
+local repos = ops.repos_list_for_authenticated_user{per_page = 100}.body
+local fns = {}
+for i, r in ipairs(repos) do
+  fns[i] = function()
+    return ops.pulls_list{owner = r.owner.login, repo = r.name, state = "open"}.body
+  end
+end
+local out = {}
+for i, pulls in ipairs(parallel(fns)) do
+  for _, p in ipairs(pulls) do out[#out + 1] = repos[i].name .. "#" .. p.number .. " " .. p.title end
+end
+return out
+"##;
+
+#[tokio::test]
+async fn map_sign_in_write_a_tool_and_use_it() {
+    let dir = tempfile::tempdir().unwrap();
+    let net = Arc::new(FakeGitHub::default());
+    let adapters = Adapters::default();
+    let learn = Learn {
+        adapters: adapters.clone(),
+        dir: dir.path().join("adapters"),
+        captures: Arc::new(Store::new(dir.path().join("captures"))),
+        vault: Arc::new(MemVault::default()),
+        net: net.clone(),
+        sign_in: [(
+            "api.github.com".to_string(),
+            r#"{device = {code_url = "https://github.com/login/device/code", token_url = "https://github.com/login/oauth/access_token", client_id = "Iv1.demo", scope = "repo"}}"#.to_string(),
+        )]
+        .into(),
+    };
+    let all = tools(Arc::new(learn));
+    let host = Arc::new(Rec::default());
+
+    let r = call(
+        &all,
+        &host,
+        "adapter_map",
+        json!({"name": "github", "spec_url": SPEC}),
+    )
+    .await;
+    assert!(r.ok, "{}", r.content);
+    assert!(r.content.contains("4 operations"), "{}", r.content);
+    assert!(
+        host.put
+            .lock()
+            .unwrap()
+            .contains(&"github_pulls_list".to_string())
+    );
+
+    let r = call(
+        &all,
+        &host,
+        "adapter_ops",
+        json!({"adapter": "github", "query": "open pull requests"}),
+    )
+    .await;
+    assert!(
+        r.content
+            .starts_with("pulls_list: GET /repos/{owner}/{repo}/pulls ?state"),
+        "{}",
+        r.content
+    );
+
+    // Public data works signed out; the rest says to sign in.
+    let r = call(
+        &all,
+        &host,
+        "adapter_test",
+        json!({"adapter": "github", "tool": "meta_get_zen", "live": true}),
+    )
+    .await;
+    assert!(
+        r.ok && r.content.contains("logically awesome"),
+        "{}",
+        r.content
+    );
+
+    let r = call(&all, &host, "sign_in", json!({"connection": "github"})).await;
+    assert!(r.ok, "{}", r.content);
+    let events = host.events.lock().unwrap().join("\n");
+    assert!(
+        events.contains("Sign in at https://github.com/login/device with code WDJB-MJHT"),
+        "{events}"
+    );
+
+    let r = call(
+        &all,
+        &host,
+        "adapter_test",
+        json!({"adapter": "github", "source": OPEN_PULLS, "live": true}),
+    )
+    .await;
+    assert!(r.ok, "{}", r.content);
+    assert!(
+        r.content.contains("lantern#7 Faster tables")
+            && r.content.contains("sassy#3 Lint the TL;DR"),
+        "{}",
+        r.content
+    );
+
+    let r = call(
+        &all,
+        &host,
+        "tool_save",
+        json!({
+            "adapter": "github", "name": "open_pulls",
+            "description": "Open pull requests across all of the user's repositories",
+            "source": OPEN_PULLS
+        }),
+    )
+    .await;
+    assert!(r.ok, "{}", r.content);
+    assert!(
+        host.put
+            .lock()
+            .unwrap()
+            .contains(&"github_open_pulls".to_string())
+    );
+
+    // Mapping again keeps the tool saved on top, and it still runs.
+    let r = call(
+        &all,
+        &host,
+        "adapter_map",
+        json!({"name": "github", "spec_url": SPEC}),
+    )
+    .await;
+    assert!(r.content.contains("github_open_pulls"), "{}", r.content);
+    let mut script = thumbs_script::tool::tools(adapters.clone());
+    script.retain(|t| t.spec().name == "github_open_pulls");
+    let r = script[0].call(cx(host.clone()), json!({})).await;
+    assert!(r.ok && r.content.contains("lantern#7"), "{}", r.content);
+
+    let shown = format!(
+        "{}\n{}",
+        host.events.lock().unwrap().join("\n"),
+        std::fs::read_to_string(dir.path().join("adapters/github/adapter.lua")).unwrap()
+    );
+    assert!(!shown.contains(TOKEN), "the token leaked:\n{shown}");
+    assert!(
+        net.sent
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|r| r.url.ends_with("/user/repos?per_page=100"))
+    );
+}
+
+/// GitHub's real description, when THUMBS_GITHUB_SPEC names a copy of it.
+#[test]
+fn githubs_real_description_maps() {
+    let Some(path) = std::env::var_os("THUMBS_GITHUB_SPEC") else {
+        return;
+    };
+    let doc: Json = serde_json::from_str(&std::fs::read_to_string(path).unwrap()).unwrap();
+    let ops = thumbs_script::openapi::operations(&doc, "github".len());
+    let lua = thumbs_script::openapi::manifest(
+        "github",
+        "GitHub",
+        "https://api.github.com",
+        &["api.github.com".into()],
+        &ops,
+        None,
+    );
+    eprintln!("{} operations, {} bytes of manifest", ops.len(), lua.len());
+    assert!(ops.len() > 800);
+    assert!(ops.iter().any(|o| o.name == "pulls_list"));
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(dir.path().join("adapter.lua"), &lua).unwrap();
+    let rt = tokio::runtime::Runtime::new().unwrap();
+    let started = std::time::Instant::now();
+    let a = rt
+        .block_on(thumbs_script::adapter::Adapter::load(
+            dir.path(),
+            Arc::new(FakeGitHub::default()),
+            Arc::new(MemVault::default()),
+        ))
+        .unwrap();
+    eprintln!(
+        "Lantern loaded {} operations in {:?}",
+        a.spec.operations.len(),
+        started.elapsed()
+    );
+    assert_eq!(a.spec.operations.len(), ops.len());
+}

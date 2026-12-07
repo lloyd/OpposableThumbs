@@ -2,6 +2,7 @@
 //! (rule 16), so everything a session can change is settable here, and a
 //! `[profiles.NAME]` table swaps any of it with one flag.
 
+use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
 use anyhow::{Context, anyhow, bail};
@@ -74,6 +75,9 @@ pub struct Settings {
     pub captures: PathBuf,
     /// Home, where the vault lives when there's no keychain.
     pub home: PathBuf,
+    /// How a site mapped from its API signs in, by host, as the Lua of an
+    /// adapter's `auth` table: `[sign_in."api.github.com".device]`.
+    pub sign_in: BTreeMap<String, String>,
 }
 
 fn home() -> PathBuf {
@@ -193,6 +197,19 @@ pub fn resolve(
         Some(_) => bail!("adapters must be a list of paths"),
         None => {}
     }
+    let mut sign_in = BTreeMap::new();
+    match table.remove("sign_in") {
+        Some(Value::Table(hosts)) => {
+            for (host, how) in hosts {
+                if !how.is_table() {
+                    bail!("[sign_in.{host:?}] must be a table");
+                }
+                sign_in.insert(host, lua_of(&how));
+            }
+        }
+        Some(_) => bail!("sign_in must be a table of hosts"),
+        None => {}
+    }
     let mut preset = None;
     if let Some(Value::Table(tools)) = table.get_mut("tools")
         && tools.get("start").and_then(Value::as_str) == Some("pi")
@@ -238,7 +255,30 @@ pub fn resolve(
         adapters,
         captures: home().join(".thumbs/captures"),
         home: home(),
+        sign_in,
     })
+}
+
+/// A TOML value as a Lua literal, for a manifest the harness writes.
+fn lua_of(v: &Value) -> String {
+    match v {
+        Value::String(s) => thumbs_script::adapter::lua_str(s),
+        Value::Integer(n) => n.to_string(),
+        Value::Float(f) => f.to_string(),
+        Value::Boolean(b) => b.to_string(),
+        Value::Datetime(d) => thumbs_script::adapter::lua_str(&d.to_string()),
+        Value::Array(a) => format!(
+            "{{{}}}",
+            a.iter().map(lua_of).collect::<Vec<_>>().join(", ")
+        ),
+        Value::Table(t) => format!(
+            "{{{}}}",
+            t.iter()
+                .map(|(k, v)| format!("[{}] = {}", thumbs_script::adapter::lua_str(k), lua_of(v)))
+                .collect::<Vec<_>>()
+                .join(", ")
+        ),
+    }
 }
 
 /// Layers `over` on `base` table by table; anything else, arrays included,

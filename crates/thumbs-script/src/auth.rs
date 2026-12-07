@@ -180,9 +180,17 @@ pub fn default_vault(home: &std::path::Path) -> Arc<dyn Vault> {
 /// How to log in, from the manifest's `auth` table.
 #[derive(Clone, Debug, Default, Deserialize, Serialize)]
 pub struct Recipe {
-    pub login: Login,
+    /// A login the harness replays with the account's secrets.  None when
+    /// the token comes some other way, such as `device`.
+    #[serde(default)]
+    pub login: Option<Login>,
     /// Where the token is in the login's response.
+    #[serde(default)]
     pub token: Source,
+    /// OAuth's device flow: the user approves a code on the site, in their
+    /// own browser, and the harness keeps the token (RFC 8628).
+    #[serde(default)]
+    pub device: Option<Device>,
     /// How each request carries it; by default the way it came: a cookie
     /// as that cookie, anything else as `Authorization: Bearer`.
     #[serde(default)]
@@ -194,6 +202,15 @@ pub struct Recipe {
 
 fn renew() -> Vec<u16> {
     vec![401]
+}
+
+#[derive(Clone, Debug, Default, Deserialize, Serialize)]
+pub struct Device {
+    pub code_url: String,
+    pub token_url: String,
+    pub client_id: String,
+    #[serde(default)]
+    pub scope: String,
 }
 
 #[derive(Clone, Debug, Default, Deserialize, Serialize)]
@@ -262,7 +279,7 @@ impl Auth {
         t.clone()
     }
 
-    pub(crate) fn keep(&self, token: String) -> Result<(), String> {
+    pub fn keep(&self, token: String) -> Result<(), String> {
         self.vault.set(&self.adapter, "token", &token)?;
         *self.token.lock().unwrap() = Some(token);
         Ok(())
@@ -305,7 +322,12 @@ impl Auth {
 
     /// The login request, its placeholders filled from the vault.
     pub fn login_request(&self) -> Result<HttpRequest, String> {
-        let l = &self.recipe.login;
+        let Some(l) = &self.recipe.login else {
+            return Err(format!(
+                "{} is not signed in: call sign_in with connection {}",
+                self.adapter, self.adapter
+            ));
+        };
         let json = l
             .body
             .as_deref()
