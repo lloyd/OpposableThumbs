@@ -1091,7 +1091,7 @@ mod tests {
         assert_eq!(c.stage(), None, "nothing has happened yet");
         c.apply(called(3, "tool_search"));
         assert_eq!(headline(&c), Some((Stage::Finding, String::new())));
-        c.apply(called(4, "adapter_research"));
+        c.apply(called(4, "adapter_map"));
         c.apply(step(5, "status", "Reading the club's site"));
         assert_eq!(
             headline(&c),
