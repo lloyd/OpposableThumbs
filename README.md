@@ -216,6 +216,15 @@ Pi's prompt and tool text aren't ours to commit, so `python3 bench/pi_profile.py
 
 `[tools] chests = "source"` groups the node's tools into chests, one per MCP server or adapter (E3), and `"domain"` one per domain, falling back to the source (E4).  Each chest is a text tool, `chest_<name>` taking `{text, respond_with}`, whose description lists what's in it.  Sessions start with the chests and the search builtins.  Calling one asks a tier-two agent that starts with that chest's tools: a session under the caller with the prompt in `thumbs_tools::chest::TIER_TWO`, which does the job, replies, and closes.  Its reply is the call's result, never mail in the caller's inbox (`Host::ask_agent`), and its trace sits beside the caller's, so a run's tokens are the sum of every session's `turn.ended`.
 
+### Code mode
+
+`code_run` runs a Lua script that calls tools (E6): `tools.call(name, args)`, or `tools.<name>{...}`, calls any registered tool, loaded or not, as a child of the run, and returns its result decoded from JSON when it is JSON.  A failed call raises an error that `pcall` catches, and `parallel{f, g}` makes calls at once.  So a job that takes five tools takes one turn, and only what the script returns goes back to the model.  `code_save` keeps a script that worked as a tool (`ToolSource::Code`), found and called like any other.  A script can't start another `code_run`, and a run gets five minutes and 200 calls.  For the experiment, a profile starts with the search builtins and code mode:
+
+```toml
+[profiles.code.tools]
+start = ["code_run", "code_save"]
+```
+
 ### Adapters
 
 An adapter is a directory: `adapter.lua` returns its manifest, and `tools/<name>.lua` holds each saved tool.  The node loads every adapter under `~/.thumbs/adapters/` and under each path in `adapters = ["..."]` in the config; one that won't load is reported and skipped.  `adapters/demo` is a synthetic one:

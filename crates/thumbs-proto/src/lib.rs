@@ -357,6 +357,8 @@ pub enum ToolSource {
     /// A Lua script run against a loaded adapter's host functions, with the
     /// input as `args`.
     Script { adapter: String, source: String },
+    /// A code-mode Lua script (E6), whose `tools.call` reaches the registry.
+    Code { source: String },
 }
 
 /// Encodes one message as a single line with no trailing newline.

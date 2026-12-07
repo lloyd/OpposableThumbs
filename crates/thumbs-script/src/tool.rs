@@ -222,7 +222,18 @@ async fn traced_run(cx: &ToolCx, connect: &Connect, src: &str, args: Json) -> To
     c.sink = Arc::new(move |e| {
         step(&tcx, e);
     });
-    let r = run(src, args, Arc::new(c), Budget::default(), cx.cancel.clone()).await;
+    traced(cx, Arc::new(c), src, args, Budget::default()).await
+}
+
+/// Runs `src` with `host`'s functions, its output and end as events under the call.
+pub(crate) async fn traced(
+    cx: &ToolCx,
+    host: Arc<dyn crate::HostFns>,
+    src: &str,
+    args: Json,
+    budget: Budget,
+) -> ToolResult {
+    let r = run(src, args, host, budget, cx.cancel.clone()).await;
     match r {
         Ok(Run {
             value,

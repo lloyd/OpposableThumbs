@@ -55,6 +55,9 @@ pub async fn node(s: &Settings, cwd: PathBuf, main: bool) -> anyhow::Result<Arc<
         for t in thumbs_script::tool::tools(adapters.clone()) {
             node.register(t);
         }
+        for t in thumbs_script::code::tools() {
+            node.register(t);
+        }
         if let Some(net) = net() {
             let learn = thumbs_script::learn::Learn {
                 adapters: adapters.clone(),
@@ -91,6 +94,7 @@ pub async fn node(s: &Settings, cwd: PathBuf, main: bool) -> anyhow::Result<Arc<
                 thumbs_script::tool::saved(&adapters, spec, &adapter, source)
                     .map_err(|e| anyhow::anyhow!(e))?
             }
+            ToolSource::Code { source } => thumbs_script::code::saved(spec, source),
         };
         Ok(tool)
     }));
