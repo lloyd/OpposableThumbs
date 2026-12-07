@@ -471,6 +471,7 @@ fn item_ui(ui: &mut egui::Ui, n: usize, item: &Item) {
         }
         Item::Status { text } => status_ui(ui, text, false),
         Item::SignIn { url, code, done } => sign_in_ui(ui, url, code, *done),
+        Item::ToolCard { source, name } => tool_card_ui(ui, source, name),
         Item::ToolsAdded { count, last } => {
             let text = if *count == 1 {
                 format!("tool {last} added")
@@ -502,6 +503,43 @@ fn status_ui(ui: &mut egui::Ui, text: &str, current: bool) {
         }
         ui.label(RichText::new(text).color(if current { ACCENT } else { TEXT }));
     });
+}
+
+/// A tool thumbs made and kept: where it reaches, what it's called, and
+/// that it's ready.  The design's tool card, without the inspector yet.
+fn tool_card_ui(ui: &mut egui::Ui, source: &str, name: &str) {
+    let mut title = name.replace('_', " ");
+    if let Some(first) = title.get(..1) {
+        title = format!("{}{}", first.to_uppercase(), &title[1..]);
+    }
+    egui::Frame::new()
+        .fill(ASSISTANT_FILL)
+        .stroke(Stroke::new(1.0, BORDER))
+        .corner_radius(CornerRadius::same(20))
+        .inner_margin(Margin::same(18))
+        .show(ui, |ui| {
+            ui.horizontal(|ui| {
+                ui.label(RichText::new("NEW TOOL").small().strong().color(ACCENT));
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    pill(
+                        ui,
+                        "\u{2714} Ready",
+                        TEXT,
+                        Color32::from_rgb(0xa7, 0xc6, 0xa0),
+                    );
+                });
+            });
+            ui.label(RichText::new(title).size(18.0).strong().color(TEXT));
+            ui.horizontal(|ui| {
+                pill(ui, source, TEXT, BONE);
+                ui.label(
+                    RichText::new(format!("{source}_{name}"))
+                        .small()
+                        .monospace()
+                        .color(MUTED),
+                );
+            });
+        });
 }
 
 /// The code to type on the site, big enough to read across a room, and the
@@ -932,6 +970,78 @@ mod tests {
         assert_eq!(short(950), "950");
         assert_eq!(short(12_345), "12.3k");
         assert_eq!(short(4_100_000), "4.1M");
+    }
+
+    /// The research demo at its key moment, the harness's password sheet
+    /// open over the researcher's lines, written to the PNG that
+    /// THUMBS_RESEARCH_PNG names.  Needs a GPU adapter, so it does nothing
+    /// unless asked.
+    #[test]
+    fn the_research_demo_renders() {
+        let Some(out) = std::env::var_os("THUMBS_RESEARCH_PNG") else {
+            return;
+        };
+        let (commands, _sent) = mpsc::channel();
+        let (node, incoming) = mpsc::channel();
+        node.send(Incoming::Connected {
+            session: "main".into(),
+        })
+        .unwrap();
+        let app = App::with_conn(
+            Conn::from_channels(commands, incoming),
+            "ws://127.0.0.1:7878".into(),
+            "main".into(),
+        );
+        let mut seq = 0;
+        let mut send = |kind: EventKind| {
+            seq += 1;
+            let e = Event {
+                seq,
+                parent: None,
+                session: "main".into(),
+                at: "2026-12-08T09:30:01.120Z".into(),
+                kind,
+            };
+            node.send(Incoming::Msg(ServerMsg::Event(e))).unwrap();
+        };
+        let step = |what: &str, text: &str| EventKind::ScriptStep {
+            what: what.into(),
+            text: text.into(),
+            body: None,
+        };
+        send(EventKind::Message {
+            role: "user".into(),
+            text: "When is my kid's next soccer game?".into(),
+            from: None,
+        });
+        send(step("status", "Looking for teamworks.com's published API"));
+        send(step("status", "Researching how to connect teamworks.com"));
+        send(step(
+            "status",
+            "No public API; reading an open source client",
+        ));
+        send(step("status", "It signs in with email and password"));
+        send(step("status", "Asking you for your teamworks password"));
+        send(EventKind::SecretAsked {
+            ask: "secret-7".into(),
+            connection: "teamworks".into(),
+            name: "cred:password".into(),
+            why: "The password you sign in to Teamworks with.".into(),
+            hidden: true,
+        });
+        let mut h = Harness::builder()
+            .with_size(egui::vec2(760.0, 900.0))
+            .with_pixels_per_point(2.0)
+            .build_ui_state(
+                |ui, app: &mut App| {
+                    style(ui.ctx());
+                    app.draw(ui)
+                },
+                app,
+            );
+        h.run_steps(4);
+        let image = h.render().expect("a GPU adapter to render with");
+        image.save(&out).unwrap();
     }
 
     /// The connect demo as the app shows it, written to the PNG that
