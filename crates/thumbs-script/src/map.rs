@@ -247,10 +247,12 @@ impl AdapterMap {
         status(cx, &format!("Registering {} tools", ops.len()));
         let names = register(cx, &a, None).await?;
         let saved: Vec<&String> = a.spec.tools.keys().collect();
-        let signin = if a.connect.auth.is_some() {
-            "The harness signs in the first time a call needs it."
-        } else {
-            "No sign-in is set up for this host, so only public data works."
+        let signin = match &a.connect.auth {
+            Some(auth) if auth.recipe.login.is_some() => {
+                "The harness signs in the first time a call needs it."
+            }
+            Some(_) => "Call sign_in before anything about the user's own account.",
+            None => "No sign-in is set up for this host, so only public data works.",
         };
         status(cx, &format!("Connected {name}: {} tools", names.len()));
         Ok(format!(
@@ -496,9 +498,14 @@ impl SignIn {
             .auth
             .clone()
             .ok_or_else(|| format!("{name} has no sign-in set up; only public data works"))?;
-        let d = auth.recipe.device.clone().ok_or_else(|| {
-            format!("{name} signs in with a login the harness replays, not a code")
-        })?;
+        let Some(d) = auth.recipe.device.clone() else {
+            if auth.recipe.login.is_some() {
+                return Err(format!(
+                    "{name} signs in with a login the harness replays, not a code"
+                ));
+            }
+            return self.paste_token(cx, name, &auth).await;
+        };
         let code = self
             .post(
                 &d.code_url,
@@ -581,6 +588,65 @@ impl SignIn {
                 other => return Err(format!("sign-in failed: {other}")),
             }
         }
+    }
+}
+
+impl SignIn {
+    /// A site with a token the user makes by hand: open the page where they
+    /// make it, ask for it outside the chat, and keep it in the vault.
+    async fn paste_token(
+        &self,
+        cx: &ToolCx,
+        name: &str,
+        auth: &crate::auth::Auth,
+    ) -> Result<String, String> {
+        let page = auth.recipe.page.clone().unwrap_or_default();
+        if page.starts_with("https://") {
+            open_browser(&page);
+        }
+        status(cx, &format!("Asking you for a {name} token"));
+        let why = if page.is_empty() {
+            format!("A {name} token, so its tools act as you.")
+        } else {
+            format!("A {name} token, so its tools act as you. Make one at {page}")
+        };
+        let asked = cx
+            .host
+            .ask_secret(
+                &cx.session,
+                thumbs_core::SecretAsk {
+                    connection: name.into(),
+                    name: "token".into(),
+                    why: why.clone(),
+                    hidden: true,
+                },
+            )
+            .await;
+        let answer = match (asked, self.0.ask.clone()) {
+            (Ok(v), _) => v,
+            (Err(_), Some(ask)) => {
+                let prompt = format!("{name} token\n\n{why}");
+                tokio::task::spawn_blocking(move || ask(&prompt, true))
+                    .await
+                    .ok()
+                    .flatten()
+            }
+            (Err(_), None) => {
+                return Err(format!(
+                    "no one can be asked for a {name} token here; the user can store it \
+                     under {name} / token in the vault"
+                ));
+            }
+        };
+        let token = answer
+            .map(|t| t.trim().to_string())
+            .filter(|t| !t.is_empty())
+            .ok_or("the user didn't give a token")?;
+        auth.keep(token)?;
+        status(cx, &format!("Signed in to {name}"));
+        Ok(format!(
+            "Signed in to {name}. Its tools now act as the user."
+        ))
     }
 }
 

@@ -51,10 +51,12 @@ pub enum Item {
         code: String,
         done: bool,
     },
-    /// Tools the registry gained in a row, as one line, however many.
+    /// Tools the registry gained, replaced or dropped in a row, as one
+    /// line however many: mapping a site changes a thousand at once.
     ToolsAdded {
         count: usize,
         last: String,
+        change: String,
     },
     /// Requests scripts made in a row, as one line.
     Requests {
@@ -318,30 +320,30 @@ impl Chat {
                 searcher,
                 ..
             } => {
-                let found = if found.is_empty() {
-                    "nothing".to_string()
-                } else {
-                    found.join(", ")
+                // The tool row already says what was looked for.
+                let _ = (looking_for, searcher);
+                let text = match found.len() {
+                    0 => "found no tools".to_string(),
+                    1 => format!("found {}", found[0]),
+                    n => format!("found {n} tools"),
                 };
-                self.note(format!("searched ({searcher}) \"{looking_for}\": {found}"));
+                self.note(text);
             }
-            EventKind::ToolsChanged { name, change, .. } if change == "added" => {
-                match self.items.last_mut() {
-                    Some(Item::ToolsAdded { count, last }) => {
-                        *count += 1;
-                        *last = name;
-                    }
-                    _ => self.items.push(Item::ToolsAdded {
-                        count: 1,
-                        last: name,
-                    }),
+            EventKind::ToolsChanged { name, change, .. } => match self.items.last_mut() {
+                Some(Item::ToolsAdded {
+                    count,
+                    last,
+                    change: c,
+                }) if *c == change => {
+                    *count += 1;
+                    *last = name;
                 }
-            }
-            EventKind::ToolsChanged {
-                name,
-                version,
-                change,
-            } => self.note(format!("tool {name}@{version} {change}")),
+                _ => self.items.push(Item::ToolsAdded {
+                    count: 1,
+                    last: name,
+                    change,
+                }),
+            },
             // Everything a person types reaches the session as an inbox
             // message from "user", and reads as their side of the chat.
             EventKind::InboxReceived { from, text, urgent } if from == "user" => {
@@ -1051,7 +1053,8 @@ mod tests {
                 },
                 Item::ToolsAdded {
                     count: 3,
-                    last: "github_c".into()
+                    last: "github_c".into(),
+                    change: "added".into()
                 },
                 Item::SignIn {
                     url: "https://github.com/login/device".into(),
@@ -1176,5 +1179,43 @@ mod tests {
         ));
         assert!(!c.busy());
         assert_eq!(c.stage(), None);
+    }
+
+    #[test]
+    fn a_thousand_replaced_tools_read_as_one_line() {
+        let mut c = Chat::new("main");
+        for n in 0..1288 {
+            c.apply(ev(
+                n + 1,
+                EventKind::ToolsChanged {
+                    name: format!("github_op_{n}"),
+                    version: 2,
+                    change: "replaced".into(),
+                },
+            ));
+        }
+        c.apply(ev(
+            2000,
+            EventKind::ToolSearched {
+                looking_for: "my activity".into(),
+                found: vec!["a".into(), "b".into()],
+                searcher: "lexical".into(),
+                goal: String::new(),
+                domains: Vec::new(),
+            },
+        ));
+        assert_eq!(
+            c.items,
+            vec![
+                Item::ToolsAdded {
+                    count: 1288,
+                    last: "github_op_1287".into(),
+                    change: "replaced".into()
+                },
+                Item::Note {
+                    text: "found 2 tools".into()
+                },
+            ]
+        );
     }
 }
