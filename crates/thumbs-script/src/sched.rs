@@ -273,6 +273,9 @@ impl Thread {
             .vm
             .load(src.as_bytes(), Some("script"))
             .map_err(|e| ScriptError::Syntax(e.message().to_string()))?;
+        // A script can always read args.x: no args is an empty table.
+        let empty = Json::Object(Default::default());
+        let args = if args.is_null() { &empty } else { args };
         let a = from_json(&mut self.vm, args).map_err(|e| self.fail(e.message()))?;
         self.vm.set_global("args", a);
         let co = self.vm.new_coroutine(main);

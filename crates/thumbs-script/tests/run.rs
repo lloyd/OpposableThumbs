@@ -263,3 +263,18 @@ async fn reports_what_a_run_used() {
     let (r, _) = go("return (", Budget::default()).await;
     assert!(matches!(r, Err(ScriptError::Syntax(_))), "{r:?}");
 }
+
+/// A model's script reads args.x whether or not it was given any.
+#[tokio::test]
+async fn no_args_is_an_empty_table() {
+    let r = run(
+        "return args.owner or 'none'",
+        Json::Null,
+        Arc::new(Stub::default()),
+        Budget::default(),
+        CancellationToken::new(),
+    )
+    .await
+    .unwrap();
+    assert_eq!(r.value, json!("none"));
+}
