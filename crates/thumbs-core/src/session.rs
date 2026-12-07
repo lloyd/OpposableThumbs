@@ -250,6 +250,11 @@ impl Session {
         bus.subs.push(sub);
     }
 
+    /// Whether any client is attached.
+    pub fn watched(&self) -> bool {
+        !self.bus.lock().unwrap().subs.is_empty()
+    }
+
     pub fn detach(&self, conn: u64) {
         self.bus.lock().unwrap().subs.retain(|s| s.conn != conn);
     }

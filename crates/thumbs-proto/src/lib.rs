@@ -67,6 +67,25 @@ pub enum ClientMsg {
     ToolsDrop {
         name: String,
     },
+    /// The user's answer to a `secret.asked`: the value, or none when they
+    /// declined.  It goes to the vault, never into an event (rule 28).
+    Secret {
+        ask: String,
+        #[serde(default)]
+        value: Option<Hidden>,
+    },
+}
+
+/// A secret on the wire.  It prints as stars, so a log of client messages
+/// can't show it.
+#[derive(Serialize, Deserialize, Clone, PartialEq)]
+#[serde(transparent)]
+pub struct Hidden(pub String);
+
+impl std::fmt::Debug for Hidden {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("\"***\"")
+    }
 }
 
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
@@ -253,6 +272,17 @@ pub enum EventKind {
     /// One thing a Lua extension's script did: an HTTP exchange, a denied
     /// request, a store read or write, a log line, or the run's end with what
     /// it spent (rule 29).  `what` says which; bodies go to `body`.
+    /// The harness wants a token, key or password for a connection, and
+    /// asks whoever is watching: a client shows its own prompt and answers
+    /// with a `secret` message.  The value never comes back as an event.
+    #[serde(rename = "secret.asked")]
+    SecretAsked {
+        ask: String,
+        connection: String,
+        name: String,
+        why: String,
+        hidden: bool,
+    },
     #[serde(rename = "script.step")]
     ScriptStep {
         what: String,
@@ -314,6 +344,7 @@ impl EventKind {
             EventKind::SessionClosed { .. } => "session.closed",
             EventKind::Error { .. } => "error",
             EventKind::ScriptStep { .. } => "script.step",
+            EventKind::SecretAsked { .. } => "secret.asked",
             EventKind::VerifyRan { .. } => "verify.ran",
             EventKind::FilesRestored { .. } => "files.restored",
         }

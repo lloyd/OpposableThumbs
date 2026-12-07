@@ -397,6 +397,12 @@ impl App {
             EventKind::ScriptStep { what, text, .. } => {
                 self.note(format!("{what} · {text}"), false)
             }
+            EventKind::SecretAsked {
+                connection, name, ..
+            } => self.note(
+                format!("thumbs wants your {connection} {name}; answer in the Mac app"),
+                false,
+            ),
         }
     }
 

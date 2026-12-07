@@ -26,4 +26,4 @@ pub use node::{ModelFactory, Node, NodeOptions, PutHook, TurnSummary};
 pub use search::{SearchRequest, SearchResult, Searcher};
 pub use session::{preview, truncate};
 pub use sources::text_tool;
-pub use tool::{Effect, FILE_TOOLS, Host, Tool, ToolCx, ToolResult};
+pub use tool::{Effect, FILE_TOOLS, Host, SecretAsk, Tool, ToolCx, ToolResult};

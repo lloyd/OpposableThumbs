@@ -84,6 +84,16 @@ impl ToolCx {
     }
 }
 
+/// What `ask_secret` shows the user.
+#[derive(Clone, Debug)]
+pub struct SecretAsk {
+    pub connection: String,
+    /// `token`, or `cred:<field>`.
+    pub name: String,
+    pub why: String,
+    pub hidden: bool,
+}
+
 /// The node, as tools see it.  Implemented by thumbs-core's node.
 #[async_trait]
 pub trait Host: Send + Sync {
@@ -120,6 +130,17 @@ pub trait Host: Send + Sync {
     async fn stop_agent(&self, parent: &SessionId, name: &str) -> anyhow::Result<SessionId> {
         let _ = (parent, name);
         anyhow::bail!("this host can't stop agents")
+    }
+    /// Asks the user watching `session` (or the nearest session above it
+    /// that someone watches) for a secret, through their client.  `Ok(None)`
+    /// when they decline; an error when no client can ask.
+    async fn ask_secret(
+        &self,
+        session: &SessionId,
+        ask: SecretAsk,
+    ) -> anyhow::Result<Option<String>> {
+        let _ = (session, ask);
+        anyhow::bail!("no client can ask here")
     }
     fn sessions(&self) -> Vec<SessionInfo>;
     /// Every tool in the registry, whether or not a session has it loaded.

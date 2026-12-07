@@ -247,16 +247,6 @@ impl Tool for CredentialAsk {
                 "credential_ask needs a connection and a name: token or cred:<field>",
             );
         }
-        let Some(ask) = self.0.ask.clone() else {
-            let hint = if cfg!(target_os = "macos") {
-                format!("security add-generic-password -s thumbs:{connection} -a {name} -w")
-            } else {
-                format!("~/.thumbs/vault.json, under {connection} / {name}")
-            };
-            return ToolResult::err(format!(
-                "this node can't ask the user; they can store it themselves: {hint}"
-            ));
-        };
         if let Some(url) = input["url"].as_str().filter(|u| u.starts_with("https://")) {
             crate::map::open_browser(url);
         }
@@ -264,11 +254,40 @@ impl Tool for CredentialAsk {
         let hidden = !matches!(field, "email" | "username" | "user" | "login");
         let what = field.replace('_', " ");
         crate::map::status(&cx, &format!("Asking you for your {connection} {what}"));
-        let prompt = format!("{connection} {what}\n\n{why}");
-        let answer = tokio::task::spawn_blocking(move || ask(&prompt, hidden))
-            .await
-            .ok()
-            .flatten();
+        // The client the user is watching asks first, in its own sheet; a
+        // node with none attached falls back to a dialog of its own.
+        let asked = cx
+            .host
+            .ask_secret(
+                &cx.session,
+                thumbs_core::SecretAsk {
+                    connection: connection.into(),
+                    name: name.into(),
+                    why: why.into(),
+                    hidden,
+                },
+            )
+            .await;
+        let answer = match (asked, self.0.ask.clone()) {
+            (Ok(v), _) => v,
+            (Err(_), Some(ask)) => {
+                let prompt = format!("{connection} {what}\n\n{why}");
+                tokio::task::spawn_blocking(move || ask(&prompt, hidden))
+                    .await
+                    .ok()
+                    .flatten()
+            }
+            (Err(_), None) => {
+                let hint = if cfg!(target_os = "macos") {
+                    format!("security add-generic-password -s thumbs:{connection} -a {name} -w")
+                } else {
+                    format!("~/.thumbs/vault.json, under {connection} / {name}")
+                };
+                return ToolResult::err(format!(
+                    "no one can be asked here; the user can store it themselves: {hint}"
+                ));
+            }
+        };
         let Some(value) = answer else {
             return ToolResult::err("the user didn't give it");
         };

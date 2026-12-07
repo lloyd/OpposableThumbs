@@ -95,6 +95,9 @@ pub fn describe(kind: &EventKind) -> String {
         EventKind::AgentSpawned { name, session } => format!("agent {name} spawned as {session}"),
         EventKind::SessionClosed { reason } => format!("session closed: {reason}"),
         EventKind::ScriptStep { what, text, .. } => format!("script {what}  {}", clip(text, 100)),
+        EventKind::SecretAsked {
+            connection, name, ..
+        } => format!("secret asked  {connection} {name}"),
         EventKind::Error { message } => format!("ERROR {}", clip(message, 100)),
         EventKind::VerifyRan {
             why,

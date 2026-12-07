@@ -19,7 +19,7 @@
 - The key moments are the canvas's six screens, at https://claude.ai/artifact/MDdWnij3UzCigeBSU6vzoG: ask, making a tool, the harness asks for a key, checking with Inspect open, answer ready, partial result.
 - Stages come from events, not a script. Finding tools is `tool_search`; making one is `adapter_map`, `adapter_research` or `adapter_learn`; checking is `adapter_test` live; ready is a saved tool; the answer is the last assistant message. A stage with no event is skipped.
 - A tool card is built from its `ToolSpec` and the events under it: source from the adapter, name, description, state. Inspect shows the input schema, hosts, operations, requests and Lua source.
-- `credential_ask` moves from a native dialog to the app's own sheet when a client is attached: a `credential` step the app answers over the protocol, so the value goes to the node and never to the session. The dialog stays for a node with no client.
+- `credential_ask` asks the watching client first: a `secret.asked` event the app answers with a `secret` message, so the value goes to the node and never to the session. The dialog stays for a node with no client.
 - The researcher's notes are the research view's lines. They already reach the parent session.
 - Workshop follows the system appearance.
 
@@ -27,7 +27,7 @@
 
 1. Palette, type, radii and the send pill. Done.
 2. Status lines become the stage headline plus tool cards.
-3. The credential sheet, with its protocol message.
+3. The credential sheet, with its protocol message. Done.
 4. Answer-first layout with Run again and Inspect.
 5. The Tools destination and Workshop.
 

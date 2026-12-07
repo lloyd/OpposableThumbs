@@ -46,6 +46,8 @@ pub struct App {
     status: String,
     /// How the app found its node: already running, or started by the app.
     launch: String,
+    /// What the user is typing into the secret sheet; sent, then cleared.
+    secret: String,
 }
 
 impl App {
@@ -74,6 +76,7 @@ impl App {
             urgent: false,
             status: "connecting".into(),
             launch: String::new(),
+            secret: String::new(),
         }
     }
 
@@ -347,6 +350,82 @@ impl App {
         egui::CentralPanel::default_margins()
             .frame(body)
             .show(ui, |ui| self.transcript(ui));
+        self.secret_sheet(ui.ctx());
+    }
+
+    /// The harness's own prompt for a token or password.  What is typed goes
+    /// to the node in a `secret` message and nowhere else: not the
+    /// transcript, not the model (rule 32).
+    fn secret_sheet(&mut self, ctx: &egui::Context) {
+        let Some(p) = self.chat.secret.clone() else {
+            return;
+        };
+        let mut answer: Option<Option<String>> = None;
+        egui::Modal::new(egui::Id::new("secret-sheet"))
+            .frame(
+                egui::Frame::new()
+                    .fill(Color32::WHITE)
+                    .stroke(Stroke::new(1.0, BORDER))
+                    .corner_radius(CornerRadius::same(20))
+                    .inner_margin(Margin::same(28)),
+            )
+            .show(ctx, |ui| {
+                ui.set_width(380.0);
+                ui.label(
+                    RichText::new(format!("Your {} {}", p.connection, p.what))
+                        .size(18.0)
+                        .strong()
+                        .color(TEXT),
+                );
+                ui.label(
+                    RichText::new("Asked by thumbs, not by the model")
+                        .small()
+                        .color(MUTED),
+                );
+                ui.add_space(10.0);
+                if !p.why.is_empty() {
+                    ui.label(RichText::new(&p.why).color(TEXT));
+                }
+                ui.label(
+                    RichText::new(
+                        "thumbs keeps it in your Keychain and signs in for the tool. \
+                         The model never sees it.",
+                    )
+                    .color(MUTED),
+                );
+                ui.add_space(10.0);
+                let field = ui.add(
+                    egui::TextEdit::singleline(&mut self.secret)
+                        .password(p.hidden)
+                        .hint_text(p.what.clone())
+                        .desired_width(f32::INFINITY)
+                        .margin(Margin::symmetric(10, 8)),
+                );
+                field.request_focus();
+                let entered = field.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
+                ui.add_space(14.0);
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    let save = egui::Button::new(RichText::new("Save").color(TEXT).strong())
+                        .fill(COPPER)
+                        .corner_radius(CornerRadius::same(16));
+                    let filled = !self.secret.trim().is_empty();
+                    if (ui.add_enabled(filled, save).clicked() || (entered && filled)) && filled {
+                        answer = Some(Some(std::mem::take(&mut self.secret)));
+                    }
+                    let later = egui::Button::new("Not now").corner_radius(CornerRadius::same(16));
+                    if ui.add(later).clicked() {
+                        answer = Some(None);
+                    }
+                });
+            });
+        if let Some(value) = answer {
+            self.secret.clear();
+            self.conn.send(ClientMsg::Secret {
+                ask: p.ask,
+                value: value.map(thumbs_proto::Hidden),
+            });
+            self.chat.secret = None;
+        }
     }
 }
 
