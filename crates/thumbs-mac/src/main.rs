@@ -9,7 +9,7 @@ fn main() -> eframe::Result {
                 std::process::exit(2);
             }
         };
-    // Held until the window closes: dropping it stops a node this app started.
+    // Starts the shared node if none answers; it outlives the window.
     let node = launch::ensure_node(&url);
     let note = node.describe();
     if !note.is_empty() {
@@ -27,6 +27,5 @@ fn main() -> eframe::Result {
         options,
         Box::new(move |cc| Ok(Box::new(App::new(cc, url, session, note)))),
     );
-    drop(node);
     result
 }

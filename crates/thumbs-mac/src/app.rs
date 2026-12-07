@@ -10,6 +10,7 @@ use eframe::egui::{
 };
 use thumbs_proto::{ClientMsg, ToolSpec};
 
+mod tools;
 mod views;
 
 pub use views::View;
@@ -59,6 +60,15 @@ pub struct App {
     /// What the Tools list is filtered by, and the tool picked in it.
     tool_query: String,
     tool_pick: Option<String>,
+    /// Which tools the list shows: all, saved or mapped.
+    tool_filter: tools::Filter,
+    /// Groups opened or closed against their default.
+    tool_flip: std::collections::BTreeSet<String>,
+    /// Groups whose mapped operations are listed.
+    tool_ops_open: std::collections::BTreeSet<String>,
+    /// The args the Run field holds, and for which tool.
+    run_args: String,
+    run_for: Option<String>,
     /// The turn the Sessions waterfall shows; none for the whole session.
     turn_pick: Option<usize>,
 }
@@ -94,6 +104,11 @@ impl App {
             view: View::Ask,
             tool_query: String::new(),
             tool_pick: None,
+            tool_filter: tools::Filter::All,
+            tool_flip: Default::default(),
+            tool_ops_open: Default::default(),
+            run_args: String::new(),
+            run_for: None,
             turn_pick: None,
         }
     }
@@ -401,7 +416,12 @@ impl App {
             .frame(
                 egui::Frame::new()
                     .fill(views::WORKSHOP)
-                    .inner_margin(Margin::symmetric(14, 10)),
+                    .inner_margin(Margin {
+                        left: 12,
+                        right: 12,
+                        top: 18,
+                        bottom: 16,
+                    }),
             )
             .resizable(false)
             .exact_size(216.0)
@@ -409,9 +429,10 @@ impl App {
         match self.view {
             View::Ask => self.ask(ui),
             View::Tools | View::Sessions => {
+                let pad = if self.view == View::Tools { 0 } else { 20 };
                 let body = egui::Frame::new()
                     .fill(BONE)
-                    .inner_margin(Margin::symmetric(20, 0));
+                    .inner_margin(Margin::symmetric(pad, 0));
                 egui::CentralPanel::default_margins()
                     .frame(body)
                     .show(ui, |ui| {
@@ -996,14 +1017,83 @@ fn tool_ui(ui: &mut egui::Ui, n: usize, row: &ToolRow) {
         });
 }
 
+/// The serif the design sets titles in: New York or Georgia on a Mac,
+/// egui's own face where neither is installed.
+pub(crate) fn serif(size: f32) -> FontId {
+    FontId::new(size, egui::FontFamily::Name("serif".into()))
+}
+
+/// The Mac's own faces: SF for text, SF Mono for code, New York (or
+/// Georgia) for titles.  A face that isn't there falls back to egui's.
+fn mac_fonts(ctx: &egui::Context) {
+    use egui::{FontData, FontFamily};
+    use std::sync::Arc;
+    let mut fonts = egui::FontDefinitions::default();
+    let mut load = |name: &str, paths: &[&str]| -> bool {
+        for p in paths {
+            if let Ok(bytes) = std::fs::read(p) {
+                fonts
+                    .font_data
+                    .insert(name.into(), Arc::new(FontData::from_owned(bytes)));
+                return true;
+            }
+        }
+        false
+    };
+    let sans = load(
+        "sf",
+        &[
+            "/System/Library/Fonts/SFNS.ttf",
+            "/System/Library/Fonts/SFNSText.ttf",
+        ],
+    );
+    let mono = load(
+        "sf-mono",
+        &[
+            "/System/Library/Fonts/SFNSMono.ttf",
+            "/System/Library/Fonts/Menlo.ttc",
+        ],
+    );
+    let serif = load(
+        "serif",
+        &[
+            "/System/Library/Fonts/NewYork.ttf",
+            "/System/Library/Fonts/Supplemental/Georgia.ttf",
+        ],
+    );
+    let families = &mut fonts.families;
+    if sans {
+        families
+            .entry(FontFamily::Proportional)
+            .or_default()
+            .insert(0, "sf".into());
+    }
+    if mono {
+        families
+            .entry(FontFamily::Monospace)
+            .or_default()
+            .insert(0, "sf-mono".into());
+    }
+    let mut serif_list = families
+        .get(&FontFamily::Proportional)
+        .cloned()
+        .unwrap_or_default();
+    if serif {
+        serif_list.insert(0, "serif".into());
+    }
+    families.insert(FontFamily::Name("serif".into()), serif_list);
+    ctx.set_fonts(fonts);
+}
+
 /// The app's look, for anything that draws an [`App`] outside `eframe`.
 pub fn style(ctx: &egui::Context) {
+    mac_fonts(ctx);
     ctx.set_theme(egui::Theme::Light);
     ctx.all_styles_mut(|s| {
         s.text_styles
-            .insert(TextStyle::Body, FontId::proportional(15.0));
+            .insert(TextStyle::Body, FontId::proportional(14.0));
         s.text_styles
-            .insert(TextStyle::Button, FontId::proportional(14.0));
+            .insert(TextStyle::Button, FontId::proportional(13.0));
         s.text_styles
             .insert(TextStyle::Small, FontId::proportional(12.0));
         s.text_styles

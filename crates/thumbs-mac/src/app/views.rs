@@ -2,18 +2,17 @@
 //! the moment thumbs makes a tool.  All of it reads [`Chat`]; nothing here
 //! keeps state of its own beyond what the user picked.
 
-use std::collections::BTreeMap;
 use std::time::Duration;
 
 use eframe::egui::{
     self, Align, Align2, Color32, CornerRadius, FontId, Layout, Margin, RichText, ScrollArea,
     Sense, Stroke, TextFormat, text::LayoutJob,
 };
-use thumbs_proto::{ClientMsg, ToolSpec};
+use thumbs_proto::ClientMsg;
 
 use super::{
-    ACCENT, ASSISTANT_FILL, App, BONE, BORDER, CODE_FILL, CODE_TEXT, COPPER, ERR, MUTED, OK,
-    STRONG, TEXT, pill, seconds, short,
+    ACCENT, ASSISTANT_FILL, App, BONE, BORDER, CODE_TEXT, COPPER, ERR, MUTED, OK, STRONG, TEXT,
+    seconds, short,
 };
 use crate::state::Stage;
 use crate::timeline::{Span, SpanKind};
@@ -23,6 +22,54 @@ pub(crate) const WORKSHOP: Color32 = Color32::from_rgb(0x17, 0x1d, 0x1a);
 pub(crate) const RAISED: Color32 = Color32::from_rgb(0x22, 0x2b, 0x25);
 const SAGE: Color32 = Color32::from_rgb(0xa7, 0xc6, 0xa0);
 const DIM: Color32 = Color32::from_rgb(0x8a, 0x96, 0x8b);
+/// A place's name when it isn't the one open, and the counts beside it.
+const NAV: Color32 = Color32::from_rgb(0xc9, 0xd0, 0xc6);
+const FAINT: Color32 = Color32::from_rgb(0xa8, 0xb2, 0xa8);
+
+/// The mark: a copper wrench on a raised tile.
+fn mark(ui: &mut egui::Ui) {
+    let (r, _) = ui.allocate_exact_size(egui::vec2(28.0, 28.0), Sense::hover());
+    let p = ui.painter();
+    p.rect_filled(
+        r,
+        CornerRadius::same(8),
+        Color32::from_rgb(0x2e, 0x38, 0x30),
+    );
+    let s = r.width() / 24.0;
+    let at = |x: f32, y: f32| r.min + egui::vec2(x * s, y * s);
+    let stroke = Stroke::new(2.6 * s, COPPER);
+    p.line_segment([at(7.5, 16.5), at(12.8, 11.2)], stroke);
+    p.circle_stroke(at(15.0, 9.0), 2.6 * s, Stroke::new(2.2 * s, COPPER));
+}
+
+/// Each place's line icon, 16 px, in `color`.
+fn icon(p: &egui::Painter, view: View, c: egui::Pos2, color: Color32) {
+    let s = 16.0 / 24.0;
+    let at = |x: f32, y: f32| c + egui::vec2((x - 12.0) * s, (y - 12.0) * s);
+    let stroke = Stroke::new(1.6, color);
+    match view {
+        View::Ask => {
+            let pts = vec![
+                at(4.0, 5.0),
+                at(20.0, 5.0),
+                at(20.0, 16.0),
+                at(9.0, 16.0),
+                at(4.0, 20.0),
+                at(4.0, 5.0),
+            ];
+            p.add(egui::Shape::line(pts, stroke));
+        }
+        View::Tools => {
+            p.line_segment([at(5.0, 19.0), at(11.5, 12.5)], stroke);
+            p.circle_stroke(at(15.0, 9.0), 4.0 * s * 1.2, stroke);
+        }
+        View::Sessions => {
+            p.line_segment([at(4.0, 6.0), at(14.0, 6.0)], stroke);
+            p.line_segment([at(4.0, 12.0), at(20.0, 12.0)], stroke);
+            p.line_segment([at(4.0, 18.0), at(11.0, 18.0)], stroke);
+        }
+    }
+}
 
 /// Where the window is.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
@@ -50,83 +97,130 @@ fn track_index(stage: Stage) -> usize {
 impl App {
     /// The dark rail: the wordmark, the three places and the node.
     pub(super) fn sidebar(&mut self, ui: &mut egui::Ui) {
-        ui.add_space(14.0);
-        ui.label(
-            RichText::new("thumbs")
-                .size(26.0)
-                .strong()
-                .color(BONE)
-                .family(egui::FontFamily::Proportional),
-        );
-        ui.label(RichText::new("connect everything").small().color(DIM));
+        // The mark and the wordmark.
+        ui.horizontal(|ui| {
+            ui.add_space(8.0);
+            mark(ui);
+            ui.add_space(2.0);
+            ui.label(RichText::new("thumbs").font(super::serif(22.0)).color(BONE));
+        });
         ui.add_space(22.0);
-        let saved = self.chat.tools.iter().filter(|t| t.source == "lua").count();
+        let saved = self
+            .chat
+            .tools
+            .iter()
+            .filter(|t| super::tools::is_saved(t))
+            .count();
+        let sessions = {
+            let open = &self.chat.session;
+            let listed = self.chat.sessions.iter().any(|s| &s.id == open);
+            self.chat.sessions.len() + usize::from(!open.is_empty() && !listed)
+        };
+        let tools = self.chat.tools.len();
         let places = [
             (View::Ask, "Ask", String::new()),
             (
                 View::Tools,
                 "Tools",
-                if saved > 0 {
-                    saved.to_string()
-                } else {
-                    String::new()
+                match (tools, saved) {
+                    (0, _) => String::new(),
+                    _ => tools.to_string(),
                 },
             ),
-            (View::Sessions, "Sessions", {
-                let open = &self.chat.session;
-                let listed = self.chat.sessions.iter().any(|s| &s.id == open);
-                let extra = usize::from(!open.is_empty() && !listed);
-                (self.chat.sessions.len() + extra).to_string()
-            }),
+            (View::Sessions, "Sessions", sessions.to_string()),
         ];
+        ui.spacing_mut().item_spacing.y = 2.0;
         for (view, name, count) in places {
             let on = self.view == view;
-            let fill = if on { RAISED } else { WORKSHOP };
-            let r = egui::Frame::new()
-                .fill(fill)
-                .corner_radius(CornerRadius::same(10))
-                .inner_margin(Margin::symmetric(12, 9))
-                .show(ui, |ui| {
-                    ui.set_width(ui.available_width());
-                    ui.horizontal(|ui| {
-                        let color = if on { BONE } else { DIM };
-                        ui.label(RichText::new(name).size(15.0).color(color));
-                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                            ui.label(RichText::new(count).small().color(DIM));
-                        });
-                    });
-                })
-                .response
-                .interact(Sense::click());
+            let w = ui.available_width();
+            let (r, resp) = ui.allocate_exact_size(egui::vec2(w, 36.0), Sense::click());
+            let p = ui.painter();
             if on {
-                let bar = egui::Rect::from_center_size(
-                    egui::pos2(r.rect.left() + 1.5, r.rect.center().y),
+                p.rect_filled(r, CornerRadius::same(8), RAISED);
+                let bar = egui::Rect::from_min_size(
+                    egui::pos2(r.left(), r.center().y - 8.0),
                     egui::vec2(3.0, 16.0),
                 );
-                ui.painter().rect_filled(bar, CornerRadius::same(2), COPPER);
+                p.rect_filled(bar, CornerRadius::same(2), COPPER);
+            } else if resp.hovered() {
+                p.rect_filled(
+                    r,
+                    CornerRadius::same(8),
+                    Color32::from_rgb(0x1d, 0x24, 0x20),
+                );
             }
-            if r.clicked() {
+            let color = if on { BONE } else { NAV };
+            icon(p, view, egui::pos2(r.left() + 20.0, r.center().y), color);
+            p.text(
+                egui::pos2(r.left() + 38.0, r.center().y),
+                Align2::LEFT_CENTER,
+                name,
+                FontId::proportional(13.0),
+                color,
+            );
+            p.text(
+                egui::pos2(r.right() - 12.0, r.center().y),
+                Align2::RIGHT_CENTER,
+                count,
+                FontId::proportional(12.0),
+                FAINT,
+            );
+            if resp.clicked() {
                 self.go(view);
             }
-            ui.add_space(4.0);
         }
+        // Where the node is, how it's connected, and the model.
         ui.with_layout(Layout::bottom_up(Align::Min), |ui| {
-            ui.add_space(12.0);
-            if !self.chat.endpoint.is_empty() {
-                ui.label(RichText::new(&self.chat.endpoint).small().color(DIM));
-            }
+            ui.spacing_mut().item_spacing.y = 4.0;
+            let model = if self.chat.model.is_empty() {
+                "no model yet".to_string()
+            } else {
+                self.chat.model.clone()
+            };
             ui.horizontal(|ui| {
-                let color = if self.chat.connected { SAGE } else { ERR };
-                let (rect, dot) = ui.allocate_exact_size(egui::vec2(10.0, 10.0), Sense::hover());
-                ui.painter().circle_filled(rect.center(), 4.0, color);
-                dot.on_hover_text(format!("{} ({})", self.status, self.url));
-                let model = if self.chat.model.is_empty() {
-                    "no model yet".to_string()
-                } else {
-                    self.chat.model.clone()
-                };
-                ui.label(RichText::new(model).small().monospace().color(BONE));
+                ui.add_space(28.0);
+                ui.label(
+                    RichText::new(model)
+                        .font(FontId::monospace(11.0))
+                        .color(FAINT),
+                );
             });
+            ui.horizontal(|ui| {
+                ui.add_space(28.0);
+                let state = if self.chat.connected {
+                    "connected"
+                } else {
+                    "connecting…"
+                };
+                ui.label(RichText::new(state).size(12.0).color(FAINT));
+            });
+            let (r, dot) =
+                ui.allocate_exact_size(egui::vec2(ui.available_width(), 18.0), Sense::hover());
+            let color = if self.chat.connected { SAGE } else { ERR };
+            let c = egui::pos2(r.left() + 16.0, r.center().y);
+            let p = ui.painter();
+            p.circle_filled(c, 7.0, color.gamma_multiply(0.18));
+            p.circle_filled(c, 4.0, color);
+            let local = super::super::launch::host_port(&self.url)
+                .is_some_and(|h| h.starts_with("127.0.0.1") || h.starts_with("localhost"));
+            p.text(
+                egui::pos2(r.left() + 28.0, r.center().y),
+                Align2::LEFT_CENTER,
+                if local {
+                    "Node on this Mac"
+                } else {
+                    "Remote node"
+                },
+                FontId::proportional(12.0),
+                BONE,
+            );
+            dot.on_hover_text(format!("{} ({})", self.status, self.url));
+            let line = ui.available_rect_before_wrap().bottom();
+            ui.painter().hline(
+                ui.max_rect().x_range(),
+                line - 8.0,
+                Stroke::new(1.0, Color32::from_rgb(0x2e, 0x38, 0x30)),
+            );
         });
     }
 
@@ -139,228 +233,6 @@ impl App {
             self.conn.send(ClientMsg::Sessions);
         }
         self.view = view;
-    }
-
-    /// Every tool the node has, by connection, and the picked one in full:
-    /// what it does, what it takes, where it reaches, how it has run and
-    /// the source it runs.
-    pub(super) fn tools_view(&mut self, ui: &mut egui::Ui) {
-        let width = ui.available_width();
-        let list_w = (width * 0.34).clamp(260.0, 380.0);
-        ui.horizontal_top(|ui| {
-            ui.allocate_ui_with_layout(
-                egui::vec2(list_w, ui.available_height()),
-                Layout::top_down(Align::Min),
-                |ui| self.tool_list(ui),
-            );
-            ui.add_space(14.0);
-            ui.allocate_ui_with_layout(
-                egui::vec2(ui.available_width(), ui.available_height()),
-                Layout::top_down(Align::Min),
-                |ui| self.tool_detail(ui),
-            );
-        });
-    }
-
-    fn tool_list(&mut self, ui: &mut egui::Ui) {
-        ui.add_space(14.0);
-        ui.label(RichText::new("Tools").size(22.0).strong().color(STRONG));
-        ui.add_space(6.0);
-        ui.add(
-            egui::TextEdit::singleline(&mut self.tool_query)
-                .hint_text("Search tools")
-                .desired_width(f32::INFINITY),
-        );
-        ui.add_space(8.0);
-        let query = self.tool_query.trim().to_lowercase();
-        let mut groups: BTreeMap<String, Vec<&ToolSpec>> = BTreeMap::new();
-        for t in &self.chat.tools {
-            if !query.is_empty()
-                && !t.name.to_lowercase().contains(&query)
-                && !t.description.to_lowercase().contains(&query)
-            {
-                continue;
-            }
-            let group = match (&t.chest, t.source.as_str()) {
-                (Some(c), "lua" | "api") => c.clone(),
-                _ => "built in".to_string(),
-            };
-            groups.entry(group).or_default().push(t);
-        }
-        let mut picked = None;
-        ScrollArea::vertical()
-            .id_salt("tool_list")
-            .auto_shrink([false, false])
-            .show(ui, |ui| {
-                if self.chat.tools.is_empty() {
-                    ui.label(RichText::new("Asking the node for its tools…").color(MUTED));
-                }
-                // Connections first, the node's own tools last.
-                let mut names: Vec<&String> = groups.keys().collect();
-                names.sort_by_key(|n| (n.as_str() == "built in", n.as_str()));
-                for name in names {
-                    let tools = &groups[name];
-                    let saved: Vec<&&ToolSpec> =
-                        tools.iter().filter(|t| t.source == "lua").collect();
-                    let ops: Vec<&&ToolSpec> = tools.iter().filter(|t| t.source != "lua").collect();
-                    let head = format!("{name}  ·  {}", tools.len());
-                    egui::CollapsingHeader::new(RichText::new(head).strong().color(TEXT))
-                        .id_salt(("group", name))
-                        .default_open(!saved.is_empty() || !query.is_empty())
-                        .show(ui, |ui| {
-                            for t in &saved {
-                                if tool_row(ui, t, true, self.tool_pick.as_deref()) {
-                                    picked = Some(t.name.clone());
-                                }
-                            }
-                            if ops.is_empty() {
-                                return;
-                            }
-                            let label = if name == "built in" {
-                                format!("{} tools", ops.len())
-                            } else {
-                                format!("{} operations", ops.len())
-                            };
-                            egui::CollapsingHeader::new(RichText::new(label).color(MUTED))
-                                .id_salt(("ops", name))
-                                .default_open(!query.is_empty() || saved.is_empty())
-                                .show(ui, |ui| {
-                                    for t in ops.iter().take(400) {
-                                        if tool_row(ui, t, false, self.tool_pick.as_deref()) {
-                                            picked = Some(t.name.clone());
-                                        }
-                                    }
-                                    if ops.len() > 400 {
-                                        ui.label(
-                                            RichText::new(format!(
-                                                "{} more: search to narrow",
-                                                ops.len() - 400
-                                            ))
-                                            .small()
-                                            .color(MUTED),
-                                        );
-                                    }
-                                });
-                        });
-                }
-            });
-        if let Some(name) = picked {
-            self.pick_tool(name);
-        }
-    }
-
-    /// Picks a tool and asks the node for its source, once.
-    pub(super) fn pick_tool(&mut self, name: String) {
-        if !self.chat.sources.contains_key(&name) {
-            self.conn.send(ClientMsg::ToolSource { name: name.clone() });
-        }
-        self.tool_pick = Some(name);
-    }
-
-    fn tool_detail(&mut self, ui: &mut egui::Ui) {
-        let Some(name) = self.tool_pick.clone() else {
-            ui.add_space(80.0);
-            ui.vertical_centered(|ui| {
-                ui.label(
-                    RichText::new("Pick a tool to see what it does and the code it runs.")
-                        .color(MUTED),
-                );
-            });
-            return;
-        };
-        let Some(spec) = self.chat.tool(&name).cloned() else {
-            ui.label(RichText::new(format!("{name} is gone from the node.")).color(MUTED));
-            return;
-        };
-        let stats = self
-            .chat
-            .timeline
-            .tool_stats(None)
-            .into_iter()
-            .find(|s| s.name == name);
-        let mut use_it = false;
-        ScrollArea::vertical()
-            .id_salt("tool_detail")
-            .auto_shrink([false, false])
-            .show(ui, |ui| {
-                ui.add_space(14.0);
-                card(ui, |ui| {
-                    ui.horizontal(|ui| {
-                        let kind = match spec.source.as_str() {
-                            "lua" => "TOOL",
-                            "api" => "OPERATION",
-                            _ => "BUILT IN",
-                        };
-                        ui.label(RichText::new(kind).small().strong().color(ACCENT));
-                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                            let b =
-                                egui::Button::new(RichText::new("Use in Ask").color(TEXT).strong())
-                                    .fill(COPPER)
-                                    .corner_radius(CornerRadius::same(16));
-                            use_it = ui.add(b).clicked();
-                            pill(ui, &format!("v{}", spec.version), TEXT, BONE);
-                        });
-                    });
-                    ui.label(
-                        RichText::new(title_of(&spec))
-                            .size(22.0)
-                            .strong()
-                            .color(STRONG),
-                    );
-                    ui.label(RichText::new(&spec.name).monospace().color(MUTED));
-                    ui.add_space(6.0);
-                    ui.label(RichText::new(&spec.description).color(TEXT));
-                    ui.add_space(10.0);
-                    egui::Grid::new("tool_facts")
-                        .num_columns(2)
-                        .spacing([16.0, 6.0])
-                        .show(ui, |ui| {
-                            fact(ui, "TAKES", inputs_of(&spec));
-                            fact(
-                                ui,
-                                "REACHES",
-                                if spec.domains.is_empty() {
-                                    "nothing outside the node".into()
-                                } else {
-                                    spec.domains.join(", ")
-                                },
-                            );
-                            let runs = match &stats {
-                                Some(s) => format!(
-                                    "{} {} this session · median {} · {} in all{}",
-                                    s.calls,
-                                    if s.calls == 1 { "call" } else { "calls" },
-                                    seconds(s.median_ms),
-                                    seconds(s.total_ms),
-                                    if s.errors > 0 {
-                                        format!(" · {} failed", s.errors)
-                                    } else {
-                                        String::new()
-                                    }
-                                ),
-                                None => "not run this session".into(),
-                            };
-                            fact(ui, "RUNS", runs);
-                        });
-                });
-                ui.add_space(12.0);
-                match self.chat.sources.get(&name) {
-                    None => {
-                        ui.label(RichText::new("Asking the node for its source…").color(MUTED));
-                    }
-                    Some((_, None)) => {
-                        ui.label(
-                            RichText::new("Built into the node: there's no script to show.")
-                                .color(MUTED),
-                        );
-                    }
-                    Some((lang, Some(src))) => source_panel(ui, lang, src),
-                }
-            });
-        if use_it {
-            self.input = format!("Use {name} to ");
-            self.view = View::Ask;
-        }
     }
 
     /// Every session the node has and, for the one open, how long things
@@ -886,109 +758,6 @@ fn card(ui: &mut egui::Ui, add: impl FnOnce(&mut egui::Ui)) {
         .show(ui, |ui| {
             ui.set_width(ui.available_width());
             add(ui)
-        });
-}
-
-fn fact(ui: &mut egui::Ui, head: &str, text: String) {
-    ui.label(RichText::new(head).small().strong().color(MUTED));
-    ui.label(RichText::new(text).color(TEXT));
-    ui.end_row();
-}
-
-/// One row in the tool list; true when clicked.
-fn tool_row(ui: &mut egui::Ui, t: &ToolSpec, saved: bool, picked: Option<&str>) -> bool {
-    let on = picked == Some(t.name.as_str());
-    let short_name = match &t.chest {
-        Some(c) => t.name.strip_prefix(&format!("{c}_")).unwrap_or(&t.name),
-        None => &t.name,
-    };
-    let r = ui
-        .horizontal(|ui| {
-            if saved {
-                let (rect, _) = ui.allocate_exact_size(egui::vec2(8.0, 8.0), Sense::hover());
-                ui.painter().circle_filled(rect.center(), 3.5, COPPER);
-            }
-            let text = RichText::new(short_name).color(if saved { TEXT } else { MUTED });
-            ui.selectable_label(on, text)
-        })
-        .inner;
-    let clicked = r.clicked();
-    r.on_hover_text(&t.description);
-    clicked
-}
-
-fn title_of(spec: &ToolSpec) -> String {
-    let short = match &spec.chest {
-        Some(c) => spec
-            .name
-            .strip_prefix(&format!("{c}_"))
-            .unwrap_or(&spec.name),
-        None => &spec.name,
-    };
-    let t = short.replace('_', " ");
-    let mut c = t.chars();
-    match c.next() {
-        Some(f) => f.to_uppercase().chain(c).collect(),
-        None => t,
-    }
-}
-
-fn inputs_of(spec: &ToolSpec) -> String {
-    let required: Vec<&str> = spec.input_schema["required"]
-        .as_array()
-        .map(|r| r.iter().filter_map(|v| v.as_str()).collect())
-        .unwrap_or_default();
-    let names: Vec<String> = spec.input_schema["properties"]
-        .as_object()
-        .map(|p| {
-            p.iter()
-                .map(|(k, v)| {
-                    let ty = v["type"].as_str().unwrap_or("any");
-                    let opt = if required.contains(&k.as_str()) {
-                        ""
-                    } else {
-                        "?"
-                    };
-                    format!("{k}{opt}: {ty}")
-                })
-                .collect()
-        })
-        .unwrap_or_default();
-    if names.is_empty() {
-        "nothing".into()
-    } else {
-        names.join(", ")
-    }
-}
-
-/// A tool's source in the dark, Lua coloured.
-fn source_panel(ui: &mut egui::Ui, lang: &str, src: &str) {
-    egui::Frame::new()
-        .fill(CODE_FILL)
-        .corner_radius(CornerRadius::same(14))
-        .inner_margin(Margin::same(16))
-        .show(ui, |ui| {
-            ui.set_width(ui.available_width());
-            ui.horizontal(|ui| {
-                ui.label(RichText::new("SOURCE").small().strong().color(DIM));
-                ui.label(RichText::new(lang).small().color(DIM));
-                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                    ui.label(
-                        RichText::new(format!("{} lines", src.lines().count()))
-                            .small()
-                            .color(DIM),
-                    );
-                });
-            });
-            ui.add_space(6.0);
-            let job = if lang == "lua" {
-                lua_job(src)
-            } else {
-                let mut j = LayoutJob::default();
-                j.append(src, 0.0, code_format(CODE_TEXT));
-                j
-            };
-            ui.add(egui::Label::new(job).selectable(true));
         });
 }
 
