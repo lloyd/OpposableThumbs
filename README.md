@@ -272,6 +272,14 @@ client_id = "Ov23li..."          # a GitHub OAuth app with device flow enabled
 scope = "repo read:org"
 ```
 
+With no OAuth app, a token you already have works too: give the host a sign-in that only says how to send it, and put the token in the vault yourself.  On macOS, `security add-generic-password -s thumbs:github -a token -w` asks for it without it landing in your shell history.  The harness sends it on each request and never runs the device flow:
+
+```toml
+[sign_in."api.github.com".send]
+header = "Authorization"
+prefix = "Bearer "
+```
+
 Each step a client should show as it happens is a `status` step: "Building a connector for github", "Mapping 1288 operations from api.github.com", "Signed in to github", "Saved github_open_pulls".  The Mac app shows them as lines of their own, the code in a card, and a run of tool registrations or requests as one line.  `demo/connect.txt` is the prompt for a session that does all of this on its own; start it with a start list, so a thousand tools stay out of the prompt and are reached with `tool_search`:
 
 ```toml
