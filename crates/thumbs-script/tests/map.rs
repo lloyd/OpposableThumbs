@@ -9,7 +9,7 @@ use async_trait::async_trait;
 use serde_json::{Value as Json, json};
 use thumbs_core::{Host, Tool, ToolCx, ToolResult};
 use thumbs_proto::{EventKind, Seq, SessionId, SessionInfo, ToolSource, ToolSpec};
-use thumbs_script::auth::MemVault;
+use thumbs_script::auth::{MemVault, Vault};
 use thumbs_script::capture::Store;
 use thumbs_script::connect::{HttpRequest, HttpResponse, Net};
 use thumbs_script::learn::{Learn, tools};
@@ -466,4 +466,53 @@ return {recent_commits = commits, open_pulls = #got[2], open_issues = #got[3]}
     for e in events.iter().filter(|e| e.contains("\"status\"")) {
         eprintln!("{e}");
     }
+}
+
+#[tokio::test]
+async fn a_token_already_in_the_vault_signs_in_without_the_device_flow() {
+    let dir = tempfile::tempdir().unwrap();
+    let net = Arc::new(FakeGitHub::default());
+    let vault = Arc::new(MemVault::default());
+    // What `security add-generic-password -s thumbs:github -a token` gives the keychain.
+    vault.set("github", "token", TOKEN).unwrap();
+    let learn = Learn {
+        adapters: Adapters::default(),
+        dir: dir.path().join("adapters"),
+        captures: Arc::new(Store::new(dir.path().join("captures"))),
+        vault,
+        net: net.clone(),
+        sign_in: [(
+            "api.github.com".to_string(),
+            r#"{send = {header = "Authorization", prefix = "Bearer "}}"#.to_string(),
+        )]
+        .into(),
+    };
+    let all = tools(Arc::new(learn));
+    let host = Arc::new(Rec::default());
+    let r = call(
+        &all,
+        &host,
+        "adapter_map",
+        json!({"name": "github", "spec_url": SPEC}),
+    )
+    .await;
+    assert!(r.ok, "{}", r.content);
+    let r = call(
+        &all,
+        &host,
+        "adapter_test",
+        json!({"adapter": "github", "source": OPEN_PULLS, "live": true}),
+    )
+    .await;
+    assert!(r.ok && r.content.contains("lantern#7"), "{}", r.content);
+    assert!(
+        !net.sent
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|r| r.url.contains("login/device")),
+        "it ran the device flow"
+    );
+    let shown = host.events.lock().unwrap().join("\n");
+    assert!(!shown.contains(TOKEN), "the token leaked:\n{shown}");
 }
