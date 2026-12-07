@@ -105,7 +105,7 @@ impl AdapterMap {
                 "adapter_map needs a name (letters, digits, _) and an https spec_url".into(),
             );
         }
-        status(cx, &format!("Reading {name}'s API description"));
+        status(cx, &format!("Building a connector for {name}"));
         let resp = self
             .0
             .net
@@ -214,7 +214,7 @@ impl Tool for AdapterOps {
         )
     }
 
-    async fn call(&self, _cx: ToolCx, input: Json) -> ToolResult {
+    async fn call(&self, cx: ToolCx, input: Json) -> ToolResult {
         let name = input["adapter"].as_str().unwrap_or("");
         let Some(a) = self.0.adapters.get(name) else {
             return ToolResult::err(format!(
@@ -223,6 +223,7 @@ impl Tool for AdapterOps {
             ));
         };
         let query = input["query"].as_str().unwrap_or("");
+        status(&cx, &format!("Looking through {name} for {query}"));
         let limit = input["limit"]
             .as_u64()
             .map_or(SHOW, |n| n.clamp(1, 50) as usize);

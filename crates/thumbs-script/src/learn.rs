@@ -431,6 +431,10 @@ impl Tool for AdapterTest {
         };
         let src = a.with_ops(&src);
         let live = input["live"].as_bool().unwrap_or(false);
+        if live {
+            let what = input["tool"].as_str().unwrap_or("a new tool");
+            crate::map::status(&cx, &format!("Trying {what} on {name}"));
+        }
         let mut c: Connect = if live {
             a.connect.clone()
         } else {
@@ -456,6 +460,18 @@ impl Tool for AdapterTest {
         .await;
         let steps = lines.lock().unwrap().join("\n");
         let mode = if live { "live" } else { "on fixtures" };
+        if live {
+            let n = lines
+                .lock()
+                .unwrap()
+                .iter()
+                .filter(|l| l.starts_with("http: "))
+                .count();
+            match &r {
+                Ok(_) => crate::map::status(&cx, &format!("It works: {n} calls to {name}")),
+                Err(_) => crate::map::status(&cx, "That didn't work; fixing it"),
+            }
+        }
         match r {
             Ok(r) => {
                 let value = serde_json::to_string_pretty(&r.value).unwrap_or_default();

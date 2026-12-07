@@ -245,6 +245,29 @@ The placeholders are filled from the vault, escaped for the body's type, and onl
 
 Operations and saved tools are registry tools named `<adapter>_<name>`, with the manifest's hosts as their domains, so `tool_search` finds them like any other.  `run {connection, source, args}` runs a script the model writes against any loaded adapter, and `tools.put` with the source `{"type": "script", "adapter": "demo", "source": "..."}` saves one as a tool.  Each request, store write and log line is a `script.step` event under the call, with bodies in blobs, and the last step says what the run used.  `thumbs tools` lists them all.
 
+### Connecting a site with a published API
+
+A site that publishes an OpenAPI description needs no capture.  `adapter_map {name, spec_url}` reads the description and writes `~/.thumbs/adapters/<name>/adapter.lua` with one operation per method and path, every one a registry tool: GitHub's is 1,288 tools, a 356 KB manifest Lantern loads in about 10 ms.  Mapping again keeps the tools saved on top.  `adapter_ops {adapter, query}` searches a connection's operations, `adapter_test {adapter, source, live}` runs a script against them, where `ops.pulls_list{owner = "lloyd", repo = "lantern"}` calls an operation, and `tool_save {adapter, name, description, input, source}` keeps a script as `<adapter>_<name>`, the tier a model writes on top of the operations, in the same Lua.  Operations that need no account, such as public data, work before anyone signs in.
+
+`sign_in {connection}` signs in with the device flow: the harness asks the site for a code, every client shows it as a `sign_in` step, the user approves it in their own browser, and the token goes to the vault and is sent on each request to the connection's hosts, never shown to a script, a trace or the model (rule 28).  How a host signs in is node config, since the OAuth app is the user's, not the tree's:
+
+```toml
+[sign_in."api.github.com".device]
+code_url = "https://github.com/login/device/code"
+token_url = "https://github.com/login/oauth/access_token"
+client_id = "Ov23li..."          # a GitHub OAuth app with device flow enabled
+scope = "repo read:org"
+```
+
+Each step a client should show as it happens is a `status` step: "Building a connector for github", "Mapping 1288 operations from api.github.com", "Signed in to github", "Saved github_open_pulls".  The Mac app shows them as lines of their own, the code in a card, and a run of tool registrations or requests as one line.  `demo/connect.txt` is the prompt for a session that does all of this on its own; start it with a start list, so a thousand tools stay out of the prompt and are reached with `tool_search`:
+
+```toml
+[profiles.connect]
+system_prompt_file = "~/dev/anthdemo/OpposableThumbs/demo/connect.txt"
+[profiles.connect.tools]
+start = ["adapter_map", "adapter_ops", "adapter_test", "tool_save", "sign_in"]
+```
+
 ### Teaching it a site
 
 `extension/` is a Chrome extension that shows a node a site's API.  Load it unpacked (`chrome://extensions`, developer mode, "Load unpacked"), open the site, and press Start in its popup with a capture name and the node's address (`http://127.0.0.1:7878` by default).  Then sign in fresh and use the site as usual.  It attaches Chrome's debugger to that tab alone, so Chrome shows a bar saying so, and closing the bar ends the capture.
