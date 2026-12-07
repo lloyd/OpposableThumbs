@@ -160,7 +160,14 @@ pub fn resolve(
         Some(_) => bail!("profiles must be a table of tables, like [profiles.sonnet]"),
         None => Table::new(),
     };
-    if let Some(name) = &cf.profile {
+    // `profile = "NAME"` at the top is the one a node uses when no flag
+    // names one, so the Mac app's node starts with it too.
+    let default = match table.remove("profile") {
+        Some(Value::String(s)) => Some(s),
+        Some(_) => bail!("profile must be the name of a [profiles.NAME] table"),
+        None => None,
+    };
+    if let Some(name) = cf.profile.as_ref().or(default.as_ref()) {
         let Some(Value::Table(p)) = profiles.get(name) else {
             let have: Vec<&str> = profiles.keys().map(String::as_str).collect();
             bail!(
@@ -377,6 +384,16 @@ start = "pi"
         assert_eq!(pi.session.tools.start, ToolStart::Mode(StartMode::All));
         let err = settings(CONFIG, Some("nope"), ModelFlags::default()).unwrap_err();
         assert!(err.to_string().contains("big, pi"), "{err}");
+    }
+
+    #[test]
+    fn the_file_can_name_the_profile_a_flag_overrides() {
+        let file = format!("profile = \"big\"\n{CONFIG}");
+        let s = settings(&file, None, ModelFlags::default()).unwrap();
+        assert_eq!(s.session.model.model, "big");
+        let pi = settings(&file, Some("pi"), ModelFlags::default()).unwrap();
+        assert_eq!(pi.session.model.model, "local");
+        assert_eq!(pi.preset, Some(Preset::Pi));
     }
 
     #[test]
