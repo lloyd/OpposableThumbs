@@ -102,7 +102,11 @@ impl App {
             ui.add_space(8.0);
             mark(ui);
             ui.add_space(2.0);
-            ui.label(RichText::new("thumbs").font(super::serif(22.0)).color(BONE));
+            ui.label(
+                RichText::new("thumbs")
+                    .font(super::serif(ui, 22.0))
+                    .color(BONE),
+            );
         });
         ui.add_space(22.0);
         let saved = self

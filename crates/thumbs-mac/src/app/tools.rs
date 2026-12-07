@@ -279,7 +279,11 @@ impl App {
         let Some(name) = self.tool_pick.clone() else {
             ui.add_space(120.0);
             ui.vertical_centered(|ui| {
-                ui.label(RichText::new("Pick a tool").font(serif(26.0)).color(TEXT));
+                ui.label(
+                    RichText::new("Pick a tool")
+                        .font(serif(ui, 26.0))
+                        .color(TEXT),
+                );
                 ui.label(
                     RichText::new("See what it does, how long it takes and the code it runs.")
                         .color(MUTED),
@@ -339,7 +343,11 @@ impl App {
                     });
                 });
                 ui.add_space(2.0);
-                ui.label(RichText::new(title_of(&spec)).font(serif(30.0)).color(TEXT));
+                ui.label(
+                    RichText::new(title_of(&spec))
+                        .font(serif(ui, 30.0))
+                        .color(TEXT),
+                );
                 ui.label(
                     RichText::new(&spec.name)
                         .font(FontId::monospace(12.0))
@@ -434,21 +442,26 @@ impl App {
                     self.run_for = Some(name.clone());
                     self.run_args = example_args(&spec);
                 }
-                ui.horizontal(|ui| {
-                    ui.label(RichText::new("Args").size(12.0).color(MUTED));
-                    let w = (ui.available_width() - 110.0).max(120.0);
-                    ui.add_sized(
-                        [w, 36.0],
-                        egui::TextEdit::singleline(&mut self.run_args)
-                            .font(FontId::monospace(12.0))
-                            .margin(Margin::symmetric(12, 9)),
-                    );
-                    let b = egui::Button::new(RichText::new("▶  Run").size(13.0).color(TEXT))
-                        .fill(COPPER)
-                        .corner_radius(CornerRadius::same(255))
-                        .min_size(egui::vec2(88.0, 36.0));
-                    run = ui.add(b).clicked();
-                });
+                let w = ui.available_width();
+                ui.allocate_ui_with_layout(
+                    egui::vec2(w, 40.0),
+                    Layout::left_to_right(Align::Center),
+                    |ui| {
+                        ui.label(RichText::new("Args").size(12.0).color(MUTED));
+                        let w = (ui.available_width() - 110.0).max(120.0);
+                        ui.add_sized(
+                            [w, 36.0],
+                            egui::TextEdit::singleline(&mut self.run_args)
+                                .font(FontId::monospace(12.0))
+                                .margin(Margin::symmetric(12, 9)),
+                        );
+                        let b = egui::Button::new(RichText::new("▶  Run").size(13.0).color(TEXT))
+                            .fill(COPPER)
+                            .corner_radius(CornerRadius::same(255))
+                            .min_size(egui::vec2(88.0, 36.0));
+                        run = ui.add(b).clicked();
+                    },
+                );
             });
         if run {
             let text = format!(
@@ -838,7 +851,7 @@ fn ops_head(ui: &mut egui::Ui, n: usize, open: bool) -> bool {
     p.text(
         egui::pos2(r.left() + 40.0, y),
         egui::Align2::LEFT_CENTER,
-        format!("{n} operations"),
+        format!("{n} {}", if n == 1 { "operation" } else { "operations" }),
         FontId::proportional(12.0),
         color,
     );
