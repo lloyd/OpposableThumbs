@@ -102,6 +102,9 @@ pub struct Chat {
     pub offset: i64,
     /// A secret the harness is waiting on, shown as a sheet until answered.
     pub secret: Option<SecretPrompt>,
+    /// A researcher is out working for this session: its turn may have
+    /// ended, but the work hasn't, until the researcher reports back.
+    pub researching: bool,
 }
 
 /// What the sheet for a `secret.asked` shows.
@@ -137,6 +140,11 @@ impl Chat {
     }
 
     /// Prompt tokens served from cache, as a whole percentage of prompt tokens.
+    /// Working on the user's behalf: a turn under way, or a researcher out.
+    pub fn busy(&self) -> bool {
+        self.working || self.researching
+    }
+
     pub fn cache_pct(&self) -> Option<u64> {
         (self.tokens_in > 0).then(|| self.cached * 100 / self.tokens_in)
     }
@@ -258,6 +266,9 @@ impl Chat {
                 ..
             } => {
                 self.finish_streaming();
+                if tool == "adapter_research" {
+                    self.researching = true;
+                }
                 self.items.push(Item::Tool(ToolRow {
                     call_id,
                     tool,
@@ -273,6 +284,9 @@ impl Chat {
                 preview,
                 ..
             } => {
+                if tool == "adapter_research" && !ok {
+                    self.researching = false;
+                }
                 let result = ToolResult { ok, ms, preview };
                 let row = self.items.iter_mut().rev().find_map(|i| match i {
                     Item::Tool(r) if r.call_id == call_id => Some(r),
@@ -331,6 +345,9 @@ impl Chat {
                 self.items.push(Item::User { text, tag, at })
             }
             EventKind::InboxReceived { from, text, urgent } => {
+                if from.starts_with("agent:research_") {
+                    self.researching = false;
+                }
                 self.items.push(Item::Inbox { from, text, urgent })
             }
             EventKind::JobStarted { job, tool } => self.note(format!("job {job} started ({tool})")),
@@ -503,7 +520,7 @@ impl Chat {
     /// The stage of the turn under way, with the newest status line as its
     /// detail.  Nothing once the turn is over: the answer speaks for itself.
     pub fn stage(&self) -> Option<(Stage, Option<String>)> {
-        if !self.working {
+        if !self.busy() {
             return None;
         }
         let start = self
@@ -1110,5 +1127,44 @@ mod tests {
             },
         ));
         assert_eq!(c.stage(), None, "the answer speaks for itself");
+    }
+
+    #[test]
+    fn a_researcher_out_keeps_the_headline_after_the_turn_ends() {
+        let mut c = Chat::new("main");
+        let ended = || EventKind::TurnEnded {
+            reason: "done".into(),
+            ms: 9,
+            steps: 1,
+            tokens_in: 0,
+            tokens_out: 0,
+            cached: 0,
+        };
+        c.apply(ev(1, EventKind::TurnStarted {}));
+        c.apply(called(2, "adapter_research"));
+        c.apply(ev(3, ended()));
+        assert!(!c.working && c.busy());
+        c.apply(step(
+            4,
+            "status",
+            "No public API; reading an open source client",
+        ));
+        assert_eq!(
+            c.stage(),
+            Some((
+                Stage::Making,
+                Some("No public API; reading an open source client".into())
+            ))
+        );
+        c.apply(ev(
+            5,
+            EventKind::InboxReceived {
+                from: "agent:research_club".into(),
+                text: "club_next_game works".into(),
+                urgent: false,
+            },
+        ));
+        assert!(!c.busy());
+        assert_eq!(c.stage(), None);
     }
 }

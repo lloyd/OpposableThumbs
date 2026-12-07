@@ -182,8 +182,13 @@ impl App {
                         .color(MUTED),
                     );
                 }
-                if self.chat.working {
-                    pill(ui, "working", ACCENT, ACCENT_SOFT);
+                if self.chat.working || self.chat.researching {
+                    let what = if self.chat.working {
+                        "working"
+                    } else {
+                        "researching"
+                    };
+                    pill(ui, what, ACCENT, ACCENT_SOFT);
                     ui.add(egui::Spinner::new().size(14.0).color(ACCENT));
                 } else if self.chat.connected {
                     pill(ui, "idle", OK, Color32::from_rgb(0xdd, 0xe9, 0xd9));
@@ -310,7 +315,7 @@ impl App {
                     .items
                     .iter()
                     .rposition(|i| matches!(i, Item::Status { .. }))
-                    .filter(|_| self.chat.working);
+                    .filter(|_| self.chat.busy());
                 for (n, item) in self.chat.items.iter().enumerate() {
                     if let Item::Status { text } = item {
                         status_ui(ui, text, current == Some(n));
