@@ -20,6 +20,7 @@ use serde_json::{Value as Json, json};
 use thumbs_core::{Tool, ToolCx, ToolResult};
 use thumbs_proto::{EventKind, SessionId, ToolSpec};
 
+use crate::connect::HttpRequest;
 use crate::learn::{Learn, spec, word};
 
 /// A researcher's session to the session that started it, so its status
@@ -86,6 +87,8 @@ fn budget() -> Json {
 /// own, from its config.
 const TOOLS: &[&str] = &[
     "note",
+    "github_search",
+    "fetch",
     "adapter_map",
     "adapter_ops",
     "adapter_write",
@@ -99,7 +102,7 @@ const TOOLS: &[&str] = &[
 /// What the researcher is told.  The site and the goal go at the end.
 const TASK: &str = r#"You connect a website so an assistant can answer questions from the user's account on it. You build an adapter: a Lua manifest the harness loads, whose operations become tools, plus saved Lua tools that answer questions in one run. The harness signs in and holds every token and password; you never see one and never ask for one in words.
 
-Research first, with web search and web fetch. Fetch only URLs that a search or an earlier page gave you. In order of preference:
+Research first. web_search finds docs and pages; github_search finds code across public GitHub, which is where unofficial clients of a private API live (search for the API's host, its paths, or the site's name with words like client, api, scraper); fetch reads any public https URL, such as a raw source file, a README or an OpenAPI file. In order of preference:
 1. An OpenAPI or Swagger description: on the site's developer pages, in the public API directory, or in a GitHub repository (the site's own, or an SDK's; fetch it from raw.githubusercontent.com). Give its URL to adapter_map as spec_url and the harness maps every operation for you.
 2. Documented REST endpoints with no description: write the manifest yourself from the docs with adapter_write, one operation per endpoint you need.
 3. No public API: the site's own web app calls a private JSON API. Look on GitHub for open source clients, scrapers, Home Assistant integrations, browser extensions or scripts that call it; their code shows the base URL, the login and the endpoints. Write the manifest from that.
@@ -132,13 +135,241 @@ A tool script reads the global `args` and returns its answer. Call operations as
 Test with adapter_test with live = true and fix until the goal's tool gives the right answer. Then reply with: the tools you made and what each answers, the live answer to the goal, and anything the user still has to do. Then stop.
 "#;
 
-/// `adapter_research`, `credential_ask` and `note`.
+/// `adapter_research`, `credential_ask`, `note`, `github_search` and `fetch`.
 pub fn tools(learn: Arc<Learn>) -> Vec<Arc<dyn Tool>> {
     vec![
         Arc::new(Research(learn.clone())),
-        Arc::new(CredentialAsk(learn)),
+        Arc::new(CredentialAsk(learn.clone())),
         Arc::new(Note),
+        Arc::new(GithubSearch(learn.clone())),
+        Arc::new(Fetch(learn)),
     ]
+}
+
+/// What `fetch` reads of a page at most, and shows of it.
+const FETCH_MAX: usize = 4 * 1024 * 1024;
+const FETCH_SHOW: usize = 40_000;
+/// Code search results shown.
+const HITS: usize = 15;
+
+/// Whether `url` is one `fetch` may read: public https, or loopback for tests.
+fn fetchable(url: &str) -> bool {
+    url.starts_with("https://") || url.starts_with("http://127.0.0.1")
+}
+
+/// `body` without each `<name ...>...</name>` block.
+fn drop_blocks(body: &str, name: &str) -> String {
+    let (open, close) = (format!("<{name}"), format!("</{name}>"));
+    let mut out = String::new();
+    let mut rest = body;
+    while let Some(i) = rest.find(&open) {
+        out.push_str(&rest[..i]);
+        rest = match rest[i..].find(&close) {
+            Some(j) => &rest[i + j + close.len()..],
+            None => "",
+        };
+    }
+    out.push_str(rest);
+    out
+}
+
+/// A page as text: scripts, styles and tags out, whitespace folded.
+fn text_of(body: &str, html: bool) -> String {
+    if !html {
+        return body.to_string();
+    }
+    let body = drop_blocks(&drop_blocks(body, "script"), "style");
+    let mut text = String::new();
+    let mut tag = false;
+    for c in body.chars() {
+        match c {
+            '<' => tag = true,
+            '>' if tag => {
+                tag = false;
+                text.push(' ');
+            }
+            _ if !tag => text.push(c),
+            _ => {}
+        }
+    }
+    text.split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
+struct Fetch(Arc<Learn>);
+
+#[async_trait]
+impl Tool for Fetch {
+    fn spec(&self) -> ToolSpec {
+        spec(
+            "fetch",
+            "Read a public https page or file: a raw source file, a README, docs, an OpenAPI \
+             file. Sends no cookies or tokens. HTML comes back as text.",
+            json!({
+                "type": "object",
+                "properties": {"url": {"type": "string"}},
+                "required": ["url"]
+            }),
+        )
+    }
+
+    async fn call(&self, cx: ToolCx, input: Json) -> ToolResult {
+        let url = input["url"].as_str().unwrap_or("").trim();
+        if !fetchable(url) {
+            return ToolResult::err("fetch reads https URLs only");
+        }
+        let resp = match self
+            .0
+            .net
+            .send(&HttpRequest {
+                method: "GET".into(),
+                url: url.into(),
+                headers: vec![("User-Agent".into(), "thumbs-researcher".into())],
+                body: None,
+            })
+            .await
+        {
+            Ok(r) => r,
+            Err(e) => return ToolResult::err(format!("{url}: {e}")),
+        };
+        let host = url.split('/').nth(2).unwrap_or(url);
+        forward(&cx, "http", &format!("GET {host} -> {}", resp.status));
+        if resp.status >= 400 {
+            return ToolResult::err(format!("{url} answered {}", resp.status));
+        }
+        if resp.body.len() > FETCH_MAX {
+            return ToolResult::err(format!("{url} is over {FETCH_MAX} bytes"));
+        }
+        let html = resp
+            .headers
+            .iter()
+            .any(|(k, v)| k.eq_ignore_ascii_case("content-type") && v.contains("html"))
+            || resp.body.trim_start().starts_with('<');
+        let text = text_of(&resp.body, html);
+        let cut: String = text.chars().take(FETCH_SHOW).collect();
+        let more = if cut.len() < text.len() {
+            format!(
+                "\n[cut at {FETCH_SHOW} of {} characters]",
+                text.chars().count()
+            )
+        } else {
+            String::new()
+        };
+        ToolResult::ok(format!("{cut}{more}"))
+    }
+}
+
+struct GithubSearch(Arc<Learn>);
+
+#[async_trait]
+impl Tool for GithubSearch {
+    fn spec(&self) -> ToolSpec {
+        spec(
+            "github_search",
+            "Search code across public GitHub, with the user's GitHub sign-in. Finds the files \
+             that call a site's API: give a host such as api.example.com, a path, or words like \
+             \"example client\". Returns repositories, paths, matching lines and a raw URL for \
+             fetch.",
+            json!({
+                "type": "object",
+                "properties": {
+                    "query": {"type": "string", "description": "GitHub code search syntax, such as \"app.example.com/api\" language:python"}
+                },
+                "required": ["query"]
+            }),
+        )
+    }
+
+    async fn call(&self, cx: ToolCx, input: Json) -> ToolResult {
+        let q = input["query"].as_str().unwrap_or("").trim();
+        if q.is_empty() {
+            return ToolResult::err("github_search needs a query");
+        }
+        // Code search wants a signed-in user; the GitHub connection's token
+        // serves, and the model never sees it.
+        let Some(token) = self.0.vault.get("github", "token") else {
+            return ToolResult::err(
+                "GitHub code search needs the user's GitHub token: call credential_ask with \
+                 connection github and name token, url https://github.com/settings/tokens",
+            );
+        };
+        let url = format!(
+            "https://api.github.com/search/code?per_page={HITS}&q={}",
+            crate::map::encode(q)
+        );
+        let resp = self
+            .0
+            .net
+            .send(&HttpRequest {
+                method: "GET".into(),
+                url,
+                headers: vec![
+                    (
+                        "Accept".into(),
+                        "application/vnd.github.text-match+json".into(),
+                    ),
+                    ("Authorization".into(), format!("Bearer {token}")),
+                    ("User-Agent".into(), "thumbs-researcher".into()),
+                ],
+                body: None,
+            })
+            .await;
+        let resp = match resp {
+            Ok(r) => r,
+            Err(e) => {
+                return ToolResult::err(format!("GitHub search: {}", e.replace(&token, "***")));
+            }
+        };
+        forward(
+            &cx,
+            "http",
+            &format!("GET api.github.com/search/code -> {}", resp.status),
+        );
+        let body: Json = serde_json::from_str(&resp.body).unwrap_or_default();
+        if resp.status >= 400 {
+            return ToolResult::err(format!(
+                "GitHub search answered {}: {}",
+                resp.status,
+                body["message"].as_str().unwrap_or("")
+            ));
+        }
+        let items = body["items"].as_array().cloned().unwrap_or_default();
+        crate::map::status(
+            &cx,
+            &format!("Searched GitHub for {q}: {} files", body["total_count"]),
+        );
+        let mut out = format!(
+            "{} files match; the first {}:\n",
+            body["total_count"],
+            items.len()
+        );
+        for it in &items {
+            let repo = it["repository"]["full_name"].as_str().unwrap_or("");
+            let path = it["path"].as_str().unwrap_or("");
+            let raw = it["html_url"]
+                .as_str()
+                .unwrap_or("")
+                .replacen(
+                    "https://github.com/",
+                    "https://raw.githubusercontent.com/",
+                    1,
+                )
+                .replacen("/blob/", "/", 1);
+            out.push_str(&format!("\n{repo}  {path}\n  raw: {raw}\n"));
+            for m in it["text_matches"].as_array().into_iter().flatten().take(2) {
+                let frag: String = m["fragment"]
+                    .as_str()
+                    .unwrap_or("")
+                    .split_whitespace()
+                    .collect::<Vec<_>>()
+                    .join(" ")
+                    .chars()
+                    .take(200)
+                    .collect();
+                out.push_str(&format!("  | {frag}\n"));
+            }
+        }
+        ToolResult::ok(out)
+    }
 }
 
 struct Research(Arc<Learn>);
