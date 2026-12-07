@@ -350,8 +350,9 @@ impl Tool for ToolSave {
             "tool_save",
             "Save a Lua script as a new tool on a connection, <adapter>_<name>, so it can be found \
              with tool_search and called again. The script reads the global `args` and returns \
-             the answer; ops.<operation>{...} calls the connection's operations and parallel{f, g} \
-             runs calls at once. Test it with adapter_test first.",
+             the answer; ops.<operation>{...} calls the connection's operations and returns \
+             {status, body}, and parallel{f, g} runs calls at once. Test it with adapter_test \
+             first.",
             json!({
                 "type": "object",
                 "properties": {
