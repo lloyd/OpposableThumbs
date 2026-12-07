@@ -66,7 +66,14 @@ pub async fn run(cf: &ConfigFlags, a: RunArgs) -> anyhow::Result<ExitCode> {
     let printer = tokio::spawn(narrate(node.subscribe(&session, u64::MAX)?));
     tokio::spawn(cancel_on_interrupt(node.clone(), session.clone()));
     let turn = node.run_turn(&session, &prompt).await?;
-    printer.abort();
+    // The printer stops at turn.ended, so the turn's last words reach stderr
+    // before the answer reaches stdout.  The bound only guards a lost event.
+    if tokio::time::timeout(std::time::Duration::from_secs(2), printer)
+        .await
+        .is_err()
+    {
+        eprintln!("thumbs: the narration did not catch up");
+    }
     eprintln!();
     let trace = settings.trace_dir.join(format!("{session}.jsonl"));
     if a.json {
@@ -122,6 +129,10 @@ async fn narrate(mut rx: tokio::sync::mpsc::UnboundedReceiver<ServerMsg>) {
     while let Some(msg) = rx.recv().await {
         let ServerMsg::Event(e) = msg else { continue };
         let _ = match e.kind {
+            EventKind::TurnEnded { .. } => {
+                let _ = err.flush();
+                return;
+            }
             EventKind::TextDelta { text } => write!(err, "{text}"),
             EventKind::Message { .. } => writeln!(err),
             EventKind::ToolCalled { tool, args, .. } => writeln!(err, "> {tool} {args}"),
