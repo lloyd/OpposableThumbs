@@ -28,7 +28,21 @@ pub struct Mapped {
 
 /// The API's base URL and hosts, from its first server.
 pub fn base(doc: &Json) -> Option<(String, String)> {
-    let url = doc["servers"][0]["url"].as_str()?.trim_end_matches('/');
+    let url = match doc["servers"][0]["url"].as_str() {
+        Some(u) => u.trim_end_matches('/').to_string(),
+        // Swagger 2.0: a host, a base path and schemes, https if offered.
+        None => {
+            let host = doc["host"].as_str()?;
+            let schemes = doc["schemes"].as_array();
+            let scheme = match schemes {
+                Some(s) if !s.iter().any(|x| x == "https") => s[0].as_str().unwrap_or("https"),
+                _ => "https",
+            };
+            let path = doc["basePath"].as_str().unwrap_or("").trim_end_matches('/');
+            format!("{scheme}://{host}{path}")
+        }
+    };
+    let url = url.as_str();
     let rest = url.split_once("://")?.1;
     let host = rest.split('/').next()?.to_string();
     (!host.is_empty()).then(|| (url.to_string(), host))

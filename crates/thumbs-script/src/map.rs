@@ -73,6 +73,8 @@ impl Tool for AdapterMap {
             "adapter_map",
             "Connect a site that publishes an OpenAPI description: every operation in it becomes \
              a tool, <name>_<operation>, run as Lua by the harness, which also handles sign-in. \
+             Give the site (such as stripe.com) and the harness looks for its description in the \
+             public API directory and at the site's usual paths, or give spec_url if you know it. \
              GitHub's description is \
              https://raw.githubusercontent.com/github/rest-api-description/main/descriptions/api.github.com/api.github.com.json \
              (name it github). Mapping again keeps the tools saved on top.",
@@ -80,10 +82,11 @@ impl Tool for AdapterMap {
                 "type": "object",
                 "properties": {
                     "name": {"type": "string", "description": "Short name for the connection, such as github"},
-                    "spec_url": {"type": "string", "description": "The OpenAPI JSON document's URL"},
+                    "site": {"type": "string", "description": "The site's domain, such as stripe.com, to find its description"},
+                    "spec_url": {"type": "string", "description": "The OpenAPI JSON document's URL, if you know it"},
                     "description": {"type": "string", "description": "What the site is, in a few words"}
                 },
-                "required": ["name", "spec_url"]
+                "required": ["name"]
             }),
         )
     }
@@ -96,16 +99,12 @@ impl Tool for AdapterMap {
     }
 }
 
+/// The public directory of published API descriptions.
+const DIRECTORY: &str = "https://api.apis.guru/v2";
+
 impl AdapterMap {
-    async fn map(&self, cx: &ToolCx, input: Json) -> Result<String, String> {
-        let name = input["name"].as_str().unwrap_or("").trim();
-        let url = input["spec_url"].as_str().unwrap_or("").trim();
-        if !word(name) || !(url.starts_with("https://") || url.starts_with("http://127.0.0.1")) {
-            return Err(
-                "adapter_map needs a name (letters, digits, _) and an https spec_url".into(),
-            );
-        }
-        status(cx, &format!("Building a connector for {name}"));
+    /// GETs `url` as JSON, up to `MAX_DOC` bytes.
+    async fn fetch(&self, url: &str) -> Result<Json, String> {
         let resp = self
             .0
             .net
@@ -126,8 +125,86 @@ impl AdapterMap {
                 resp.body.len()
             ));
         }
-        let doc: Json = serde_json::from_str(&resp.body)
-            .map_err(|e| format!("{url} is not a JSON OpenAPI document: {e}"))?;
+        serde_json::from_str(&resp.body).map_err(|e| format!("{url} is not JSON: {e}"))
+    }
+
+    /// Where `site` publishes its description: the public directory first,
+    /// then the paths sites usually serve one at.
+    async fn find(&self, cx: &ToolCx, site: &str) -> Result<String, String> {
+        let site = domain(site);
+        if site.is_empty() || !site.contains('.') {
+            return Err("site must be a domain, such as stripe.com".into());
+        }
+        status(cx, &format!("Looking for {site}'s published API"));
+        if let Ok(listing) = self.fetch(&format!("{DIRECTORY}/{site}.json")).await
+            && let Some(apis) = listing["apis"].as_object()
+        {
+            let main = format!("{site}:api.{site}");
+            let pick = apis
+                .get(&site)
+                .or_else(|| apis.get(&main))
+                .or_else(|| apis.iter().min_by_key(|(k, _)| k.len()).map(|(_, v)| v));
+            if let Some(url) = pick.and_then(|a| a["swaggerUrl"].as_str()) {
+                let title = pick
+                    .and_then(|a| a["info"]["title"].as_str())
+                    .unwrap_or(&site);
+                status(
+                    cx,
+                    &format!("Found the {title} in the public API directory"),
+                );
+                return Ok(url.to_string());
+            }
+        }
+        for path in [
+            "openapi.json",
+            ".well-known/openapi.json",
+            "swagger.json",
+            "api/openapi.json",
+        ] {
+            for host in [site.clone(), format!("api.{site}")] {
+                let url = format!("https://{host}/{path}");
+                if let Ok(doc) = self.fetch(&url).await
+                    && doc["paths"].is_object()
+                {
+                    status(
+                        cx,
+                        &format!("Found {site}'s API description at {host}/{path}"),
+                    );
+                    return Ok(url);
+                }
+            }
+        }
+        Err(format!(
+            "{site} publishes no API description that I can find. To connect it anyway, \
+             watch the user use it with a capture and build it with adapter_learn."
+        ))
+    }
+
+    async fn map(&self, cx: &ToolCx, input: Json) -> Result<String, String> {
+        let name = input["name"].as_str().unwrap_or("").trim();
+        let site = input["site"].as_str().unwrap_or("").trim();
+        let given = input["spec_url"].as_str().unwrap_or("").trim();
+        if !word(name) {
+            return Err("adapter_map needs a name: letters, digits and _".into());
+        }
+        status(cx, &format!("Building a connector for {name}"));
+        let url = if !given.is_empty() {
+            if !(given.starts_with("https://") || given.starts_with("http://127.0.0.1")) {
+                return Err("spec_url must be https".into());
+            }
+            given.to_string()
+        } else if !site.is_empty() {
+            self.find(cx, site).await?
+        } else {
+            return Err("adapter_map needs the site or a spec_url".into());
+        };
+        let url = url.as_str();
+        let doc = self.fetch(url).await?;
+        if !doc["paths"].is_object() {
+            return Err(format!(
+                "{url} is not an OpenAPI description: it has no paths"
+            ));
+        }
         let (base_url, host) = openapi::base(&doc).ok_or("the description names no server url")?;
         let ops = openapi::operations(&doc, name.len());
         if ops.is_empty() {
@@ -505,4 +582,12 @@ fn open_browser(url: &str) {
     if cfg!(target_os = "macos") && std::env::var_os("THUMBS_NO_BROWSER").is_none() {
         let _ = std::process::Command::new("open").arg(url).spawn();
     }
+}
+
+/// `site` as a bare lowercase domain: no scheme, path, port or www.
+fn domain(site: &str) -> String {
+    let s = site.trim().to_ascii_lowercase();
+    let s = s.split_once("://").map_or(s.as_str(), |(_, r)| r);
+    let s = s.split(['/', '?', '#', ':']).next().unwrap_or("");
+    s.strip_prefix("www.").unwrap_or(s).to_string()
 }

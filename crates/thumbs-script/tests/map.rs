@@ -516,3 +516,144 @@ async fn a_token_already_in_the_vault_signs_in_without_the_device_flow() {
     let shown = host.events.lock().unwrap().join("\n");
     assert!(!shown.contains(TOKEN), "the token leaked:\n{shown}");
 }
+
+/// The public directory, a Swagger 2.0 description it lists, and a site
+/// that serves its own OpenAPI description at the usual path.
+struct FakeSites;
+
+#[async_trait]
+impl Net for FakeSites {
+    async fn send(&self, req: &HttpRequest) -> Result<HttpResponse, String> {
+        let not_found = HttpResponse {
+            status: 404,
+            headers: vec![],
+            body: "{}".into(),
+        };
+        Ok(match req.url.as_str() {
+            "https://api.apis.guru/v2/pets.example.json" => ok(json!({"apis": {
+                "pets.example:legacy": {"swaggerUrl": "https://wrong.example/x.json"},
+                "pets.example": {"info": {"title": "Pet Store API"},
+                                 "swaggerUrl": "https://api.apis.guru/v2/specs/pets.example/1/swagger.json"}
+            }})),
+            "https://api.apis.guru/v2/specs/pets.example/1/swagger.json" => ok(json!({
+                "swagger": "2.0", "host": "api.pets.example", "basePath": "/v1/", "schemes": ["https"],
+                "paths": {"/pets": {"get": {"operationId": "listPets", "summary": "List pets"}}}
+            })),
+            "https://api.notes.example/openapi.json" => ok(json!({
+                "openapi": "3.0.0", "servers": [{"url": "https://api.notes.example"}],
+                "paths": {"/notes": {"get": {"summary": "List notes"}},
+                          "/notes/{id}": {"get": {"summary": "Get a note"}}}
+            })),
+            _ => not_found,
+        })
+    }
+}
+
+#[tokio::test]
+async fn a_site_name_finds_its_published_description() {
+    let dir = tempfile::tempdir().unwrap();
+    let learn = Learn {
+        adapters: Adapters::default(),
+        dir: dir.path().join("adapters"),
+        captures: Arc::new(Store::new(dir.path().join("captures"))),
+        vault: Arc::new(MemVault::default()),
+        net: Arc::new(FakeSites),
+        sign_in: Default::default(),
+    };
+    let all = tools(Arc::new(learn));
+    let host = Arc::new(Rec::default());
+
+    let r = call(
+        &all,
+        &host,
+        "adapter_map",
+        json!({"name": "pets", "site": "https://www.Pets.example/about"}),
+    )
+    .await;
+    assert!(r.ok && r.content.contains("1 operations"), "{}", r.content);
+    let manifest = std::fs::read_to_string(dir.path().join("adapters/pets/adapter.lua")).unwrap();
+    assert!(
+        manifest.contains("base_url = \"https://api.pets.example/v1\""),
+        "{manifest}"
+    );
+
+    let r = call(
+        &all,
+        &host,
+        "adapter_map",
+        json!({"name": "notes", "site": "notes.example"}),
+    )
+    .await;
+    assert!(r.ok && r.content.contains("2 operations"), "{}", r.content);
+
+    let r = call(
+        &all,
+        &host,
+        "adapter_map",
+        json!({"name": "shop", "site": "shop.example"}),
+    )
+    .await;
+    assert!(
+        !r.ok && r.content.contains("adapter_learn"),
+        "{}",
+        r.content
+    );
+
+    let events = host.events.lock().unwrap().join("\n");
+    for line in [
+        "Looking for pets.example's published API",
+        "Found the Pet Store API in the public API directory",
+        "Found notes.example's API description at api.notes.example/openapi.json",
+    ] {
+        assert!(events.contains(line), "no status {line:?}:\n{events}");
+    }
+}
+
+/// `THUMBS_LIVE_SITES=stripe.com,spotify.com` maps each from its name alone.
+#[tokio::test]
+async fn live_sites_map_from_their_names() {
+    let Ok(sites) = std::env::var("THUMBS_LIVE_SITES") else {
+        return;
+    };
+    let dir = tempfile::tempdir().unwrap();
+    let learn = Learn {
+        adapters: Adapters::default(),
+        dir: dir.path().join("adapters"),
+        captures: Arc::new(Store::new(dir.path().join("captures"))),
+        vault: Arc::new(MemVault::default()),
+        net: Arc::new(thumbs_script::net::RealNet::new().unwrap()),
+        sign_in: Default::default(),
+    };
+    let all = tools(Arc::new(learn));
+    let host = Arc::new(Rec::default());
+    for site in sites.split(',') {
+        let name: String = site
+            .split('.')
+            .next()
+            .unwrap()
+            .chars()
+            .filter(|c| c.is_ascii_alphanumeric())
+            .collect();
+        let r = call(
+            &all,
+            &host,
+            "adapter_map",
+            json!({"name": name, "site": site}),
+        )
+        .await;
+        let base = std::fs::read_to_string(dir.path().join(format!("adapters/{name}/adapter.lua")))
+            .ok()
+            .and_then(|m| {
+                m.lines()
+                    .find(|l| l.contains("base_url"))
+                    .map(str::to_string)
+            })
+            .unwrap_or_default();
+        eprintln!(
+            "{site}: ok={} {} | {}",
+            r.ok,
+            r.content.lines().next().unwrap_or(""),
+            base.trim()
+        );
+    }
+}
