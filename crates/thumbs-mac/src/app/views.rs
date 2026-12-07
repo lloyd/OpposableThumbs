@@ -72,11 +72,12 @@ impl App {
                     String::new()
                 },
             ),
-            (
-                View::Sessions,
-                "Sessions",
-                self.chat.sessions.len().to_string(),
-            ),
+            (View::Sessions, "Sessions", {
+                let open = &self.chat.session;
+                let listed = self.chat.sessions.iter().any(|s| &s.id == open);
+                let extra = usize::from(!open.is_empty() && !listed);
+                (self.chat.sessions.len() + extra).to_string()
+            }),
         ];
         for (view, name, count) in places {
             let on = self.view == view;
@@ -87,14 +88,6 @@ impl App {
                 .inner_margin(Margin::symmetric(12, 9))
                 .show(ui, |ui| {
                     ui.set_width(ui.available_width());
-                    if on {
-                        let r = ui.max_rect();
-                        let bar = egui::Rect::from_center_size(
-                            egui::pos2(r.left() - 12.0, r.center().y),
-                            egui::vec2(3.0, 16.0),
-                        );
-                        ui.painter().rect_filled(bar, CornerRadius::same(2), COPPER);
-                    }
                     ui.horizontal(|ui| {
                         let color = if on { BONE } else { DIM };
                         ui.label(RichText::new(name).size(15.0).color(color));
@@ -105,6 +98,13 @@ impl App {
                 })
                 .response
                 .interact(Sense::click());
+            if on {
+                let bar = egui::Rect::from_center_size(
+                    egui::pos2(r.rect.left() + 1.5, r.rect.center().y),
+                    egui::vec2(3.0, 16.0),
+                );
+                ui.painter().rect_filled(bar, CornerRadius::same(2), COPPER);
+            }
             if r.clicked() {
                 self.go(view);
             }
@@ -393,6 +393,25 @@ impl App {
             .auto_shrink([false, false])
             .show(ui, |ui| {
                 let mut sessions = self.chat.sessions.clone();
+                // Before the list arrives, the open session still shows.
+                if !self.chat.session.is_empty()
+                    && !sessions.iter().any(|s| s.id == self.chat.session)
+                {
+                    sessions.push(thumbs_proto::SessionInfo {
+                        id: self.chat.session.clone(),
+                        cwd: String::new(),
+                        model: self.chat.model.clone(),
+                        state: if self.chat.busy() {
+                            thumbs_proto::SessionState::Working
+                        } else {
+                            thumbs_proto::SessionState::Idle
+                        },
+                        parent: None,
+                        name: None,
+                        created_at: String::new(),
+                        last_seq: 0,
+                    });
+                }
                 // Children right under their parent.
                 sessions.sort_by(|a, b| {
                     let key = |s: &thumbs_proto::SessionInfo| {
@@ -466,33 +485,29 @@ impl App {
                     }
                 });
                 ui.add_space(10.0);
-                ui.horizontal_wrapped(|ui| {
-                    tile(ui, "WALL TIME", &seconds(r.wall_ms));
-                    tile(ui, "MODEL", &seconds(r.model_ms));
-                    tile(ui, "TOOLS", &seconds(r.tool_ms));
-                    tile(ui, "MODEL CALLS", &r.model_calls.to_string());
-                    tile(ui, "TOOL CALLS", &r.tool_calls.to_string());
-                    tile(ui, "REQUESTS", &r.requests.to_string());
-                    if turn.is_none() {
-                        tile(
-                            ui,
-                            "TOKENS",
-                            &format!(
-                                "{} in · {} out",
-                                short(self.chat.tokens_in),
-                                short(self.chat.tokens_out)
-                            ),
-                        );
-                        tile(
-                            ui,
-                            "CACHED",
-                            &format!("{}%", self.chat.cache_pct().unwrap_or(0)),
-                        );
-                    }
-                    if r.errors > 0 {
-                        tile(ui, "FAILED", &r.errors.to_string());
-                    }
-                });
+                let mut cells = vec![
+                    ("WALL", seconds(r.wall_ms)),
+                    ("MODEL", seconds(r.model_ms)),
+                    ("TOOLS", seconds(r.tool_ms)),
+                    ("MODEL CALLS", r.model_calls.to_string()),
+                    ("TOOL CALLS", r.tool_calls.to_string()),
+                    ("REQUESTS", r.requests.to_string()),
+                ];
+                if turn.is_none() {
+                    cells.push((
+                        "TOKENS IN / OUT",
+                        format!(
+                            "{} / {}",
+                            short(self.chat.tokens_in),
+                            short(self.chat.tokens_out)
+                        ),
+                    ));
+                    cells.push(("CACHED", format!("{}%", self.chat.cache_pct().unwrap_or(0))));
+                }
+                if r.errors > 0 {
+                    cells.push(("FAILED", r.errors.to_string()));
+                }
+                tiles(ui, &cells);
                 ui.add_space(14.0);
                 // Which turn the waterfall shows; the newest by default.
                 ui.horizontal_wrapped(|ui| {
@@ -822,6 +837,31 @@ fn nice_step(raw: f64) -> f64 {
     m * pow
 }
 
+/// Tiles in rows of equal width, as many to a row as fit.
+fn tiles(ui: &mut egui::Ui, cells: &[(&str, String)]) {
+    const GAP: f32 = 10.0;
+    const MIN: f32 = 120.0;
+    let w = ui.available_width();
+    let per = (((w + GAP) / (MIN + GAP)).floor() as usize).clamp(1, cells.len().max(1));
+    let tile_w = (w - GAP * (per - 1) as f32) / per as f32;
+    for row in cells.chunks(per) {
+        ui.horizontal(|ui| {
+            ui.spacing_mut().item_spacing.x = GAP;
+            for (label, value) in row {
+                ui.allocate_ui_with_layout(
+                    egui::vec2(tile_w, 64.0),
+                    Layout::top_down(Align::Min),
+                    |ui| {
+                        ui.set_width(tile_w);
+                        tile(ui, label, value);
+                    },
+                );
+            }
+        });
+        ui.add_space(GAP);
+    }
+}
+
 fn tile(ui: &mut egui::Ui, label: &str, value: &str) {
     egui::Frame::new()
         .fill(ASSISTANT_FILL)
@@ -829,6 +869,7 @@ fn tile(ui: &mut egui::Ui, label: &str, value: &str) {
         .corner_radius(CornerRadius::same(12))
         .inner_margin(Margin::symmetric(14, 10))
         .show(ui, |ui| {
+            ui.set_width(ui.available_width());
             ui.vertical(|ui| {
                 ui.label(RichText::new(label).small().strong().color(MUTED));
                 ui.label(RichText::new(value).size(19.0).strong().color(STRONG));
