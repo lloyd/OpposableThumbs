@@ -1589,6 +1589,7 @@ mod tests {
                 sessions::Hover {
                     row: Some(6),
                     card: None,
+                    pin: true,
                 },
             )
         });

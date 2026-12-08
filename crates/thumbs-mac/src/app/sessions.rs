@@ -34,6 +34,8 @@ const MOST_ROWS: usize = 400;
 pub(crate) struct Hover {
     pub row: Option<usize>,
     pub card: Option<egui::Rect>,
+    /// Keeps the card up whatever the pointer does: for renders.
+    pub pin: bool,
 }
 
 pub(crate) fn hover_id() -> egui::Id {
@@ -622,6 +624,7 @@ fn waterfall(
 
     let w = ui.available_width();
     let font11 = FontId::proportional(11.0);
+    ui.spacing_mut().item_spacing.y = 0.0;
 
     // The title and the legend.
     let (head, _) = ui.allocate_exact_size(egui::vec2(w, 24.0), Sense::hover());
@@ -688,6 +691,7 @@ fn waterfall(
         TEXT,
     );
 
+    ui.add_space(6.0);
     // The axis.
     let (axis, _) = ui.allocate_exact_size(egui::vec2(w, ROW + 4.0), Sense::hover());
     p.hline(
@@ -754,7 +758,7 @@ fn waterfall(
         .map(|p| ((p.y - body.top()) / ROW) as usize)
         .filter(|i| *i < rows.len());
     let on_card = pointer.zip(hover.card).is_some_and(|(p, c)| c.contains(p));
-    let forced = hover.card.is_none() && hover.row.is_some() && pointer.is_none();
+    let forced = hover.pin;
     if on_row.is_some() {
         hover.row = on_row;
     } else if !on_card && !forced {
