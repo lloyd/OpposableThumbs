@@ -100,6 +100,30 @@ struct Found {
     graphql: BTreeSet<String>,
     config: BTreeSet<String>,
     oauth: BTreeSet<String>,
+    /// The code around each sign-in candidate's first use, by candidate.
+    around: BTreeMap<String, String>,
+}
+
+/// Sign-in candidates shown with the code around them, and how much.
+const AROUND: usize = 14;
+const BEFORE: usize = 120;
+const AFTER: usize = 320;
+
+/// The code around `lit`, a slice of `code`, on one line.
+fn excerpt(code: &str, lit: &str) -> String {
+    let at = lit.as_ptr() as usize - code.as_ptr() as usize;
+    let mut start = at.saturating_sub(BEFORE);
+    while !code.is_char_boundary(start) {
+        start -= 1;
+    }
+    let mut end = (at + lit.len() + AFTER).min(code.len());
+    while !code.is_char_boundary(end) {
+        end += 1;
+    }
+    code[start..end]
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ")
 }
 
 /// Keys of an OAuth or OpenID client's config, as a sign-in library takes them.
@@ -296,6 +320,13 @@ fn literals(code: &str) -> impl Iterator<Item = &str> {
     })
 }
 
+/// Keeps the code around a sign-in candidate's first use.
+fn note(found: &mut Found, code: &str, lit: &str, key: &str) {
+    if authish(key) && !found.around.contains_key(key) && found.around.len() < 200 {
+        found.around.insert(key.to_string(), excerpt(code, lit));
+    }
+}
+
 /// What `code` says about the API it calls.
 fn read(code: &str, found: &mut Found) {
     for lit in literals(code) {
@@ -309,17 +340,22 @@ fn read(code: &str, found: &mut Found) {
             if !is_static(path) {
                 *found.hosts.entry(host).or_default() += 1;
                 if path.len() > 1 {
-                    *found.urls.entry(template(lit)).or_default() += 1;
+                    let t = template(lit);
+                    note(found, code, lit, &t);
+                    *found.urls.entry(t).or_default() += 1;
                 }
             }
         } else if path_like(lit) {
-            *found.paths.entry(template(lit)).or_default() += 1;
+            let t = template(lit);
+            note(found, code, lit, &t);
+            *found.paths.entry(t).or_default() += 1;
         } else if lit.starts_with("${") {
             // `${base}/teams/${id}`: the path after the base it's joined to.
             let t = template(lit);
             if let Some(i) = t.find("}/") {
                 let rest = &t[i + 1..];
                 if path_like(rest) {
+                    note(found, code, lit, rest);
                     *found.paths.entry(rest.to_string()).or_default() += 1;
                 }
             }
@@ -471,6 +507,44 @@ fn report(pages: &[String], found: &Found) -> String {
             .chain(top(&found.paths, authish))
             .collect(),
     );
+    // Requests first: code that fetches, posts or sets headers, then the
+    // paths a token flow uses; a link to some other site's login, last.
+    let score = |k: &str| {
+        let code = found.around[k].to_ascii_lowercase();
+        let calls = [
+            "fetch(",
+            "method",
+            ".post(",
+            ".get(",
+            "headers",
+            "authorization",
+            "body",
+        ]
+        .iter()
+        .filter(|w| code.contains(*w))
+        .count();
+        let flow = [
+            "token",
+            "authn",
+            "authorize",
+            "exchange",
+            "session",
+            "login",
+        ]
+        .iter()
+        .any(|w| k.to_ascii_lowercase().contains(w));
+        let link = code.contains("link:") || code.contains("href");
+        calls as i32 * 2 + flow as i32 * 3 - link as i32 * 4
+    };
+    let mut candidates: Vec<String> = found.around.keys().cloned().collect();
+    candidates.sort_by_key(|k| std::cmp::Reverse(score(k)));
+    candidates.truncate(AROUND);
+    if !candidates.is_empty() {
+        out.push_str("\nHow the code calls the sign-in (method, headers, body):\n");
+        for k in candidates {
+            out.push_str(&format!("  {k}\n    … {} …\n", found.around[&k]));
+        }
+    }
     section(&mut out, "Full URLs", top(&found.urls, |k| !authish(k)));
     section(&mut out, "Paths", top(&found.paths, |k| !authish(k)));
     section(
@@ -1115,6 +1189,11 @@ function f(t){return {clientId:t.clientId}}
         let r = report(&["x".into()], &f);
         let sign_in = r.find("Sign-in candidates").unwrap();
         assert!(r[sign_in..].contains("/auth/login"), "{r}");
+        let how = r.find("How the code calls").unwrap();
+        assert!(
+            r[how..].contains("axios.post(\"/auth/login\", {email, password});"),
+            "{r}"
+        );
     }
 
     #[test]
