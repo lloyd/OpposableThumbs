@@ -626,7 +626,7 @@ fn placeholders(text: &str) -> Vec<&str> {
 
 /// What a response holds, without its values: its JSON's top-level keys,
 /// any short status or error it gives, and where it redirects.
-fn shape(resp: &HttpResponse) -> String {
+pub fn shape(resp: &HttpResponse) -> String {
     let mut out = String::new();
     if let Some((_, loc)) = resp
         .headers

@@ -38,8 +38,14 @@ impl Net for RealNet {
         for (k, v) in &req.headers {
             b = b.header(k, v);
         }
-        if let Some(body) = &req.body {
-            b = b.body(body.clone());
+        match &req.body {
+            Some(body) => b = b.body(body.clone()),
+            // A POST with no body still says so: some servers and proxies
+            // wait for one, or answer oddly, without a Content-Length.
+            None if matches!(req.method.as_str(), "POST" | "PUT" | "PATCH") => {
+                b = b.body(String::new())
+            }
+            None => {}
         }
         let resp = b.send().await.map_err(|e| {
             // reqwest's own message is "error sending request"; why is in
