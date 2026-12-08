@@ -492,10 +492,12 @@ impl Auth {
         for (name, from) in &l.take {
             let v = read(from, resp).ok_or_else(|| {
                 format!(
-                    "the response to {} {} has no {name} where the manifest says ({})",
+                    "the response to {} {} has no {name} where the manifest says ({}); it answered {}{}",
                     l.method.to_ascii_uppercase(),
                     l.url.split('?').next().unwrap_or(""),
-                    describe(from)
+                    describe(from),
+                    resp.status,
+                    shape(resp)
                 )
             })?;
             run.vars.insert(name.clone(), v);
@@ -578,6 +580,40 @@ fn placeholders(text: &str) -> Vec<&str> {
         let Some(j) = rest[i..].find("}}") else { break };
         out.push(rest[i + 2..i + j].trim());
         rest = &rest[i + j + 2..];
+    }
+    out
+}
+
+/// What a response holds, without its values: its JSON's top-level keys,
+/// any short status or error it gives, and where it redirects.
+fn shape(resp: &HttpResponse) -> String {
+    let mut out = String::new();
+    if let Some((_, loc)) = resp
+        .headers
+        .iter()
+        .find(|(k, _)| k.eq_ignore_ascii_case("location"))
+    {
+        out.push_str(&format!(
+            ", redirecting to {}",
+            loc.split(['?', '#']).next().unwrap_or("")
+        ));
+    }
+    if let Ok(Json::Object(m)) = serde_json::from_str::<Json>(&resp.body) {
+        let keys: Vec<&str> = m.keys().map(String::as_str).take(20).collect();
+        out.push_str(&format!(" with keys {}", keys.join(", ")));
+        for k in [
+            "status",
+            "error",
+            "error_description",
+            "errorSummary",
+            "message",
+        ] {
+            if let Some(Json::String(v)) = m.get(k)
+                && v.len() <= 80
+            {
+                out.push_str(&format!("; {k}: {v}"));
+            }
+        }
     }
     out
 }

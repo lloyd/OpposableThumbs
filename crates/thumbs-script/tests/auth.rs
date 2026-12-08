@@ -384,6 +384,13 @@ impl Net for Oauth {
             ),
             ("login.example.com", "/api/authn") => {
                 let body: Json = serde_json::from_str(req.body.as_deref().unwrap_or("")).unwrap();
+                if body["pass"] == "needs-a-code" {
+                    return reply(
+                        200,
+                        vec![],
+                        json!({"status": "MFA_REQUIRED", "stateToken": "state-secret-1"}).to_string(),
+                    );
+                }
                 if !header("cookie").contains("flow=F1")
                     || body != json!({"user": EMAIL, "pass": PASSWORD, "csrf": "c&1"})
                 {
@@ -555,4 +562,50 @@ async fn a_step_that_finds_nothing_says_which_and_shows_no_secret() {
         "{all}"
     );
     assert!(!all.contains(PASSWORD));
+}
+
+#[tokio::test]
+async fn a_step_answered_without_its_value_says_what_came_back() {
+    let vault = Arc::new(MemVault::default());
+    vault.set("club", "cred:password", "needs-a-code").unwrap();
+    let mut c = Connect::new(
+        Manifest {
+            name: "club".into(),
+            hosts: vec!["login.example.com".into(), "api.example.com".into()],
+        },
+        Arc::new(Oauth::default()),
+    );
+    c.auth = Some(Arc::new(Auth::new(
+        "club",
+        recipe(json!({
+            "steps": [
+                {"url": "https://login.example.com/api/authn",
+                 "body": "{\"pass\": \"{{cred:password}}\"}",
+                 "take": {"session": {"json": "sessionToken"}}},
+                {"url": "https://login.example.com/token", "body": "s={{session}}"}
+            ],
+            "token": {"json": "x"}
+        })),
+        vault.clone(),
+    )));
+    let s = Setup {
+        site: Arc::new(Site::default()),
+        vault,
+        connect: Arc::new(c),
+        events: Arc::new(Mutex::new(Vec::new())),
+    };
+    let e = go(
+        &s,
+        r#"return http.send{url = "https://api.example.com/events"}"#,
+    )
+    .await
+    .unwrap_err();
+    assert!(
+        e.contains("step 1 of 2") && e.contains("stateToken") && e.contains("MFA_REQUIRED"),
+        "{e}"
+    );
+    assert!(
+        !e.contains("state-secret-1") && !e.contains("needs-a-code"),
+        "{e}"
+    );
 }
