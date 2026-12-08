@@ -291,8 +291,43 @@ pub(crate) async fn traced(
     }
 }
 
+/// A short status for a sign-in step: its first, its last, or its failure.
+/// `what` reads `login [step N of M ]METHOD host/path`.
+fn sign_in_status(what: &str, status: u16) -> Option<String> {
+    let rest = what.strip_prefix("login ")?;
+    let (n, m, rest) = match rest.strip_prefix("step ") {
+        Some(r) => {
+            let mut w = r.splitn(4, ' ');
+            let n: u32 = w.next()?.parse().ok()?;
+            let _of = w.next()?;
+            let m: u32 = w.next()?.parse().ok()?;
+            (n, m, w.next()?)
+        }
+        None => (1, 1, rest),
+    };
+    let host = rest.split(' ').nth(1)?.split('/').next()?;
+    if status >= 400 {
+        return Some(if m > 1 {
+            format!("Sign-in failed at step {n} of {m} ({host})")
+        } else {
+            format!("Sign-in to {host} failed")
+        });
+    }
+    match (n == 1, n == m) {
+        (true, true) => Some(format!("Signed in to {host}")),
+        (true, false) => Some(format!("Signing in to {host}")),
+        (false, true) => Some(format!("Signed in ({m} steps)")),
+        _ => None,
+    }
+}
+
 /// Emits one step under the call, returning its line.
 pub(crate) fn step(cx: &ToolCx, e: Event) -> String {
+    if let Event::Auth { what, status, .. } = &e
+        && let Some(s) = sign_in_status(what, *status)
+    {
+        crate::map::status(cx, &s);
+    }
     let (what, text, body) = match e {
         Event::Http {
             method,
@@ -332,4 +367,34 @@ pub(crate) fn step(cx: &ToolCx, e: Event) -> String {
         },
     );
     line
+}
+
+#[cfg(test)]
+mod sign_in_tests {
+    use super::sign_in_status as s;
+
+    #[test]
+    fn sign_in_steps_read_as_short_statuses() {
+        assert_eq!(
+            s("login step 1 of 4 POST id.example.com/api/authn", 200).as_deref(),
+            Some("Signing in to id.example.com")
+        );
+        assert_eq!(
+            s("login step 2 of 4 GET id.example.com/authorize", 302),
+            None
+        );
+        assert_eq!(
+            s("login step 4 of 4 POST api.example.com/x", 200).as_deref(),
+            Some("Signed in (4 steps)")
+        );
+        assert_eq!(
+            s("login step 3 of 4 POST id.example.com/token", 400).as_deref(),
+            Some("Sign-in failed at step 3 of 4 (id.example.com)")
+        );
+        assert_eq!(
+            s("login POST app.example.com/session", 200).as_deref(),
+            Some("Signed in to app.example.com")
+        );
+        assert_eq!(s("token expired", 401), None);
+    }
 }
