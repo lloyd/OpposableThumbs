@@ -213,9 +213,18 @@ impl Connect {
             resp = Some(r);
         }
         let resp = resp.ok_or("login has no steps")?;
-        let token = a
-            .token_from(&resp)
-            .ok_or("login answered, but not with a token where the manifest says")?;
+        let token = a.token_from(&resp).ok_or_else(|| {
+            let mut all = self.secrets.clone();
+            all.extend(a.vault.values(&a.adapter));
+            redact(
+                &format!(
+                    "login answered {}, but not with a token where the manifest's token says{}",
+                    resp.status,
+                    crate::auth::shape(&resp)
+                ),
+                &all,
+            )
+        })?;
         a.keep(token.clone())?;
         Ok(token)
     }
