@@ -916,6 +916,7 @@ async fn tools_put_runs_a_command_and_announces_the_change() {
             name: "upper".into(),
             language: "sh".into(),
             source: Some("tr a-z A-Z".into()),
+            runs: vec![],
         }
     );
     let changes: Vec<(String, u32)> = node

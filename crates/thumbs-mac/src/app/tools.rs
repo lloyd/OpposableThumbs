@@ -75,15 +75,28 @@ pub fn title_of(t: &ToolSpec) -> String {
     }
 }
 
-/// How long each call of `name` took this session, in order.
-fn durations(app: &App, name: &str) -> Vec<(usize, u64, bool)> {
-    app.chat
-        .timeline
-        .spans
-        .iter()
-        .filter(|s| s.kind == SpanKind::Tool && s.label == name)
-        .filter_map(|s| s.ms.map(|ms| (s.turn, ms, s.ok)))
-        .collect()
+/// Every call of `name`, oldest first: other sessions' from the node's
+/// traces, then this session's as they happen.  Each says where it ran.
+fn durations(app: &App, name: &str) -> Vec<(String, u64, bool)> {
+    let here = &app.chat.session;
+    let mut runs: Vec<(String, u64, bool)> = app
+        .chat
+        .runs
+        .get(name)
+        .into_iter()
+        .flatten()
+        .filter(|r| &r.session != here)
+        .map(|r| (r.session.clone(), r.ms, r.ok))
+        .collect();
+    runs.extend(
+        app.chat
+            .timeline
+            .spans
+            .iter()
+            .filter(|s| s.kind == SpanKind::Tool && s.label == name)
+            .filter_map(|s| s.ms.map(|ms| (format!("turn {}", s.turn + 1), ms, s.ok))),
+    );
+    runs
 }
 
 fn p95(mut ms: Vec<u64>) -> Option<u64> {
@@ -119,9 +132,10 @@ impl App {
         ui.allocate_rect(full, Sense::hover());
     }
 
-    /// Picks a tool and asks the node for its source, once.
+    /// Picks a tool and asks the node for its source and its runs in every
+    /// session, each time, so the numbers are fresh.
     pub(super) fn pick_tool(&mut self, name: String) {
-        if !self.chat.sources.contains_key(&name) {
+        if self.tool_pick.as_ref() != Some(&name) {
             self.conn.send(ClientMsg::ToolSource { name: name.clone() });
         }
         self.tool_pick = Some(name);
@@ -411,11 +425,11 @@ impl App {
                         ui.label(RichText::new(text).size(13.0));
                         let errors = runs.iter().filter(|r| !r.2).count();
                         let note = if errors > 0 {
-                            format!("{errors} failed this session")
+                            format!("{errors} of {} runs failed", runs.len())
                         } else if runs.is_empty() {
-                            "not run this session".into()
+                            "not run yet".into()
                         } else {
-                            "every run this session worked".into()
+                            "every run worked".into()
                         };
                         ui.label(RichText::new(note).size(12.0).color(MUTED));
                     });
@@ -649,7 +663,7 @@ fn source_card(ui: &mut egui::Ui, lang: &str, src: &str) {
 }
 
 /// Each call this session: which turn, how it went, how long.
-fn runs_table(ui: &mut egui::Ui, runs: &[(usize, u64, bool)]) {
+fn runs_table(ui: &mut egui::Ui, runs: &[(String, u64, bool)]) {
     let cols = [110.0, 90.0];
     let head = |ui: &mut egui::Ui, a: &str, b: &str, c: &str, color: Color32| {
         ui.horizontal(|ui| {
@@ -674,15 +688,11 @@ fn runs_table(ui: &mut egui::Ui, runs: &[(usize, u64, bool)]) {
         ui.add_space(4.0);
     };
     rule(ui);
-    for (turn, ms, ok) in runs.iter().rev().take(6) {
+    for (at, ms, ok) in runs.iter().rev().take(6) {
         ui.horizontal(|ui| {
             ui.add_sized(
                 [cols[0], 18.0],
-                egui::Label::new(
-                    RichText::new(format!("turn {}", turn + 1))
-                        .size(12.0)
-                        .color(MUTED),
-                ),
+                egui::Label::new(RichText::new(at.as_str()).size(12.0).color(MUTED)),
             );
             let (s, c) = if *ok {
                 ("ok", OK)

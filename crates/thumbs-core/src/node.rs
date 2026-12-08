@@ -608,10 +608,12 @@ impl Node {
                     Some((l, s)) => (l, Some(s)),
                     None => (String::new(), None),
                 };
+                let runs = tool_runs(&self.opts.trace_dir, &name);
                 reply(ServerMsg::ToolSource {
                     name,
                     language,
                     source,
+                    runs,
                 });
             }
             ClientMsg::ToolsDrop { name } => {
@@ -1197,5 +1199,97 @@ impl Host for Node {
 
     fn put_blob(&self, bytes: &[u8]) -> thumbs_proto::BlobRef {
         self.blobs.put(bytes)
+    }
+}
+
+/// Every `tool.returned` for `name` in the traces under `dir`, oldest first.
+/// Lines that can't name the tool are skipped before they're parsed.
+fn tool_runs(dir: &std::path::Path, name: &str) -> Vec<thumbs_proto::ToolRun> {
+    const MOST: usize = 500;
+    let quoted = format!("\"tool\":\"{name}\"");
+    let mut runs = Vec::new();
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return runs;
+    };
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if path.extension().is_none_or(|e| e != "jsonl") {
+            continue;
+        }
+        let Ok(text) = std::fs::read_to_string(&path) else {
+            continue;
+        };
+        for line in text.lines() {
+            if !line.contains("tool.returned") || !line.contains(&quoted) {
+                continue;
+            }
+            let Ok(e) = serde_json::from_str::<thumbs_proto::Event>(line) else {
+                continue;
+            };
+            if let EventKind::ToolReturned { tool, ok, ms, .. } = e.kind
+                && tool == name
+            {
+                runs.push(thumbs_proto::ToolRun {
+                    session: e.session,
+                    at: e.at,
+                    ms,
+                    ok,
+                });
+            }
+        }
+    }
+    runs.sort_by(|a, b| a.at.cmp(&b.at));
+    let cut = runs.len().saturating_sub(MOST);
+    runs.split_off(cut)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_tools_runs_come_from_every_sessions_trace() {
+        let dir = std::env::temp_dir().join(format!("thumbs-runs-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let line = |s: &str, seq: u64, at: &str, tool: &str, ms: u64, ok: bool| {
+            serde_json::to_string(&Event {
+                seq,
+                parent: None,
+                session: s.into(),
+                at: at.into(),
+                kind: EventKind::ToolReturned {
+                    call_id: format!("c{seq}"),
+                    tool: tool.into(),
+                    ok,
+                    ms,
+                    preview: String::new(),
+                    output: String::new(),
+                    bytes: 0,
+                    effect: String::new(),
+                },
+            })
+            .unwrap()
+        };
+        std::fs::write(
+            dir.join("main.jsonl"),
+            [
+                line("main", 1, "2026-12-08T10:00:00.000Z", "repo_popularity", 300, true),
+                line("main", 2, "2026-12-08T10:01:00.000Z", "other", 9, true),
+            ]
+            .join("\n"),
+        )
+        .unwrap();
+        std::fs::write(
+            dir.join("soccer.jsonl"),
+            line("soccer", 1, "2026-12-07T09:00:00.000Z", "repo_popularity", 1200, false),
+        )
+        .unwrap();
+        let runs = tool_runs(&dir, "repo_popularity");
+        std::fs::remove_dir_all(&dir).unwrap();
+        let got: Vec<(&str, u64, bool)> = runs
+            .iter()
+            .map(|r| (r.session.as_str(), r.ms, r.ok))
+            .collect();
+        assert_eq!(got, vec![("soccer", 1200, false), ("main", 300, true)]);
     }
 }

@@ -121,10 +121,24 @@ pub enum ServerMsg {
         name: String,
         language: String,
         source: Option<String>,
+        /// Every call of the tool in the node's traces, oldest first, so a
+        /// client can say how it has run in every session, not just its own.
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        runs: Vec<ToolRun>,
     },
     Error {
         message: String,
     },
+}
+
+/// One call of a tool, as a trace recorded it.
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
+pub struct ToolRun {
+    pub session: SessionId,
+    /// When it returned: RFC 3339, UTC.
+    pub at: String,
+    pub ms: u64,
+    pub ok: bool,
 }
 
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
