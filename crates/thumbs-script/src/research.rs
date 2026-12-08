@@ -89,6 +89,7 @@ const TOOLS: &[&str] = &[
     "note",
     "github_search",
     "fetch",
+    "site_scan",
     "adapter_map",
     "adapter_ops",
     "adapter_write",
@@ -107,7 +108,8 @@ Research first. web_search finds docs and pages; github_search finds code across
 1. An OpenAPI or Swagger description: on the site's developer pages, in the public API directory, or in a GitHub repository (the site's own, or an SDK's; fetch it from raw.githubusercontent.com). Give its URL to adapter_map as spec_url and the harness maps every operation for you.
 2. Documented REST endpoints with no description: write the manifest yourself from the docs with adapter_write, one operation per endpoint you need.
 3. No public API: the site's own web app calls a private JSON API. Look on GitHub for open source clients, scrapers, Home Assistant integrations, browser extensions or scripts that call it; their code shows the base URL, the login and the endpoints. Write the manifest from that.
-4. If none of that works, learn it from the user's browser: call browser_teach with the page to start on, the goal, and three to five short steps saying what to click so the site calls the API the goal needs ("Open Calendar", "Go forward two weeks", "Open one game"). thumbs opens Chrome on the site, the user clicks through while it records, and a builder writes and tests the adapter; the user stays signed in as themselves. Don't ask them to install or record anything in words: the page it opens tells them.
+4. Nothing on GitHub: read the web app itself. Call site_scan on the app's page (where signing in leads, often app. or a path like /app or /login; fetch the home page to find it). It lists the hosts the app's JavaScript calls, its sign-in request and the endpoint paths. If a host is behind sign-in, the endpoints still show. Pick the sign-in and the calls the goal needs, write the manifest, and test live; adapter_test with live = true and http.send lets you probe an endpoint to see its shape. Scan again with scripts = [...] for chunks the first scan names.
+5. Only if the app's code gives nothing to go on, or sign-in needs a browser, learn it from the user's browser: call browser_teach with the page to start on, the goal, and three to five short steps saying what to click so the site calls the API the goal needs ("Open Calendar", "Go forward two weeks", "Open one game"). thumbs opens Chrome on the site, the user clicks through while it records, and a builder writes and tests the adapter; the user stays signed in as themselves. Don't ask them to install or record anything in words: the page it opens tells them.
 
 Every few steps call note with one short line on what you found or are doing, written for the user, such as "Teamworks has no public API; reading an open source client's calls". Keep notes under 70 characters, and don't repeat yourself.
 
@@ -137,14 +139,16 @@ A tool script reads the global `args` and returns its answer. Call operations as
 Test with adapter_test with live = true and fix until the goal's tool gives the right answer. Then reply with: the tools you made and what each answers, the live answer to the goal, and anything the user still has to do. Then stop.
 "#;
 
-/// `adapter_research`, `credential_ask`, `note`, `github_search` and `fetch`.
+/// `adapter_research`, `credential_ask`, `note`, `github_search`, `fetch`
+/// and `site_scan`.
 pub fn tools(learn: Arc<Learn>) -> Vec<Arc<dyn Tool>> {
     vec![
         Arc::new(Research(learn.clone())),
         Arc::new(CredentialAsk(learn.clone())),
         Arc::new(Note),
         Arc::new(GithubSearch(learn.clone())),
-        Arc::new(Fetch(learn)),
+        Arc::new(Fetch(learn.clone())),
+        Arc::new(crate::scan::SiteScan(learn)),
     ]
 }
 
@@ -155,7 +159,7 @@ const FETCH_SHOW: usize = 40_000;
 const HITS: usize = 15;
 
 /// Whether `url` is one `fetch` may read: public https, or loopback for tests.
-fn fetchable(url: &str) -> bool {
+pub(crate) fn fetchable(url: &str) -> bool {
     url.starts_with("https://") || url.starts_with("http://127.0.0.1")
 }
 
