@@ -16,6 +16,7 @@ pub mod map;
 pub mod net;
 pub mod openapi;
 pub mod research;
+pub mod scan;
 mod sched;
 pub mod teach;
 pub mod testsite;
