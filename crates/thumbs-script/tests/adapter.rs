@@ -337,3 +337,58 @@ async fn a_manifest_says_how_to_log_in() {
         Some("username=a%2Bb%40example.com&password=p%26ss%20word")
     );
 }
+
+#[tokio::test]
+async fn a_manifest_lists_a_sign_in_of_several_steps() {
+    let d = tempfile::tempdir().unwrap();
+    std::fs::write(
+        d.path().join("adapter.lua"),
+        r#"return {
+          name = "club", hosts = {"id.example.com", "app.example.com"},
+          auth = {
+            steps = {
+              {url = "https://id.example.com/api/authn",
+               headers = {["Content-Type"] = "application/json"},
+               body = '{"username": "{{cred:email}}", "password": "{{cred:password}}"}',
+               take = {session = {json = "sessionToken"}}},
+              {method = "GET",
+               url = "https://id.example.com/authorize?client_id=abc1&code_challenge={{pkce:challenge}}&state={{random:state}}&sessionToken={{session}}",
+               take = {code = {query = "code"}}},
+              {url = "https://app.example.com/token", headers = {}, take = {},
+               body = "code={{code}}&code_verifier={{pkce:verifier}}"},
+            },
+            token = {json = "access_token"},
+          },
+        }"#,
+    )
+    .unwrap();
+    let vault = Arc::new(MemVault::default());
+    use thumbs_script::auth::Vault;
+    vault.set("club", "cred:email", "a@example.com").unwrap();
+    vault.set("club", "cred:password", "pw").unwrap();
+    let a = Adapter::load(d.path(), net(), vault).await.unwrap();
+    let auth = a.connect.auth.as_ref().expect("auth from the manifest");
+    assert!(auth.recipe.replays());
+    let steps = auth.steps().unwrap();
+    assert_eq!(steps.len(), 3);
+    assert_eq!(steps[1].method, "GET");
+    assert_eq!(
+        steps[0].take["session"].json.as_deref(),
+        Some("sessionToken")
+    );
+    assert_eq!(steps[1].take["code"].query.as_deref(), Some("code"));
+    assert!(steps[2].take.is_empty());
+    // The first request fills from the vault; the later ones need what
+    // the earlier ones take.
+    let run = auth.start().unwrap();
+    let first = auth.request(&steps[0], &run).unwrap();
+    assert_eq!(
+        first.body.as_deref(),
+        Some(r#"{"username": "a@example.com", "password": "pw"}"#)
+    );
+    let e = auth.request(&steps[1], &run).unwrap_err();
+    assert!(
+        e.contains("no session") && e.contains("no earlier step"),
+        "{e}"
+    );
+}
