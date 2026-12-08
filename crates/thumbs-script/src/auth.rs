@@ -130,6 +130,10 @@ impl Vault for FileVault {
 #[cfg(target_os = "macos")]
 pub struct KeychainVault;
 
+/// How long a keychain read may wait, on a dialog the user answers.
+#[cfg(target_os = "macos")]
+const KEYCHAIN_WAIT: std::time::Duration = std::time::Duration::from_secs(60);
+
 #[cfg(target_os = "macos")]
 impl KeychainVault {
     const NAMES: &'static str = "_names";
@@ -148,10 +152,25 @@ impl KeychainVault {
 #[cfg(target_os = "macos")]
 impl Vault for KeychainVault {
     fn get(&self, adapter: &str, name: &str) -> Option<String> {
-        let b =
-            security_framework::passwords::get_generic_password(&format!("thumbs:{adapter}"), name)
-                .ok()?;
-        String::from_utf8(b).ok()
+        // A read can wait on a dialog asking the user to allow it, or never
+        // answer where the keychain is out of reach: don't hang the harness.
+        let (service, account) = (format!("thumbs:{adapter}"), name.to_string());
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let got = security_framework::passwords::get_generic_password(&service, &account);
+            let _ = tx.send(got.ok().and_then(|b| String::from_utf8(b).ok()));
+        });
+        match rx.recv_timeout(KEYCHAIN_WAIT) {
+            Ok(v) => v,
+            Err(_) => {
+                eprintln!(
+                    "thumbs: the keychain didn't answer for thumbs:{adapter} {name} in {}s; \
+                     allow thumbs in the keychain dialog, or check the keychain is unlocked",
+                    KEYCHAIN_WAIT.as_secs()
+                );
+                None
+            }
+        }
     }
     fn set(&self, adapter: &str, name: &str, value: &str) -> Result<(), String> {
         let service = format!("thumbs:{adapter}");
