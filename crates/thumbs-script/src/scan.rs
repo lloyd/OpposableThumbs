@@ -759,7 +759,16 @@ enum Part {
 /// (`__webpack_require__.u = e => "static/js/" + {id: name}[e] + "." + {id: hash}[e] + ".js"`),
 /// as (name, URL), named chunks first.  The public path (`.p = "..."`)
 /// roots them; without one they hang off the script's base like any chunk.
+#[cfg(test)]
 fn webpack_chunks(code: &str, page: &str, script: &str) -> Vec<(String, String)> {
+    chunk_map(code, page, script)
+        .into_iter()
+        .map(|(_, n, u)| (n, u))
+        .collect()
+}
+
+/// [`webpack_chunks`] with each chunk's id: (id, name, URL).
+fn chunk_map(code: &str, page: &str, script: &str) -> Vec<(String, String, String)> {
     let public = ["\".p=\"", ".p=\"", ".p='"]
         .iter()
         .filter_map(|pat| code.find(pat).map(|i| i + pat.len()))
@@ -861,7 +870,7 @@ fn webpack_chunks(code: &str, page: &str, script: &str) -> Vec<(String, String)>
                 None => resolve(&file, page, script),
             };
             if let Some(url) = url {
-                out.push((name.unwrap_or_else(|| id.clone()), url));
+                out.push((id.clone(), name.unwrap_or_else(|| id.clone()), url));
             }
         }
     }
@@ -876,8 +885,8 @@ fn webpack_chunks(code: &str, page: &str, script: &str) -> Vec<(String, String)>
             0
         }
     };
-    out.sort_by_key(|(n, _)| rank(n));
-    out.dedup_by(|a, b| a.1 == b.1);
+    out.sort_by_key(|(_, n, _)| rank(n));
+    out.dedup_by(|a, b| a.2 == b.2);
     out
 }
 
@@ -1002,6 +1011,32 @@ fn split_commas(s: &str) -> Vec<&str> {
     out
 }
 
+/// The chunk ids `code` loads on demand: webpack's `x.e("12")` or `x.e(12)`.
+fn chunk_refs(code: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut from = 0;
+    while let Some(i) = code[from..].find(".e(") {
+        let at = from + i + 3;
+        from = at;
+        let quoted = code[at..].starts_with(['"', '\'']);
+        let rest = code[at..].trim_start_matches(['"', '\'']);
+        let id: String = rest
+            .chars()
+            .take_while(|c| c.is_ascii_alphanumeric() || *c == '_' || *c == '-')
+            .collect();
+        let after = rest[id.len()..].chars().next();
+        let literal = quoted || id.chars().all(|c| c.is_ascii_digit());
+        if !id.is_empty()
+            && literal
+            && matches!(after, Some('"' | '\'' | ')'))
+            && !out.contains(&id)
+        {
+            out.push(id);
+        }
+    }
+    out
+}
+
 /// Reads the page at `url`, the scripts it loads, the chunks those load,
 /// and `more`; returns the report and how many endpoints it found.
 pub async fn scan(
@@ -1014,9 +1049,16 @@ pub async fn scan(
     read(&body, &mut found);
     let mut seen: BTreeSet<String> = BTreeSet::new();
     let mut queue: Vec<String> = scripts(&body, &at);
-    queue.extend(more);
+    queue.extend(more.iter().cloned());
     // Chunks webpack can load, by name, read after everything else found.
     let mut named: Vec<(String, String)> = Vec::new();
+    // Every chunk id the runtimes name, to follow a chunk's own `.e(id)`.
+    let mut ids: BTreeMap<String, String> = BTreeMap::new();
+    // The scripts asked for, and the chunks they load: read before the rest.
+    let mut wanted: BTreeSet<String> = more.iter().cloned().collect();
+    let mut deps: Vec<(String, String)> = Vec::new();
+    // What each chunk is called in the report.
+    let mut label: BTreeMap<String, String> = BTreeMap::new();
     let mut read_files = if at == url {
         vec![url.to_string()]
     } else {
@@ -1026,10 +1068,18 @@ pub async fn scan(
     while seen.len() < SCRIPTS {
         if queue.is_empty() {
             let room = SCRIPTS - seen.len();
-            let next: Vec<String> = named
+            let next: Vec<String> = deps
                 .iter()
+                .chain(named.iter())
                 .map(|(_, u)| u.clone())
                 .filter(|u| !seen.contains(u))
+                .fold(Vec::new(), |mut v, u| {
+                    if !v.contains(&u) {
+                        v.push(u);
+                    }
+                    v
+                })
+                .into_iter()
                 .take(room.min(10))
                 .collect();
             if next.is_empty() {
@@ -1072,9 +1122,33 @@ pub async fn scan(
                 }
                 Ok(r) if r.status < 400 && r.body.len() <= SCRIPT_MAX => {
                     read(&r.body, &mut found);
-                    for (n, c) in webpack_chunks(&r.body, &at, &u) {
+                    for (id, n, c) in chunk_map(&r.body, &at, &u) {
+                        ids.entry(id).or_insert_with(|| c.clone());
+                        label.entry(c.clone()).or_insert_with(|| n.clone());
                         if !named.iter().any(|(_, k)| *k == c) {
                             named.push((n, c));
+                        }
+                    }
+                    // The chunks this one loads: next if it was asked for,
+                    // else after the rest, under its name.
+                    let parent = label
+                        .get(&u)
+                        .cloned()
+                        .unwrap_or_else(|| u.rsplit('/').next().unwrap_or(&u).to_string());
+                    for id in chunk_refs(&r.body) {
+                        let Some(c) = ids.get(&id).cloned() else {
+                            continue;
+                        };
+                        if seen.contains(&c) {
+                            continue;
+                        }
+                        let name = format!("{parent} → {id}");
+                        label.entry(c.clone()).or_insert_with(|| name.clone());
+                        if wanted.contains(&u) {
+                            wanted.insert(c.clone());
+                            deps.push((name, c));
+                        } else if !named.iter().any(|(_, k)| *k == c) {
+                            named.push((name, c));
                         }
                     }
                     queue.extend(
@@ -1082,7 +1156,12 @@ pub async fn scan(
                             .into_iter()
                             .filter(|c| !seen.contains(c)),
                     );
-                    read_files.push(format!("{u}  ({} KB)", r.body.len() / 1024));
+                    match label.get(&u) {
+                        Some(l) if !u.contains(l.as_str()) => {
+                            read_files.push(format!("{u}  ({} KB, {l})", r.body.len() / 1024))
+                        }
+                        _ => read_files.push(format!("{u}  ({} KB)", r.body.len() / 1024)),
+                    }
                 }
                 Ok(r) => read_files.push(format!(
                     "{u}  (skipped: {}, {} KB)",
@@ -1119,7 +1198,11 @@ pub async fn scan(
             text.push_str(&format!("  {u}\n"));
         }
     }
-    let unread: Vec<&(String, String)> = named.iter().filter(|(_, u)| !seen.contains(u)).collect();
+    let unread: Vec<&(String, String)> = deps
+        .iter()
+        .chain(named.iter())
+        .filter(|(_, u)| !seen.contains(u))
+        .collect();
     if !unread.is_empty() {
         text.push_str(&format!(
             "\nChunks of the app not read ({}); scan again with the ones your goal needs in scripts:\n",
@@ -1280,5 +1363,11 @@ function f(t){return {clientId:t.clientId}}
                 ),
             ]
         );
+    }
+
+    #[test]
+    fn a_chunk_names_the_chunks_it_loads() {
+        let code = r#"let c=(0,d.lazy)(()=>Promise.all([t.e("7490"),t.e('475'),t.e(12)]).then(t.bind(t,80747)));x.e(y)"#;
+        assert_eq!(chunk_refs(code), ["7490", "475", "12"]);
     }
 }
