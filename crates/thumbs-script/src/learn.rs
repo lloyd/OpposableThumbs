@@ -102,6 +102,8 @@ const TASK: &str = r#"You build an adapter: Lua that answers questions from a si
                 body = '{"email": "{{cred:email}}", "password": "{{cred:password}}"}'},
        token = {json = "auth.access_token"},  -- or {cookie = "sid"}
        send = {header = "Authorization", prefix = "Bearer "},
+       -- a sign-in of several requests lists them as steps = {{url=..., take = {code = {query = "code"}}}, ...}
+       -- instead of login; later steps use {{code}}, {{pkce:challenge}}, {{pkce:verifier}}, {{random:state}}
      },
      operations = {                          -- one GET or POST each, become tools NAME_op
        events = {path = "/api/teams/{team}/events", query = {"from", "to"}, description = "..."},
@@ -524,15 +526,20 @@ impl AdapterTest {
         c.kv = Arc::new(MemKv::default());
         if let Some(auth) = &a.connect.auth {
             let vault = MemVault::default();
-            let text = match &auth.recipe.login {
-                Some(l) => format!(
-                    "{} {:?} {}",
-                    l.url,
-                    l.headers,
-                    l.body.as_deref().unwrap_or("")
-                ),
-                None => String::new(),
-            };
+            let text = auth
+                .steps()
+                .unwrap_or_default()
+                .iter()
+                .map(|l| {
+                    format!(
+                        "{} {:?} {}",
+                        l.url,
+                        l.headers,
+                        l.body.as_deref().unwrap_or("")
+                    )
+                })
+                .collect::<Vec<_>>()
+                .join(" ");
             for name in text
                 .split("{{")
                 .skip(1)

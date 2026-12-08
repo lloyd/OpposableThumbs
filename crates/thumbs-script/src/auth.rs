@@ -7,6 +7,14 @@
 //!
 //! Placeholders (`{{cred:password}}`) are filled only in the login request,
 //! never in a script's own.
+//!
+//! A sign-in that takes several requests, such as OAuth's authorization
+//! code flow, lists them as `steps`.  Each step can `take` values from its
+//! response (a JSON path, a cookie, a header, a query parameter of the
+//! redirect it answers with, or a hidden form input) for later steps to use
+//! as `{{name}}`.  The harness makes `{{pkce:verifier}}`,
+//! `{{pkce:challenge}}` (S256) and any `{{random:name}}` itself, carries
+//! cookies from step to step, and takes the token from the last response.
 
 use std::collections::BTreeMap;
 use std::path::PathBuf;
@@ -184,7 +192,10 @@ pub struct Recipe {
     /// the token comes some other way, such as `device`.
     #[serde(default)]
     pub login: Option<Login>,
-    /// Where the token is in the login's response.
+    /// A sign-in of several requests, run in order in place of `login`.
+    #[serde(default, deserialize_with = "crate::adapter::list")]
+    pub steps: Vec<Login>,
+    /// Where the token is in the login's response (the last step's).
     #[serde(default)]
     pub token: Source,
     /// OAuth's device flow: the user approves a code on the site, in their
@@ -202,6 +213,13 @@ pub struct Recipe {
     /// Statuses that mean the token has expired.
     #[serde(default = "renew", deserialize_with = "crate::adapter::list")]
     pub renew: Vec<u16>,
+}
+
+impl Recipe {
+    /// Whether the harness signs in by replaying requests: a `login` or `steps`.
+    pub fn replays(&self) -> bool {
+        self.login.is_some() || !self.steps.is_empty()
+    }
 }
 
 fn renew() -> Vec<u16> {
@@ -226,6 +244,9 @@ pub struct Login {
     pub headers: BTreeMap<String, String>,
     #[serde(default)]
     pub body: Option<String>,
+    /// Values this step's response gives later steps, by name.
+    #[serde(default, deserialize_with = "crate::adapter::map")]
+    pub take: BTreeMap<String, Source>,
 }
 
 fn post() -> String {
@@ -241,6 +262,12 @@ pub struct Source {
     pub cookie: Option<String>,
     #[serde(default)]
     pub header: Option<String>,
+    /// A parameter in the query or fragment of the redirect's Location.
+    #[serde(default)]
+    pub query: Option<String>,
+    /// The value of the HTML input with this name, such as a CSRF field.
+    #[serde(default)]
+    pub input: Option<String>,
 }
 
 #[derive(Clone, Debug, Default, Deserialize, Serialize)]
@@ -324,14 +351,56 @@ impl Auth {
         }
     }
 
-    /// The login request, its placeholders filled from the vault.
-    pub fn login_request(&self) -> Result<HttpRequest, String> {
-        let Some(l) = &self.recipe.login else {
-            return Err(format!(
+    /// The requests a sign-in takes: its `steps`, or its one `login`.
+    pub fn steps(&self) -> Result<Vec<Login>, String> {
+        if !self.recipe.steps.is_empty() {
+            return Ok(self.recipe.steps.clone());
+        }
+        match &self.recipe.login {
+            Some(l) => Ok(vec![l.clone()]),
+            None => Err(format!(
                 "{} is not signed in: call sign_in with connection {}",
                 self.adapter, self.adapter
-            ));
+            )),
+        }
+    }
+
+    /// A fresh sign-in: the values the harness makes for it.
+    pub fn start(&self) -> Result<Run, String> {
+        let mut run = Run::default();
+        let verifier = b64url(&random(32)?);
+        let challenge = {
+            use sha2::Digest;
+            b64url(&sha2::Sha256::digest(verifier.as_bytes()))
         };
+        run.vars.insert("pkce:verifier".into(), verifier);
+        run.vars.insert("pkce:challenge".into(), challenge);
+        for step in self.steps()? {
+            let texts = [Some(&step.url), step.body.as_ref()]
+                .into_iter()
+                .flatten()
+                .chain(step.headers.values());
+            for t in texts {
+                for name in placeholders(t) {
+                    if name.starts_with("random:") && !run.vars.contains_key(name) {
+                        run.vars.insert(name.to_string(), b64url(&random(16)?));
+                    }
+                }
+            }
+        }
+        Ok(run)
+    }
+
+    /// The one login request, its placeholders filled from the vault.
+    pub fn login_request(&self) -> Result<HttpRequest, String> {
+        let steps = self.steps()?;
+        self.request(&steps[0], &self.start()?)
+    }
+
+    /// A step's request, its placeholders filled from what earlier steps
+    /// took, what the harness made, and the vault, and the cookies the
+    /// sign-in has been given so far added.
+    pub fn request(&self, l: &Login, run: &Run) -> Result<HttpRequest, String> {
         let json = l
             .body
             .as_deref()
@@ -345,13 +414,25 @@ impl Auth {
             let mut rest = text;
             while let Some(i) = rest.find("{{") {
                 let Some(j) = rest[i..].find("}}") else { break };
-                let name = &rest[i + 2..i + j];
-                let value = self.vault.get(&self.adapter, name).ok_or_else(|| {
-                    format!(
-                        "no {name} for {} in the vault: teach it the site again",
-                        self.adapter
-                    )
-                })?;
+                let name = rest[i + 2..i + j].trim();
+                let value = run
+                    .vars
+                    .get(name)
+                    .cloned()
+                    .or_else(|| self.vault.get(&self.adapter, name))
+                    .ok_or_else(|| {
+                        if name.starts_with("cred:") || name.starts_with("secret:") {
+                            format!(
+                                "no {name} for {} in the vault: teach it the site again",
+                                self.adapter
+                            )
+                        } else {
+                            format!(
+                                "no {name} for {}: no earlier step takes it, and the vault has none",
+                                self.adapter
+                            )
+                        }
+                    })?;
                 out.push_str(&rest[..i]);
                 out.push_str(&match how {
                     Fill::Raw => value,
@@ -374,49 +455,280 @@ impl Auth {
         } else {
             Fill::Raw
         };
+        let url = fill(&l.url, Fill::Form)?;
+        let mut headers: Vec<(String, String)> = l
+            .headers
+            .iter()
+            .map(|(k, v)| Ok((k.clone(), fill(v, Fill::Raw)?)))
+            .collect::<Result<_, String>>()?;
+        let jar = run.cookies_for(&url);
+        if !jar.is_empty() {
+            match headers
+                .iter_mut()
+                .find(|(k, _)| k.eq_ignore_ascii_case("cookie"))
+            {
+                Some((_, v)) => *v = format!("{v}; {jar}"),
+                None => headers.push(("Cookie".into(), jar)),
+            }
+        }
         Ok(HttpRequest {
             method: l.method.to_ascii_uppercase(),
-            url: fill(&l.url, Fill::Form)?,
-            headers: l
-                .headers
-                .iter()
-                .map(|(k, v)| Ok((k.clone(), fill(v, Fill::Raw)?)))
-                .collect::<Result<_, String>>()?,
+            url,
+            headers,
             body: l.body.as_deref().map(|b| fill(b, body_how)).transpose()?,
         })
     }
 
+    /// Keeps what a step's response gives: its cookies, and each value
+    /// the step takes.  Errs naming the first value it could not find.
+    pub fn take(
+        &self,
+        l: &Login,
+        url: &str,
+        resp: &HttpResponse,
+        run: &mut Run,
+    ) -> Result<(), String> {
+        run.keep_cookies(url, resp);
+        for (name, from) in &l.take {
+            let v = read(from, resp).ok_or_else(|| {
+                format!(
+                    "the response to {} {} has no {name} where the manifest says ({})",
+                    l.method.to_ascii_uppercase(),
+                    l.url.split('?').next().unwrap_or(""),
+                    describe(from)
+                )
+            })?;
+            run.vars.insert(name.clone(), v);
+        }
+        Ok(())
+    }
+
     /// The token in a login's response.
     pub fn token_from(&self, resp: &HttpResponse) -> Option<String> {
-        let from = &self.recipe.token;
-        if let Some(c) = &from.cookie {
-            return resp
-                .headers
-                .iter()
-                .filter(|(k, _)| k.eq_ignore_ascii_case("set-cookie"))
-                .find_map(|(_, v)| {
-                    let (n, val) = v.split(';').next()?.split_once('=')?;
-                    (n.trim() == c).then(|| val.trim().to_string())
-                });
-        }
-        if let Some(h) = &from.header {
-            return resp
-                .headers
-                .iter()
-                .find(|(k, _)| k.eq_ignore_ascii_case(h))
-                .map(|(_, v)| v.clone());
-        }
-        let path = from.json.as_deref()?;
-        let mut v: Json = serde_json::from_str(&resp.body).ok()?;
-        for part in path.split('.') {
-            v = v.get(part)?.clone();
-        }
-        match v {
-            Json::String(s) => Some(s),
-            Json::Number(n) => Some(n.to_string()),
-            _ => None,
+        read(&self.recipe.token, resp)
+    }
+}
+
+/// What one sign-in has made and been given so far.  Its values are as
+/// secret as the token: they are never shown or kept.
+#[derive(Default)]
+pub struct Run {
+    pub vars: BTreeMap<String, String>,
+    /// (domain, name, value)
+    jar: Vec<(String, String, String)>,
+}
+
+impl Run {
+    /// Every value, so errors can hide them.
+    pub fn values(&self) -> Vec<String> {
+        self.vars
+            .values()
+            .cloned()
+            .chain(self.jar.iter().map(|(_, _, v)| v.clone()))
+            .collect()
+    }
+
+    fn keep_cookies(&mut self, url: &str, resp: &HttpResponse) {
+        let host = host_of(url);
+        for (_, v) in resp
+            .headers
+            .iter()
+            .filter(|(k, _)| k.eq_ignore_ascii_case("set-cookie"))
+        {
+            let mut parts = v.split(';');
+            let Some((n, val)) = parts.next().and_then(|p| p.split_once('=')) else {
+                continue;
+            };
+            let domain = parts
+                .filter_map(|a| a.split_once('='))
+                .find(|(k, _)| k.trim().eq_ignore_ascii_case("domain"))
+                .map(|(_, d)| d.trim().trim_start_matches('.').to_ascii_lowercase())
+                .unwrap_or_else(|| host.clone());
+            let (n, val) = (n.trim().to_string(), val.trim().to_string());
+            self.jar.retain(|(d, k, _)| !(d == &domain && k == &n));
+            if !val.is_empty() {
+                self.jar.push((domain, n, val));
+            }
         }
     }
+
+    fn cookies_for(&self, url: &str) -> String {
+        let host = host_of(url);
+        self.jar
+            .iter()
+            .filter(|(d, _, _)| host == *d || host.ends_with(&format!(".{d}")))
+            .map(|(_, n, v)| format!("{n}={v}"))
+            .collect::<Vec<_>>()
+            .join("; ")
+    }
+}
+
+fn host_of(url: &str) -> String {
+    reqwest::Url::parse(url)
+        .ok()
+        .and_then(|u| u.host_str().map(str::to_ascii_lowercase))
+        .unwrap_or_default()
+}
+
+/// The names of the `{{placeholders}}` in `text`.
+fn placeholders(text: &str) -> Vec<&str> {
+    let mut out = Vec::new();
+    let mut rest = text;
+    while let Some(i) = rest.find("{{") {
+        let Some(j) = rest[i..].find("}}") else { break };
+        out.push(rest[i + 2..i + j].trim());
+        rest = &rest[i + j + 2..];
+    }
+    out
+}
+
+fn describe(from: &Source) -> String {
+    [
+        from.json.as_ref().map(|v| format!("json {v}")),
+        from.cookie.as_ref().map(|v| format!("cookie {v}")),
+        from.header.as_ref().map(|v| format!("header {v}")),
+        from.query.as_ref().map(|v| format!("query {v}")),
+        from.input.as_ref().map(|v| format!("input {v}")),
+    ]
+    .into_iter()
+    .flatten()
+    .collect::<Vec<_>>()
+    .join(", ")
+}
+
+/// The value `from` names in `resp`.
+pub fn read(from: &Source, resp: &HttpResponse) -> Option<String> {
+    let header = |name: &str| {
+        resp.headers
+            .iter()
+            .find(|(k, _)| k.eq_ignore_ascii_case(name))
+            .map(|(_, v)| v.clone())
+    };
+    if let Some(c) = &from.cookie {
+        return resp
+            .headers
+            .iter()
+            .filter(|(k, _)| k.eq_ignore_ascii_case("set-cookie"))
+            .find_map(|(_, v)| {
+                let (n, val) = v.split(';').next()?.split_once('=')?;
+                (n.trim() == c).then(|| val.trim().to_string())
+            });
+    }
+    if let Some(h) = &from.header {
+        return header(h);
+    }
+    if let Some(q) = &from.query {
+        let loc = header("location")?;
+        let u = reqwest::Url::parse("https://base.invalid/")
+            .ok()?
+            .join(&loc)
+            .ok()?;
+        let in_query = u
+            .query_pairs()
+            .find(|(k, _)| k == q)
+            .map(|(_, v)| v.into_owned());
+        return in_query.or_else(|| {
+            let frag = u.fragment()?;
+            url_pairs(frag).find(|(k, _)| k == q).map(|(_, v)| v)
+        });
+    }
+    if let Some(name) = &from.input {
+        return input(&resp.body, name);
+    }
+    let path = from.json.as_deref()?;
+    let mut v: Json = serde_json::from_str(&resp.body).ok()?;
+    for part in path.split('.') {
+        v = match &v {
+            Json::Array(a) => a.get(part.parse::<usize>().ok()?)?.clone(),
+            _ => v.get(part)?.clone(),
+        };
+    }
+    match v {
+        Json::String(s) => Some(s),
+        Json::Number(n) => Some(n.to_string()),
+        _ => None,
+    }
+}
+
+fn url_pairs(s: &str) -> impl Iterator<Item = (String, String)> + '_ {
+    reqwest::Url::parse(&format!("https://base.invalid/?{s}"))
+        .map(|u| {
+            u.query_pairs()
+                .map(|(k, v)| (k.into_owned(), v.into_owned()))
+                .collect::<Vec<_>>()
+        })
+        .unwrap_or_default()
+        .into_iter()
+}
+
+/// The value of the `<input>` named `name` in an HTML page.
+fn input(html: &str, name: &str) -> Option<String> {
+    let mut rest = html;
+    while let Some(i) = rest.find("<input") {
+        let tag_end = rest[i..].find('>').map(|j| i + j)?;
+        let tag = &rest[i..tag_end];
+        if attr(tag, "name").as_deref() == Some(name) {
+            return Some(unescape(&attr(tag, "value").unwrap_or_default()));
+        }
+        rest = &rest[tag_end..];
+    }
+    None
+}
+
+fn attr(tag: &str, name: &str) -> Option<String> {
+    let lower = tag.to_ascii_lowercase();
+    let mut from = 0;
+    while let Some(i) = lower[from..].find(&format!("{name}=")) {
+        let at = from + i;
+        from = at + name.len() + 1;
+        let before = lower[..at].chars().last();
+        if !before.is_some_and(char::is_whitespace) {
+            continue;
+        }
+        let rest = &tag[from..];
+        let quote = rest.chars().next()?;
+        return Some(if quote == '"' || quote == '\'' {
+            rest[1..].split(quote).next()?.to_string()
+        } else {
+            rest.split(|c: char| c.is_whitespace() || c == '/')
+                .next()?
+                .to_string()
+        });
+    }
+    None
+}
+
+fn unescape(s: &str) -> String {
+    s.replace("&quot;", "\"")
+        .replace("&#39;", "'")
+        .replace("&#x27;", "'")
+        .replace("&#x2F;", "/")
+        .replace("&#x3D;", "=")
+        .replace("&lt;", "<")
+        .replace("&gt;", ">")
+        .replace("&amp;", "&")
+}
+
+fn random(n: usize) -> Result<Vec<u8>, String> {
+    let mut b = vec![0u8; n];
+    getrandom::fill(&mut b).map_err(|e| format!("no randomness for the sign-in: {e}"))?;
+    Ok(b)
+}
+
+/// Base64url without padding, as PKCE wants.
+fn b64url(bytes: &[u8]) -> String {
+    const A: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_";
+    let mut out = String::new();
+    for c in bytes.chunks(3) {
+        let n = c
+            .iter()
+            .enumerate()
+            .fold(0u32, |n, (i, b)| n | (*b as u32) << (16 - 8 * i));
+        for i in 0..=c.len() {
+            out.push(A[(n >> (18 - 6 * i) & 63) as usize] as char);
+        }
+    }
+    out
 }
 
 #[derive(Clone, Copy)]

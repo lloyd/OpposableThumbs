@@ -167,32 +167,52 @@ impl Connect {
         {
             return Ok(t);
         }
-        let req = a.login_request()?;
-        let url = self
-            .allowed(&req.url)
-            .map_err(|why| format!("login: {why}"))?;
-        let started = Instant::now();
-        let resp = self
-            .net
-            .send(&req)
-            .await
-            .map_err(|e| format!("login: {}", self.redact(&e)))?;
-        (self.sink)(Event::Auth {
-            what: format!(
-                "login {} {}{}",
-                req.method,
-                url.host_str().unwrap_or(""),
-                url.path()
-            ),
-            status: resp.status,
-            ms: started.elapsed().as_millis() as u64,
-        });
-        if resp.status >= 400 {
-            return Err(format!(
-                "login failed with {}: check the account still works in a browser, then teach the site again",
-                resp.status
-            ));
+        let steps = a.steps()?;
+        let mut run = a.start()?;
+        let mut resp = None;
+        for (n, step) in steps.iter().enumerate() {
+            let req = a.request(step, &run)?;
+            let hide = |text: &str, run: &crate::auth::Run| {
+                let mut all = run.values();
+                all.sort_by_key(|s| std::cmp::Reverse(s.len()));
+                redact(&self.redact(text), &all)
+            };
+            let url = self
+                .allowed(&req.url)
+                .map_err(|why| format!("login: {}", hide(&why, &run)))?;
+            let started = Instant::now();
+            let r = self
+                .net
+                .send(&req)
+                .await
+                .map_err(|e| format!("login: {}", hide(&e, &run)))?;
+            let which = if steps.len() > 1 {
+                format!(" step {} of {}", n + 1, steps.len())
+            } else {
+                String::new()
+            };
+            (self.sink)(Event::Auth {
+                what: format!(
+                    "login{which} {} {}{}",
+                    req.method,
+                    url.host_str().unwrap_or(""),
+                    url.path()
+                ),
+                status: r.status,
+                ms: started.elapsed().as_millis() as u64,
+            });
+            if r.status >= 400 {
+                return Err(format!(
+                    "login{which} failed with {}: check the account still works in a browser, then check that step of the manifest",
+                    r.status
+                ));
+            }
+            if let Err(e) = a.take(step, &req.url, &r, &mut run) {
+                return Err(format!("login{which}: {}", hide(&e, &run)));
+            }
+            resp = Some(r);
         }
+        let resp = resp.ok_or("login has no steps")?;
         let token = a
             .token_from(&resp)
             .ok_or("login answered, but not with a token where the manifest says")?;
@@ -273,7 +293,7 @@ impl Connect {
                     Some(t) => Some(t),
                     // Signed out of a site with no login to replay: public
                     // data still works, and sign_in is how to get the rest.
-                    None if a.recipe.login.is_none() => None,
+                    None if !a.recipe.replays() => None,
                     None => Some(
                         self.login(a, None)
                             .await
@@ -293,7 +313,7 @@ impl Connect {
                 .map_err(|e| format!("http.send: {}", self.redact(&e)))?;
             if let Some(a) = &self.auth
                 && !renewed
-                && a.recipe.login.is_some()
+                && a.recipe.replays()
                 && a.recipe.renew.contains(&resp.status)
             {
                 (self.sink)(Event::Auth {
