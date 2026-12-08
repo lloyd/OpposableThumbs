@@ -1229,3 +1229,110 @@ async fn an_app_with_no_api_is_read_from_its_code_signed_in_through_oauth_and_us
         assert!(!shown.contains(secret), "{secret} shown:\n{shown}");
     }
 }
+
+/// The node's test site, reached as a loopback host the way a node serves it.
+struct Served(thumbs_script::testsite::Site);
+
+const SERVED: &str = "http://127.0.0.1:9/site";
+
+#[async_trait]
+impl Net for Served {
+    async fn send(&self, req: &HttpRequest) -> Result<HttpResponse, String> {
+        let path = req
+            .url
+            .strip_prefix(SERVED)
+            .ok_or_else(|| format!("not the test site: {}", req.url))?;
+        let mut r = req.clone();
+        r.headers.push(("Host".into(), "127.0.0.1:9".into()));
+        Ok(self.0.handle(&r, path))
+    }
+}
+
+#[tokio::test]
+async fn the_test_sites_hub_is_found_in_its_code_and_signed_in_through_its_identity_provider() {
+    use thumbs_script::testsite::{EMAIL, HUB_CLIENT, PASSWORD};
+    let dir = tempfile::tempdir().unwrap();
+    let vault = Arc::new(MemVault::default());
+    vault.set("hub", "cred:email", EMAIL).unwrap();
+    vault.set("hub", "cred:password", PASSWORD).unwrap();
+    let learn = Learn {
+        adapters: Adapters::default(),
+        dir: dir.path().join("adapters"),
+        captures: Arc::new(Store::new(dir.path().join("captures"))),
+        vault: vault.clone(),
+        net: Arc::new(Served(Default::default())),
+        sign_in: Default::default(),
+        research: None,
+        ask: None,
+    };
+    let all = tools(Arc::new(learn));
+    let host = Arc::new(Rec::default());
+    let r = call(
+        &all,
+        &host,
+        "site_scan",
+        json!({"url": format!("{SERVED}/hub/")}),
+    )
+    .await;
+    assert!(r.ok, "{}", r.content);
+    for want in [
+        &format!("clientId: {HUB_CLIENT}") as &str,
+        "issuer: http://127.0.0.1:9/site/id",
+        "redirectUri: http://127.0.0.1:9/site/hub/login/callback",
+        "/api/v1/authn",
+        "/v1/authorize",
+        "/v1/token",
+        "/auth/exchange",
+        "/v1/me/schedule?from={f}&to={t}",
+    ] {
+        assert!(r.content.contains(want), "no {want:?} in:\n{}", r.content);
+    }
+    let manifest = format!(
+        r#"return {{
+  name = "hub", hosts = {{"127.0.0.1:9"}},
+  auth = {{
+    steps = {{
+      {{url = "{SERVED}/id/api/v1/authn", headers = {{["Content-Type"] = "application/json"}},
+       body = '{{"username": "{{{{cred:email}}}}", "password": "{{{{cred:password}}}}"}}',
+       take = {{session = {{json = "sessionToken"}}}}}},
+      {{method = "GET",
+       url = "{SERVED}/id/v1/authorize?client_id={HUB_CLIENT}&response_type=code&scope=openid&redirect_uri=http%3A%2F%2F127.0.0.1%3A9%2Fsite%2Fhub%2Flogin%2Fcallback&state={{{{random:state}}}}&code_challenge={{{{pkce:challenge}}}}&code_challenge_method=S256&sessionToken={{{{session}}}}",
+       take = {{code = {{query = "code"}}}}}},
+      {{url = "{SERVED}/id/v1/token", headers = {{["Content-Type"] = "application/x-www-form-urlencoded"}},
+       body = "grant_type=authorization_code&client_id={HUB_CLIENT}&redirect_uri=http://127.0.0.1:9/site/hub/login/callback&code={{{{code}}}}&code_verifier={{{{pkce:verifier}}}}",
+       take = {{id = {{json = "access_token"}}}}}},
+      {{url = "{SERVED}/hub-api/auth/exchange", headers = {{Authorization = "Bearer {{{{id}}}}"}}}},
+    }},
+    token = {{json = "access_token"}},
+  }},
+  tools = {{next_events = {{description = "The next events", input = {{type = "object", properties = {{}}}}}}}},
+}}"#
+    );
+    let src = format!(
+        r#"local r = http.send{{url = "{SERVED}/hub-api/v1/me/schedule?from=2026-12-10&to=2026-12-31"}}
+return json.decode(r.body).data.items[1]"#
+    );
+    let r = call(
+        &all,
+        &host,
+        "adapter_write",
+        json!({"name": "hub", "manifest": manifest, "tools": {"next_events": src}}),
+    )
+    .await;
+    assert!(r.ok, "{}", r.content);
+    let r = call(
+        &all,
+        &host,
+        "adapter_test",
+        json!({"adapter": "hub", "tool": "next_events", "live": true}),
+    )
+    .await;
+    assert!(
+        r.ok && r.content.contains("vs Real Salt Lake U17"),
+        "{}",
+        r.content
+    );
+    let shown = host.events.lock().unwrap().join("\n");
+    assert!(shown.contains("Signed in (4 steps)"), "{shown}");
+    assert!(!shown.contains(PASSWORD));
+}
