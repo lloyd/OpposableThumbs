@@ -4296,11 +4296,13 @@ version = "0.1.0"
 dependencies = [
  "anyhow",
  "async-trait",
+ "getrandom 0.3.4",
  "lantern",
  "reqwest",
  "security-framework",
  "serde",
  "serde_json",
+ "sha2",
  "tempfile",
  "thumbs-core",
  "thumbs-proto",

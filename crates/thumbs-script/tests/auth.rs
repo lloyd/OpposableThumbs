@@ -320,3 +320,239 @@ async fn a_capture_fills_the_vault_that_the_recipe_reads() {
         "{captured}"
     );
 }
+
+/// An OAuth-style sign-in of five requests: a page with a CSRF field and a
+/// cookie, a password check that answers with a session token, an
+/// authorize redirect carrying a code (PKCE), the code traded for an access
+/// token, and that token exchanged for the API's own.
+#[derive(Default)]
+struct Oauth {
+    challenge: Mutex<String>,
+    seen: Mutex<Vec<HttpRequest>>,
+}
+
+fn b64url(bytes: &[u8]) -> String {
+    const A: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_";
+    let mut out = String::new();
+    for c in bytes.chunks(3) {
+        let n = c
+            .iter()
+            .enumerate()
+            .fold(0u32, |n, (i, b)| n | (*b as u32) << (16 - 8 * i));
+        for i in 0..=c.len() {
+            out.push(A[(n >> (18 - 6 * i) & 63) as usize] as char);
+        }
+    }
+    out
+}
+
+#[async_trait]
+impl Net for Oauth {
+    async fn send(&self, req: &HttpRequest) -> Result<HttpResponse, String> {
+        self.seen.lock().unwrap().push(req.clone());
+        let header = |name: &str| {
+            req.headers
+                .iter()
+                .find(|(k, _)| k.eq_ignore_ascii_case(name))
+                .map(|(_, v)| v.clone())
+                .unwrap_or_default()
+        };
+        let reply = |status: u16, headers: Vec<(&str, String)>, body: String| {
+            Ok(HttpResponse {
+                status,
+                headers: headers
+                    .into_iter()
+                    .map(|(k, v)| (k.to_string(), v))
+                    .collect(),
+                body,
+            })
+        };
+        let no = || reply(403, vec![], "{}".into());
+        let url = reqwest::Url::parse(&req.url).unwrap();
+        let q = |k: &str| {
+            url.query_pairs()
+                .find(|(n, _)| n == k)
+                .map(|(_, v)| v.into_owned())
+                .unwrap_or_default()
+        };
+        match (url.host_str().unwrap(), url.path()) {
+            ("login.example.com", "/signin") => reply(
+                200,
+                vec![("Set-Cookie", "flow=F1; Domain=example.com; Path=/".into())],
+                r#"<form><input type="hidden" name="csrf" value="c&amp;1"><input name=user></form>"#
+                    .into(),
+            ),
+            ("login.example.com", "/api/authn") => {
+                let body: Json = serde_json::from_str(req.body.as_deref().unwrap_or("")).unwrap();
+                if !header("cookie").contains("flow=F1")
+                    || body != json!({"user": EMAIL, "pass": PASSWORD, "csrf": "c&1"})
+                {
+                    return no();
+                }
+                reply(200, vec![], json!({"sessionToken": "st-55e0d1"}).to_string())
+            }
+            ("login.example.com", "/authorize") => {
+                if q("sessionToken") != "st-55e0d1" || q("code_challenge").len() != 43 {
+                    return no();
+                }
+                *self.challenge.lock().unwrap() = q("code_challenge");
+                let loc = format!(
+                    "https://app.example.com/callback?code=code-91aa&state={}",
+                    q("state")
+                );
+                reply(302, vec![("Location", loc)], String::new())
+            }
+            ("login.example.com", "/token") => {
+                let form = req.body.clone().unwrap_or_default();
+                let pairs: Vec<(String, String)> =
+                    reqwest::Url::parse(&format!("https://x.invalid/?{form}"))
+                        .unwrap()
+                        .query_pairs()
+                        .map(|(k, v)| (k.into_owned(), v.into_owned()))
+                        .collect();
+                let get = |k: &str| {
+                    pairs
+                        .iter()
+                        .find(|(n, _)| n == k)
+                        .map(|(_, v)| v.clone())
+                        .unwrap_or_default()
+                };
+                use sha2::Digest;
+                let hashed = b64url(&sha2::Sha256::digest(get("code_verifier").as_bytes()));
+                if get("code") != "code-91aa" || hashed != *self.challenge.lock().unwrap() {
+                    return no();
+                }
+                reply(200, vec![], json!({"access_token": "at-3c0ffee"}).to_string())
+            }
+            ("api.example.com", "/exchange") => {
+                if header("authorization") != "Bearer at-3c0ffee" {
+                    return no();
+                }
+                reply(
+                    200,
+                    vec![],
+                    json!({"data": {"tokens": [{"jwt": "jwt-final-7"}]}}).to_string(),
+                )
+            }
+            ("api.example.com", "/events") => {
+                if header("authorization") != "Bearer jwt-final-7" {
+                    return reply(401, vec![], "{}".into());
+                }
+                reply(200, vec![], json!({"events": [{"title": "vs Real Salt Lake"}]}).to_string())
+            }
+            _ => reply(404, vec![], "{}".into()),
+        }
+    }
+}
+
+#[tokio::test]
+async fn a_sign_in_of_several_steps_passes_values_along() {
+    let site = Arc::new(Oauth::default());
+    let vault = Arc::new(MemVault::default());
+    vault.set("club", "cred:email", EMAIL).unwrap();
+    vault.set("club", "cred:password", PASSWORD).unwrap();
+    // As a Lua manifest arrives: tables, the steps an array.
+    let recipe = recipe(json!({
+        "steps": [
+            {"method": "GET", "url": "https://login.example.com/signin",
+             "take": {"csrf": {"input": "csrf"}}},
+            {"url": "https://login.example.com/api/authn",
+             "headers": {"Content-Type": "application/json"},
+             "body": "{\"user\": \"{{cred:email}}\", \"pass\": \"{{cred:password}}\", \"csrf\": \"{{csrf}}\"}",
+             "take": {"session": {"json": "sessionToken"}}},
+            {"method": "GET",
+             "url": "https://login.example.com/authorize?client_id=app&response_type=code&code_challenge={{pkce:challenge}}&code_challenge_method=S256&state={{random:state}}&sessionToken={{session}}",
+             "take": {"code": {"query": "code"}, "state": {"query": "state"}}},
+            {"url": "https://login.example.com/token",
+             "headers": {"Content-Type": "application/x-www-form-urlencoded"},
+             "body": "grant_type=authorization_code&code={{code}}&code_verifier={{pkce:verifier}}",
+             "take": {"access": {"json": "access_token"}}},
+            {"url": "https://api.example.com/exchange",
+             "headers": {"Authorization": "Bearer {{access}}"}}
+        ],
+        "token": {"json": "data.tokens.0.jwt"}
+    }));
+    let events = Arc::new(Mutex::new(Vec::new()));
+    let sink = events.clone();
+    let mut c = Connect::new(
+        Manifest {
+            name: "club".into(),
+            hosts: vec!["login.example.com".into(), "api.example.com".into()],
+        },
+        site.clone(),
+    );
+    c.auth = Some(Arc::new(Auth::new("club", recipe, vault.clone())));
+    c.sink = Arc::new(move |e| sink.lock().unwrap().push(e));
+    let s = Setup {
+        site: Arc::new(Site::default()),
+        vault: vault.clone(),
+        connect: Arc::new(c),
+        events: events.clone(),
+    };
+    let src = r#"
+        local r = http.send{url = "https://api.example.com/events"}
+        return {status = r.status, title = json.decode(r.body).events[1].title}
+    "#;
+    assert_eq!(
+        go(&s, src).await.unwrap(),
+        json!({"status": 200, "title": "vs Real Salt Lake"})
+    );
+    assert_eq!(vault.get("club", "token").as_deref(), Some("jwt-final-7"));
+    let seen = site.seen.lock().unwrap();
+    assert_eq!(seen.len(), 6, "five steps, then the call: {seen:?}");
+    let shown = format!("{:?}", events.lock().unwrap());
+    assert!(
+        shown.contains("login step 3 of 5 GET login.example.com/authorize"),
+        "{shown}"
+    );
+    for secret in [
+        PASSWORD,
+        EMAIL,
+        "st-55e0d1",
+        "code-91aa",
+        "at-3c0ffee",
+        "jwt-final-7",
+    ] {
+        assert!(!shown.contains(secret), "{secret} in {shown}");
+    }
+}
+
+#[tokio::test]
+async fn a_step_that_finds_nothing_says_which_and_shows_no_secret() {
+    let site = Arc::new(Oauth::default());
+    let vault = Arc::new(MemVault::default());
+    vault.set("club", "cred:email", EMAIL).unwrap();
+    vault.set("club", "cred:password", PASSWORD).unwrap();
+    let recipe = recipe(json!({
+        "steps": [
+            {"method": "GET", "url": "https://login.example.com/signin",
+             "take": {"csrf": {"input": "xsrf_token"}}},
+        ],
+        "token": {"json": "x"}
+    }));
+    let mut c = Connect::new(
+        Manifest {
+            name: "club".into(),
+            hosts: vec!["login.example.com".into(), "api.example.com".into()],
+        },
+        site.clone(),
+    );
+    c.auth = Some(Arc::new(Auth::new("club", recipe, vault.clone())));
+    let s = Setup {
+        site: Arc::new(Site::default()),
+        vault,
+        connect: Arc::new(c),
+        events: Arc::new(Mutex::new(Vec::new())),
+    };
+    let all = go(
+        &s,
+        r#"return http.send{url = "https://api.example.com/events"}"#,
+    )
+    .await
+    .unwrap_err();
+    assert!(
+        all.contains("/signin") && all.contains("xsrf_token"),
+        "{all}"
+    );
+    assert!(!all.contains(PASSWORD));
+}

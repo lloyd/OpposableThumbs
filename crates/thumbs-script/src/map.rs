@@ -248,7 +248,7 @@ impl AdapterMap {
         let names = register(cx, &a, None).await?;
         let saved: Vec<&String> = a.spec.tools.keys().collect();
         let signin = match &a.connect.auth {
-            Some(auth) if auth.recipe.login.is_some() => {
+            Some(auth) if auth.recipe.replays() => {
                 "The harness signs in the first time a call needs it."
             }
             Some(_) => "Call sign_in before anything about the user's own account.",
@@ -500,7 +500,7 @@ impl SignIn {
             .clone()
             .ok_or_else(|| format!("{name} has no sign-in set up; only public data works"))?;
         let Some(d) = auth.recipe.device.clone() else {
-            if auth.recipe.login.is_some() {
+            if auth.recipe.replays() {
                 return Err(format!(
                     "{name} signs in with a login the harness replays, not a code"
                 ));
