@@ -103,14 +103,7 @@ const TOOLS: &[&str] = &[
 
 /// What the researcher is told.  The site and the goal go at the end.
 /// Names the vault may already hold for a connection, told to the researcher.
-const SAVED: &[&str] = &[
-    "cred:email",
-    "cred:username",
-    "cred:user",
-    "cred:login",
-    "cred:password",
-    "token",
-];
+const SAVED: &[&str] = crate::auth::COMMON;
 
 /// Fields that all name the account a login signs in as.
 const LOGIN_NAMES: &[&str] = &["email", "username", "user", "login"];
