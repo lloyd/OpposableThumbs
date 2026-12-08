@@ -29,6 +29,11 @@ pub struct Span {
     pub depth: u8,
     /// Which turn it belongs to, counted from 0; a span before any turn is 0.
     pub turn: usize,
+    /// A model call's tokens: in, out, and how many of in the cache served.
+    pub tokens: [u64; 3],
+    /// What a hover shows beyond the bar: a model call's first token and
+    /// finish, a request's status and size, a tool's input.
+    pub detail: Vec<(&'static str, String)>,
 }
 
 impl Span {
@@ -70,6 +75,9 @@ pub struct Rollup {
     pub tool_calls: usize,
     pub requests: usize,
     pub errors: usize,
+    pub tokens_in: u64,
+    pub tokens_out: u64,
+    pub cached: u64,
 }
 
 impl Timeline {
@@ -83,8 +91,9 @@ impl Timeline {
         self.last = self.last.max(t);
         match kind {
             EventKind::TurnStarted {} => {
-                self.open_turn = Some(self.push(SpanKind::Turn, "turn".into(), t, None, 0));
+                // Counted first, so the turn's own span is in it, not the last.
                 self.turns += 1;
+                self.open_turn = Some(self.push(SpanKind::Turn, "turn".into(), t, None, 0));
             }
             EventKind::TurnEnded { reason, ms, .. } => {
                 if let Some(n) = self.open_turn.take() {
@@ -98,12 +107,38 @@ impl Timeline {
                     s.ms = Some((t - s.start).max(0) as u64);
                 }
             }
-            EventKind::ModelCalled { model, ms, .. } => {
+            EventKind::ModelCalled {
+                model,
+                ms,
+                tokens_in,
+                tokens_out,
+                cached,
+                ttft_ms,
+                finish,
+                ..
+            } => {
                 let start = t - *ms as i64;
-                self.push(SpanKind::Model, model.clone(), start, Some(*ms), 1);
+                let n = self.push(SpanKind::Model, model.clone(), start, Some(*ms), 1);
+                let s = &mut self.spans[n];
+                s.tokens = [*tokens_in, *tokens_out, *cached];
+                if *ttft_ms > 0 {
+                    s.detail.push(("first token", format!("{ttft_ms} ms")));
+                }
+                if !finish.is_empty() {
+                    s.detail.push(("stopped for", finish.replace('_', " ")));
+                }
             }
-            EventKind::ToolCalled { call_id, tool, .. } => {
+            EventKind::ToolCalled {
+                call_id,
+                tool,
+                args,
+                ..
+            } => {
                 let n = self.push(SpanKind::Tool, tool.clone(), t, None, 1);
+                let args = args.trim();
+                if !args.is_empty() && args != "{}" {
+                    self.spans[n].detail.push(("input", args.to_string()));
+                }
                 self.open_tools.push((call_id.clone(), n));
             }
             EventKind::ToolReturned {
@@ -134,9 +169,13 @@ impl Timeline {
                     2,
                 );
                 self.spans[n].ok = request_ok(text);
+                if let Some(b) = request_bytes(text) {
+                    self.spans[n].detail.push(("size", bytes(b)));
+                }
             }
-            EventKind::AgentSpawned { name, .. } => {
+            EventKind::AgentSpawned { name, session } => {
                 let n = self.push(SpanKind::Agent, name.clone(), t, None, 1);
+                self.spans[n].detail.push(("session", session.to_string()));
                 self.open_agents.push((format!("agent:{name}"), n));
             }
             EventKind::InboxReceived { from, .. } => {
@@ -166,6 +205,8 @@ impl Timeline {
             ok: true,
             depth,
             turn: self.turns.saturating_sub(1),
+            tokens: [0; 3],
+            detail: Vec::new(),
         });
         self.spans.len() - 1
     }
@@ -196,6 +237,9 @@ impl Timeline {
                 SpanKind::Model => {
                     r.model_calls += 1;
                     r.model_ms += ms;
+                    r.tokens_in += s.tokens[0];
+                    r.tokens_out += s.tokens[1];
+                    r.cached += s.tokens[2];
                 }
                 SpanKind::Tool => {
                     r.tool_calls += 1;
@@ -281,6 +325,40 @@ fn request_label(text: &str) -> String {
         Some(i) => text[..i].to_string(),
         None => text.to_string(),
     }
+}
+
+/// The body's size from `... 640ms  44665B`.
+fn request_bytes(text: &str) -> Option<u64> {
+    text.split_whitespace()
+        .find_map(|w| w.strip_suffix('B')?.parse().ok())
+}
+
+/// 44665 as 43.6 KB.
+pub fn bytes(n: u64) -> String {
+    match n {
+        0..1024 => format!("{n} B"),
+        1024..1_048_576 => format!("{:.1} KB", n as f64 / 1024.0),
+        _ => format!("{:.1} MB", n as f64 / 1_048_576.0),
+    }
+}
+
+/// A request label's parts: method, host, path, status.
+pub fn request_parts(label: &str) -> (&str, &str, &str, Option<&str>) {
+    let (line, status) = match label.split_once(" -> ") {
+        Some((l, s)) => (l, Some(s.trim())),
+        None => (label, None),
+    };
+    let (method, url) = line.split_once(' ').unwrap_or(("", line));
+    let url = url.trim();
+    let url = url
+        .strip_prefix("https://")
+        .or_else(|| url.strip_prefix("http://"))
+        .unwrap_or(url);
+    let (host, path) = match url.find('/') {
+        Some(i) => (&url[..i], &url[i..]),
+        None => (url, "/"),
+    };
+    (method, host, path, status)
 }
 
 fn request_ok(text: &str) -> bool {
@@ -399,6 +477,9 @@ mod tests {
                 tool_calls: 2,
                 requests: 1,
                 errors: 1,
+                tokens_in: 20,
+                tokens_out: 4,
+                cached: 0,
             }
         );
         assert_eq!(
@@ -411,6 +492,41 @@ mod tests {
                 errors: 1,
             }]
         );
+    }
+
+    #[test]
+    fn a_turn_span_belongs_to_its_own_turn() {
+        let mut t = Timeline::default();
+        let end = || EventKind::TurnEnded {
+            reason: "done".into(),
+            ms: 0,
+            steps: 1,
+            tokens_in: 0,
+            tokens_out: 0,
+            cached: 0,
+        };
+        t.apply(&EventKind::TurnStarted {}, &at(1000));
+        t.apply(&end(), &at(2000));
+        t.apply(&EventKind::TurnStarted {}, &at(30_000));
+        t.apply(&end(), &at(46_000));
+        let turns: Vec<usize> = t.spans.iter().map(|s| s.turn).collect();
+        assert_eq!(turns, vec![0, 1]);
+        // The first turn's waterfall ends where the first turn does.
+        assert_eq!(t.rollup(Some(0)).wall_ms, 1000);
+    }
+
+    #[test]
+    fn a_request_label_splits_into_its_parts() {
+        assert_eq!(
+            request_parts("GET api.github.com/users/lloyd/events/public -> 200"),
+            (
+                "GET",
+                "api.github.com",
+                "/users/lloyd/events/public",
+                Some("200")
+            )
+        );
+        assert_eq!(bytes(44_665), "43.6 KB");
     }
 
     #[test]

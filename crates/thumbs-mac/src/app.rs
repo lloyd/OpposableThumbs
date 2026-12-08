@@ -10,6 +10,7 @@ use eframe::egui::{
 };
 use thumbs_proto::{ClientMsg, ToolSpec};
 
+mod sessions;
 mod tools;
 mod views;
 
@@ -429,7 +430,7 @@ impl App {
         match self.view {
             View::Ask => self.ask(ui),
             View::Tools | View::Sessions => {
-                let pad = if self.view == View::Tools { 0 } else { 20 };
+                let pad = 0;
                 let body = egui::Frame::new()
                     .fill(BONE)
                     .inner_margin(Margin::symmetric(pad, 0));
@@ -1486,6 +1487,33 @@ mod tests {
             ),
         );
         send(4670, ret("d", "adapter_test", 60));
+        send(
+            4700,
+            EventKind::AgentSpawned {
+                name: "research_github".into(),
+                session: "main.research_github".into(),
+            },
+        );
+        send(
+            7800,
+            EventKind::InboxReceived {
+                from: "agent:research_github".into(),
+                text: "done".into(),
+                urgent: false,
+            },
+        );
+        send(9900, model(2050));
+        send(
+            9910,
+            EventKind::TurnEnded {
+                reason: "done".into(),
+                ms: 9900,
+                steps: 5,
+                tokens_in: 0,
+                tokens_out: 0,
+                cached: 0,
+            },
+        );
         let mut h = Harness::builder()
             .with_size(egui::vec2(1280.0, 800.0))
             .with_pixels_per_point(2.0)
@@ -1532,6 +1560,16 @@ mod tests {
             source: Some(
                 "-- Counts a user's public events by repo and by type.\nlocal r = ops.activity_list_public_events_for_user{username = args.username, per_page = 100}\nlocal by_repo, by_type = {}, {}\nfor _, e in ipairs(r.body) do\n  by_repo[e.repo.name] = (by_repo[e.repo.name] or 0) + 1\n  by_type[e.type] = (by_type[e.type] or 0) + 1\nend\nreturn {events = #r.body, by_repo = by_repo, by_type = by_type}\n".into(),
             ),
+            runs: [(410, true), (380, true), (1240, false), (355, true)]
+                .into_iter()
+                .enumerate()
+                .map(|(i, (ms, ok))| thumbs_proto::ToolRun {
+                    session: "soccer".into(),
+                    at: format!("2026-12-07T1{i}:02:00.000Z"),
+                    ms,
+                    ok,
+                })
+                .collect(),
         }))
         .unwrap();
         h.state_mut().go(View::Tools);
@@ -1540,8 +1578,22 @@ mod tests {
         shot(&mut h, "tools.png");
 
         h.state_mut().go(View::Sessions);
+        h.state_mut().turn_pick = Some(0);
         h.run_steps(4);
         shot(&mut h, "sessions.png");
+
+        // The card for the first request, as the pointer would bring it up.
+        h.ctx.data_mut(|d| {
+            d.insert_temp(
+                sessions::hover_id(),
+                sessions::Hover {
+                    row: Some(6),
+                    card: None,
+                },
+            )
+        });
+        h.run_steps(4);
+        shot(&mut h, "sessions-hover.png");
     }
 
     #[test]

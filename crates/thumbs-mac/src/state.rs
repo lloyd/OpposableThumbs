@@ -112,6 +112,8 @@ pub struct Chat {
     pub tools: Vec<ToolSpec>,
     /// What tools run, by name, as the node last sent it: (language, text).
     pub sources: std::collections::BTreeMap<String, (String, Option<String>)>,
+    /// Each tool's calls in every session's trace, as the node last sent them.
+    pub runs: std::collections::BTreeMap<String, Vec<thumbs_proto::ToolRun>>,
     /// This session's events as timed spans, for waterfalls and roll-ups.
     pub timeline: Timeline,
 }
@@ -249,7 +251,9 @@ impl Chat {
                 name,
                 language,
                 source,
+                runs,
             } => {
+                self.runs.insert(name.clone(), runs);
                 self.sources.insert(name, (language, source));
             }
             ServerMsg::Live { .. } => {}
