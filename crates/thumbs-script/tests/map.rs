@@ -24,6 +24,7 @@ struct Rec {
     events: Mutex<Vec<String>>,
     put: Mutex<Vec<String>>,
     spawned: Mutex<Vec<Option<Json>>>,
+    sessions: Mutex<Vec<SessionInfo>>,
 }
 
 #[async_trait]
@@ -52,7 +53,7 @@ impl Host for Rec {
         Ok(())
     }
     fn sessions(&self) -> Vec<SessionInfo> {
-        vec![]
+        self.sessions.lock().unwrap().clone()
     }
     fn tools(&self) -> Vec<ToolSpec> {
         vec![]
@@ -764,6 +765,30 @@ async fn a_researcher_runs_on_its_model_asks_for_a_key_outside_the_chat_and_show
         .filter_map(|v| v.as_str())
         .collect();
     assert!(start.contains(&"credential_ask") && start.contains(&"adapter_write"));
+    // Asked again while that researcher works, it doesn't start a second.
+    host.sessions.lock().unwrap().push(SessionInfo {
+        id: "main.research_teamworks".into(),
+        cwd: String::new(),
+        model: "big".into(),
+        state: thumbs_proto::SessionState::Working,
+        parent: Some("main".into()),
+        name: None,
+        created_at: String::new(),
+        last_seq: 0,
+    });
+    let again = call(
+        &all,
+        &host,
+        "adapter_research",
+        json!({"site": "teamworks.com", "name": "teamworks", "goal": "wait"}),
+    )
+    .await;
+    assert!(
+        again.content.contains("already working"),
+        "{}",
+        again.content
+    );
+    assert_eq!(host.spawned.lock().unwrap().len(), 1);
 
     // The researcher's own calls run in its session; their lines show in main.
     let child = |host: Arc<Rec>| ToolCx {

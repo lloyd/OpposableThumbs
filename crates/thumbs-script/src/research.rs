@@ -411,6 +411,27 @@ impl Tool for Research {
                 "adapter_research needs a site, a name (letters, digits and _) and a goal",
             );
         }
+        // One researcher per connection: a second call while the first
+        // works would race it to the same adapter.
+        let mine = format!("research_{name}");
+        let busy = {
+            let watched = WATCHED.lock().unwrap();
+            cx.host.sessions().into_iter().find(|i| {
+                watched.get(&i.id) == Some(&cx.session)
+                    && {
+                        let last = i.id.rsplit('.').next().unwrap_or(&i.id);
+                        last == mine || last.starts_with(&format!("{mine}-"))
+                    }
+                    && i.state == thumbs_proto::SessionState::Working
+            })
+        };
+        if let Some(i) = busy {
+            return ToolResult::ok(format!(
+                "The researcher (session {}) is already working on {name}; it reports to your \
+                 inbox when the tools work. Don't start another; wait for its report.",
+                i.id
+            ));
+        }
         let mut config = json!({
             "tools": {"start": TOOLS},
             "budget": budget(),
