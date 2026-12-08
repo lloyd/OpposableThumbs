@@ -552,6 +552,24 @@ fn report(pages: &[String], found: &Found) -> String {
         "GraphQL operations",
         found.graphql.iter().take(SHOWN).cloned().collect(),
     );
+    // A sign-in app of its own holds the OAuth client config this one lacks.
+    if found.oauth.is_empty() {
+        let elsewhere: Vec<String> = found
+            .config
+            .iter()
+            .filter(|c| authish(c.split(':').next().unwrap_or("")))
+            .filter_map(|c| c.split_once(": ").map(|(_, v)| v.to_string()))
+            .filter(|v| v.starts_with("http"))
+            .collect();
+        if !elsewhere.is_empty() {
+            out.push_str(&format!(
+                "\nNo OAuth client config here, and signing in looks like its own app: \
+                 site_scan {} for its client id, issuer, redirect URI and sign-in calls. \
+                 Don't take a client id from another service's config.\n",
+                elsewhere.join(" or ")
+            ));
+        }
+    }
     if found.hosts.is_empty() && found.paths.is_empty() {
         out.push_str(
             "\nNo API calls found in these files. The page may load its code from a script \
@@ -1369,5 +1387,19 @@ function f(t){return {clientId:t.clientId}}
     fn a_chunk_names_the_chunks_it_loads() {
         let code = r#"let c=(0,d.lazy)(()=>Promise.all([t.e("7490"),t.e('475'),t.e(12)]).then(t.bind(t,80747)));x.e(y)"#;
         assert_eq!(chunk_refs(code), ["7490", "475", "12"]);
+    }
+
+    #[test]
+    fn with_no_oauth_config_the_report_points_at_the_sign_in_app() {
+        let mut f = Found::default();
+        read(
+            r#"const c={AUTH_URL:"https://id.example-app.net/sign-in",API_BASE:"https://api.example-app.net"};"#,
+            &mut f,
+        );
+        let r = report(&["x".into()], &f);
+        assert!(
+            r.contains("site_scan https://id.example-app.net/sign-in"),
+            "{r}"
+        );
     }
 }

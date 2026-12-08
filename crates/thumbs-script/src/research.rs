@@ -102,6 +102,19 @@ const TOOLS: &[&str] = &[
 ];
 
 /// What the researcher is told.  The site and the goal go at the end.
+/// Names the vault may already hold for a connection, told to the researcher.
+const SAVED: &[&str] = &[
+    "cred:email",
+    "cred:username",
+    "cred:user",
+    "cred:login",
+    "cred:password",
+    "token",
+];
+
+/// Fields that all name the account a login signs in as.
+const LOGIN_NAMES: &[&str] = &["email", "username", "user", "login"];
+
 const TASK: &str = r#"You connect a website so an assistant can answer questions from the user's account on it. You build an adapter: a Lua manifest the harness loads, whose operations become tools, plus saved Lua tools that answer questions in one run. The harness signs in and holds every token and password; you never see one and never ask for one in words.
 
 Research first. web_search finds docs and pages; github_search finds code across public GitHub, which is where unofficial clients of a private API live (search for the API's host, its paths, or the site's name with words like client, api, scraper); fetch reads any public https URL, such as a raw source file, a README or an OpenAPI file. In order of preference:
@@ -441,7 +454,19 @@ impl Tool for Research {
         if let Some(m) = &self.0.research {
             config["model"] = m.clone();
         }
-        let task = format!("{TASK}\nThe site: {site}. Name the adapter {name}. The goal: {goal}\n");
+        let mut task =
+            format!("{TASK}\nThe site: {site}. Name the adapter {name}. The goal: {goal}\n");
+        let held: Vec<&str> = SAVED
+            .iter()
+            .copied()
+            .filter(|n| self.0.vault.get(name, n).is_some())
+            .collect();
+        if !held.is_empty() {
+            task.push_str(&format!(
+                "The vault already holds {} for {name}: write those placeholders, and the harness fills them.\n",
+                held.join(", ")
+            ));
+        }
         crate::map::status(&cx, &format!("Researching how to connect {site}"));
         match cx
             .host
@@ -519,6 +544,19 @@ impl Tool for CredentialAsk {
                 "The vault already holds {name} for {connection}; the harness uses it. \
                  If signing in with it fails, call again with again = true."
             ));
+        }
+        // The account's name kept under another of its names: use that one.
+        if !again && LOGIN_NAMES.contains(&field) {
+            let held = LOGIN_NAMES
+                .iter()
+                .find(|f| self.0.vault.get(connection, &format!("cred:{f}")).is_some());
+            if let Some(f) = held {
+                crate::map::status(&cx, &format!("Using your saved {connection} {f}"));
+                return ToolResult::ok(format!(
+                    "The vault holds the account's name as cred:{f} for {connection}, not {name}: \
+                     write {{{{cred:{f}}}}} in the login where you wrote {{{{{name}}}}}."
+                ));
+            }
         }
         if let Some(url) = input["url"].as_str().filter(|u| u.starts_with("https://")) {
             crate::map::open_browser(url);
