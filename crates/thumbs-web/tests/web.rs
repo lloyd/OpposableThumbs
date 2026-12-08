@@ -162,6 +162,7 @@ async fn start(state: SessionState) -> (SocketAddr, Seen) {
             _ => Err("no such capture".into()),
         })),
         site: None,
+        teach: None,
     };
     tokio::spawn(serve_on(listener, opts));
     (addr, seen)

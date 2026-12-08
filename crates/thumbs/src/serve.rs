@@ -70,13 +70,35 @@ pub async fn node(cf: &ConfigFlags, a: NodeArgs) -> anyhow::Result<()> {
         Arc::new(move |s| thumbs_trace::render_session_html_with(&dir, s, &link));
     let store = setup::captures(&settings);
     let vault = setup::vault(&settings);
-    let capture: CaptureSink = Arc::new(move |msg| {
-        let put: thumbs_script::capture::Put =
-            serde_json::from_value(msg).map_err(|e| format!("bad capture.put: {e}"))?;
-        let line = format!("{} {}", put.exchange.method, put.exchange.url);
-        let moved = store.put_into(put, vault.as_ref())?;
-        Ok(format!("kept {line}, {moved} secrets moved to the vault"))
-    });
+    let desk = thumbs_script::teach::Desk::global();
+    desk.set_base(&format!("http://{addr}"));
+    let capture: CaptureSink = {
+        let desk = desk.clone();
+        Arc::new(move |msg| {
+            let put: thumbs_script::capture::Put =
+                serde_json::from_value(msg).map_err(|e| format!("bad capture.put: {e}"))?;
+            let name = put.capture.clone();
+            let line = format!("{} {}", put.exchange.method, put.exchange.url);
+            // The signed-in session, before cleaning takes it out.
+            let session =
+                thumbs_script::teach::keep_session(&store, vault.as_ref(), &name, &put.exchange)?;
+            let moved = store.put_into(put, vault.as_ref())?;
+            desk.saw(&name);
+            Ok(format!(
+                "kept {line}, {moved} secrets moved to the vault{}",
+                if session { ", session kept" } else { "" }
+            ))
+        })
+    };
+    let teach = {
+        let dir = extension_dir();
+        let (lesson_desk, done_desk) = (desk.clone(), desk.clone());
+        thumbs_web::Teach {
+            page: Arc::new(move |c| thumbs_script::teach::page(c, &dir)),
+            lesson: Arc::new(move |c| lesson_desk.take(c)),
+            done: Arc::new(move |c| done_desk.finish(c)),
+        }
+    };
     thumbs_web::serve_on(
         listener,
         WebOptions {
@@ -85,6 +107,7 @@ pub async fn node(cf: &ConfigFlags, a: NodeArgs) -> anyhow::Result<()> {
             trace_index: Some(trace_index),
             trace_page: Some(trace_page),
             capture: Some(capture),
+            teach: Some(teach),
             site: a.test_site.then(|| {
                 println!(
                     "test site on http://{addr}/site/ (sign in as {} / {})",
@@ -96,6 +119,17 @@ pub async fn node(cf: &ConfigFlags, a: NodeArgs) -> anyhow::Result<()> {
         },
     )
     .await
+}
+
+/// Where the thumbs extension is, for the page that says how to add it:
+/// the `extension` folder of the checkout the binary was built in.
+fn extension_dir() -> String {
+    let exe = std::env::current_exe().unwrap_or_default();
+    exe.ancestors()
+        .map(|d| d.join("extension"))
+        .find(|d| d.join("manifest.json").is_file())
+        .map(|d| d.display().to_string())
+        .unwrap_or_else(|| "the extension folder of your thumbs checkout".into())
 }
 
 /// The made-up site, answering through the node's own listener.

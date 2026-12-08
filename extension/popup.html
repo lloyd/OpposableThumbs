@@ -1,20 +1,62 @@
 <!doctype html>
 <meta charset="utf-8">
 <style>
-  body { font: 13px system-ui, sans-serif; width: 300px; margin: 12px; }
-  label { display: block; margin: 8px 0 2px; color: #555; }
-  input { width: 100%; box-sizing: border-box; padding: 4px; }
-  button { margin-top: 12px; width: 100%; padding: 6px; }
-  #status { margin-top: 10px; color: #333; white-space: pre-wrap; word-break: break-all; }
-  p { color: #555; }
+  body { margin: 0; width: 320px; background: #171D1A; color: #F4F1E9;
+    font: 13px/19px -apple-system, BlinkMacSystemFont, "SF Pro Text", system-ui, sans-serif; }
+  main { padding: 16px 18px 18px; }
+  .head { display: flex; align-items: center; gap: 8px; margin-bottom: 12px; }
+  .word { font: 600 17px Georgia, "New York", serif; letter-spacing: -.01em; }
+  .kicker { font-size: 11px; letter-spacing: .08em; text-transform: uppercase; color: #F28B54; margin-bottom: 4px; }
+  p { margin: 0 0 12px; color: #C9D0C6; }
+  .muted { color: #A8B2A8; font-size: 12px; }
+  .rec { display: flex; align-items: center; gap: 8px; color: #C9D0C6; margin-bottom: 14px; }
+  .dot { width: 8px; height: 8px; border-radius: 99px; background: #F28B54; box-shadow: 0 0 0 3px rgba(242,139,84,.2); }
+  .idle .dot { background: #A7C6A0; box-shadow: 0 0 0 3px rgba(167,198,160,.18); }
+  label { display: block; margin: 0 0 4px; color: #A8B2A8; font-size: 12px; }
+  input { width: 100%; box-sizing: border-box; height: 32px; padding: 0 10px; border-radius: 8px; border: 1px solid #3A473D;
+    background: #222B25; color: #F4F1E9; font: 12px "SF Mono", ui-monospace, Menlo, monospace; margin-bottom: 10px; }
+  button { width: 100%; height: 36px; border-radius: 99px; border: 0; cursor: pointer; font: 600 13px -apple-system, system-ui, sans-serif; }
+  .primary { background: #F28B54; color: #202722; }
+  .primary:hover { background: #F5A072; }
+  .quiet { background: transparent; color: #F4F1E9; border: 1px solid #3A473D; font-weight: 400; margin-top: 8px; }
+  details { margin-top: 12px; color: #A8B2A8; font-size: 12px; }
+  summary { cursor: pointer; margin-bottom: 8px; }
+  #error { color: #E8A096; font-size: 12px; margin-top: 10px; white-space: pre-wrap; word-break: break-word; }
+  [hidden] { display: none !important; }
 </style>
-<p>Start, then use the site as you normally would, signing in fresh, so the
-node sees how you log in.  Secrets are taken out by the node before anything
-is kept.</p>
-<label for="capture">Capture name</label>
-<input id="capture">
-<label for="node">Node</label>
-<input id="node" value="http://127.0.0.1:7878">
-<button id="go">Start capturing this tab</button>
-<div id="status"></div>
+<main>
+  <div class="head">
+    <svg width="22" height="22" viewBox="0 0 24 24" aria-hidden="true"><rect width="24" height="24" rx="6" fill="#2E3830"/><path d="M15.5 5.5a3.6 3.6 0 0 0-3.3 4.9l-5.4 5.4 1.9 1.9 5.4-5.4a3.6 3.6 0 0 0 4.9-3.3l-2.1 2.1-1.9-.6-.6-1.9z" fill="#F28B54"/></svg>
+    <span class="word">thumbs</span>
+  </div>
+
+  <section id="learning" hidden>
+    <div class="kicker" id="site">Learning</div>
+    <p id="goal" class="muted"></p>
+    <div class="rec"><span class="dot"></span><span>Recording</span><span>·</span><span id="seen">0 requests</span></div>
+    <button class="primary" id="done">Done, build my tool</button>
+    <button class="quiet" id="stop">Stop without building</button>
+  </section>
+
+  <section id="recording" hidden>
+    <div class="kicker">Recording this tab</div>
+    <div class="rec"><span class="dot"></span><span id="seen2">0 requests</span></div>
+    <button class="quiet" id="stop2">Stop</button>
+  </section>
+
+  <section id="idle" class="idle" hidden>
+    <div class="rec"><span class="dot"></span><span>Ready</span></div>
+    <p>When thumbs needs to learn a site, it opens it here and shows you what to click. Nothing to do until then.</p>
+    <details>
+      <summary>Teach thumbs this tab yourself</summary>
+      <label for="capture">Name</label>
+      <input id="capture">
+      <label for="node">thumbs at</label>
+      <input id="node" value="http://127.0.0.1:7878">
+      <button class="primary" id="go">Record this tab</button>
+    </details>
+  </section>
+
+  <div id="error"></div>
+</main>
 <script src="popup.js"></script>

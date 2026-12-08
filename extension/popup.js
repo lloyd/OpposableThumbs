@@ -1,16 +1,21 @@
 const $ = (id) => document.getElementById(id);
 
+const requests = (n) => (n === 1 ? "1 request" : `${n} requests`);
+
 function show(res) {
   const s = res && res.state;
-  $("go").textContent = s ? "Stop capturing" : "Start capturing this tab";
-  if (res && !res.ok) {
-    $("status").textContent = res.error;
+  $("learning").hidden = !(s && s.lesson);
+  $("recording").hidden = !(s && !s.lesson);
+  $("idle").hidden = !!s;
+  if (s && s.lesson) {
+    $("site").textContent = `Learning ${s.lesson.site}`;
+    $("goal").textContent = s.lesson.goal || "";
+    $("seen").textContent = requests(s.sent);
   } else if (s) {
-    $("status").textContent =
-      `Capturing "${s.capture}": ${s.sent} sent, ${s.failed} failed\n${s.last || ""}`;
-  } else {
-    $("status").textContent = "";
+    $("seen2").textContent = requests(s.sent);
   }
+  const err = (res && !res.ok && res.error) || (res && res.error) || (s && s.failed && s.last) || "";
+  $("error").textContent = err;
 }
 
 function ask(msg) {
@@ -22,16 +27,17 @@ async function init() {
   const saved = await chrome.storage.local.get("node");
   if (saved.node) $("node").value = saved.node;
   try {
-    $("capture").value = new URL(tab.url).hostname.replace(/[^A-Za-z0-9_]/g, "_");
+    $("capture").value = new URL(tab.url).hostname.replace(/^www\./, "").split(".")[0].replace(/[^A-Za-z0-9_]/g, "_");
   } catch (_) {
-    $("capture").value = "capture";
+    $("capture").value = "site";
   }
   $("go").addEventListener("click", async () => {
-    const res = await chrome.runtime.sendMessage({cmd: "status"});
-    if (res.state) return ask({cmd: "stop"});
     await chrome.storage.local.set({node: $("node").value});
     return ask({cmd: "start", tabId: tab.id, capture: $("capture").value, node: $("node").value});
   });
+  $("done").addEventListener("click", () => ask({cmd: "done"}));
+  $("stop").addEventListener("click", () => ask({cmd: "stop"}));
+  $("stop2").addEventListener("click", () => ask({cmd: "stop"}));
   await ask({cmd: "status"});
   setInterval(() => ask({cmd: "status"}), 1000);
 }

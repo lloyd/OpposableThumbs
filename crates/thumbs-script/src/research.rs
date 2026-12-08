@@ -95,6 +95,7 @@ const TOOLS: &[&str] = &[
     "adapter_test",
     "credential_ask",
     "capture_read",
+    "browser_teach",
     "sign_in",
     "tool_save",
 ];
@@ -106,7 +107,7 @@ Research first. web_search finds docs and pages; github_search finds code across
 1. An OpenAPI or Swagger description: on the site's developer pages, in the public API directory, or in a GitHub repository (the site's own, or an SDK's; fetch it from raw.githubusercontent.com). Give its URL to adapter_map as spec_url and the harness maps every operation for you.
 2. Documented REST endpoints with no description: write the manifest yourself from the docs with adapter_write, one operation per endpoint you need.
 3. No public API: the site's own web app calls a private JSON API. Look on GitHub for open source clients, scrapers, Home Assistant integrations, browser extensions or scripts that call it; their code shows the base URL, the login and the endpoints. Write the manifest from that.
-4. If none of that works, stop and say the user should capture a session with the teaching extension (adapter_learn builds from a capture), and what to click while it records.
+4. If none of that works, learn it from the user's browser: call browser_teach with the page to start on, the goal, and three to five short steps saying what to click so the site calls the API the goal needs ("Open Calendar", "Go forward two weeks", "Open one game"). thumbs opens Chrome on the site, the user clicks through while it records, and a builder writes and tests the adapter; the user stays signed in as themselves. Don't ask them to install or record anything in words: the page it opens tells them.
 
 Every few steps call note with one short line on what you found or are doing, written for the user, such as "Teamworks has no public API; reading an open source client's calls". Keep notes under 70 characters, and don't repeat yourself.
 
