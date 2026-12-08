@@ -1204,6 +1204,9 @@ async fn an_app_with_no_api_is_read_from_its_code_signed_in_through_oauth_and_us
     );
 
     let shown = format!("{}\n{}", host.events.lock().unwrap().join("\n"), r.content);
+    for line in ["Signing in to id.club.example", "Signed in (4 steps)"] {
+        assert!(shown.contains(line), "no status {line:?}:\n{shown}");
+    }
     for secret in [APP_PASSWORD, "st-1f", "c-77", "okta-at-5", "club-jwt-9"] {
         assert!(!shown.contains(secret), "{secret} shown:\n{shown}");
     }
