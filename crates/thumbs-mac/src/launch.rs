@@ -496,7 +496,7 @@ mod tests {
         let record = dir.join("node.json");
         let log = dir.join("log");
         let ready = Duration::from_millis(100);
-        let old = Command::new(&bin).spawn().unwrap();
+        let mut old = Command::new(&bin).spawn().unwrap();
         let mut r = Record {
             pid: old.id(),
             binary: bin.clone(),
@@ -515,6 +515,8 @@ mod tests {
             panic!("expected the old node replaced")
         };
         assert!(!alive(old.id(), &bin), "the older build was stopped");
+        // Reap it, so the stopped node leaves no zombie behind.
+        let _ = old.wait();
         assert_eq!(read_record(&record).unwrap().pid, new.pid);
 
         // A node someone else started (no record of ours) is used as is.
