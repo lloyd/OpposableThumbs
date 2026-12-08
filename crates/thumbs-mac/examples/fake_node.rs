@@ -217,6 +217,7 @@ fn serve(stream: TcpStream) {
                 s.send(&ServerMsg::Live {
                     session,
                     seq: s.seq,
+                    open: Vec::new(),
                 });
                 if first && s.session == "main" {
                     first = false;
