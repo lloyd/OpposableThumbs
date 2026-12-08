@@ -797,6 +797,23 @@ async fn a_researcher_runs_on_its_model_asks_for_a_key_outside_the_chat_and_show
         shown.contains("main {") && shown.contains("No public API; reading a client"),
         "{shown}"
     );
+    // Held already, it isn't asked for again, unless signing in failed.
+    let r = ask
+        .call(
+            child(host.clone()),
+            json!({"connection": "teamworks", "name": "token", "why": "Settings, API tokens"}),
+        )
+        .await;
+    assert!(r.ok && r.content.contains("already holds"), "{}", r.content);
+    assert_eq!(asked.lock().unwrap().len(), 1, "not asked twice");
+    let r = ask
+        .call(
+            child(host.clone()),
+            json!({"connection": "teamworks", "name": "token", "why": "x", "again": true}),
+        )
+        .await;
+    assert!(r.ok, "{}", r.content);
+    assert_eq!(asked.lock().unwrap().len(), 2, "asked again on request");
     let r = ask
         .call(
             child(host.clone()),

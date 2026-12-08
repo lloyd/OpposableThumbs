@@ -453,14 +453,16 @@ impl Tool for CredentialAsk {
             "Have the harness ask the user for a token, key or login and keep it in the vault \
              for a connection. The user answers in a prompt the harness shows, not the chat; \
              you only learn whether it was saved. Names: token, or cred:<field> for a login's \
-             placeholder.",
+             placeholder. One the vault already holds is used as is; set again = true only \
+             when a sign-in with it failed.",
             json!({
                 "type": "object",
                 "properties": {
                     "connection": {"type": "string"},
                     "name": {"type": "string", "description": "token, or cred:email, cred:password ..."},
                     "why": {"type": "string", "description": "One line for the user: what it is and where to find it"},
-                    "url": {"type": "string", "description": "The https page where the user gets it, opened for them"}
+                    "url": {"type": "string", "description": "The https page where the user gets it, opened for them"},
+                    "again": {"type": "boolean", "description": "Ask even though the vault holds one, because signing in with it failed"}
                 },
                 "required": ["connection", "name", "why"]
             }),
@@ -480,10 +482,20 @@ impl Tool for CredentialAsk {
                 "credential_ask needs a connection and a name: token or cred:<field>",
             );
         }
+        let field = name.strip_prefix("cred:").unwrap_or("token");
+        // Kept from before, or stored by the user themselves: don't ask twice.
+        let again = input["again"].as_bool().unwrap_or(false);
+        if !again && self.0.vault.get(connection, name).is_some() {
+            let what = field.replace('_', " ");
+            crate::map::status(&cx, &format!("Using your saved {connection} {what}"));
+            return ToolResult::ok(format!(
+                "The vault already holds {name} for {connection}; the harness uses it. \
+                 If signing in with it fails, call again with again = true."
+            ));
+        }
         if let Some(url) = input["url"].as_str().filter(|u| u.starts_with("https://")) {
             crate::map::open_browser(url);
         }
-        let field = name.strip_prefix("cred:").unwrap_or("token");
         let hidden = !matches!(field, "email" | "username" | "user" | "login");
         let what = field.replace('_', " ");
         crate::map::status(&cx, &format!("Asking you for your {connection} {what}"));
