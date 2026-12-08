@@ -134,43 +134,90 @@ pub struct KeychainVault;
 #[cfg(target_os = "macos")]
 const KEYCHAIN_WAIT: std::time::Duration = std::time::Duration::from_secs(60);
 
+/// Keychain reads still waiting, by service and account, so a second read of
+/// the same item joins the first instead of raising a second dialog.
+#[cfg(target_os = "macos")]
+type Slot = std::sync::Arc<(std::sync::Mutex<Option<Option<String>>>, std::sync::Condvar)>;
+
+#[cfg(target_os = "macos")]
+static WAITING: std::sync::Mutex<Vec<((String, String), Slot)>> = std::sync::Mutex::new(Vec::new());
+
 #[cfg(target_os = "macos")]
 impl KeychainVault {
     const NAMES: &'static str = "_names";
 
     fn names(adapter: &str) -> Vec<String> {
-        security_framework::passwords::get_generic_password(
-            &format!("thumbs:{adapter}"),
-            Self::NAMES,
-        )
-        .ok()
-        .and_then(|b| serde_json::from_slice(&b).ok())
-        .unwrap_or_default()
+        Self::read(&format!("thumbs:{adapter}"), Self::NAMES)
+            .and_then(|b| serde_json::from_str(&b).ok())
+            .unwrap_or_default()
     }
-}
 
-#[cfg(target_os = "macos")]
-impl Vault for KeychainVault {
-    fn get(&self, adapter: &str, name: &str) -> Option<String> {
-        // A read can wait on a dialog asking the user to allow it, or never
-        // answer where the keychain is out of reach: don't hang the harness.
-        let (service, account) = (format!("thumbs:{adapter}"), name.to_string());
-        let (tx, rx) = std::sync::mpsc::channel();
-        std::thread::spawn(move || {
-            let got = security_framework::passwords::get_generic_password(&service, &account);
-            let _ = tx.send(got.ok().and_then(|b| String::from_utf8(b).ok()));
-        });
-        match rx.recv_timeout(KEYCHAIN_WAIT) {
-            Ok(v) => v,
-            Err(_) => {
+    /// A read can wait on a dialog asking the user to allow it, or never
+    /// answer where the keychain is out of reach: don't hang the harness.
+    /// While one read waits on a dialog, others give up after a moment
+    /// rather than a minute each.
+    fn read(service: &str, account: &str) -> Option<String> {
+        let key = (service.to_string(), account.to_string());
+        let (slot, stuck) = {
+            let mut w = WAITING.lock().unwrap_or_else(|e| e.into_inner());
+            let stuck = !w.is_empty();
+            match w.iter().find(|(k, _)| *k == key) {
+                Some((_, s)) => (s.clone(), stuck),
+                None => {
+                    let slot: Slot = Default::default();
+                    w.push((key.clone(), slot.clone()));
+                    let (s, k) = (slot.clone(), key.clone());
+                    std::thread::spawn(move || {
+                        let got = security_framework::passwords::get_generic_password(&k.0, &k.1)
+                            .ok()
+                            .and_then(|b| String::from_utf8(b).ok());
+                        WAITING
+                            .lock()
+                            .unwrap_or_else(|e| e.into_inner())
+                            .retain(|(kk, _)| *kk != k);
+                        let (m, c) = &*s;
+                        *m.lock().unwrap_or_else(|e| e.into_inner()) = Some(got);
+                        c.notify_all();
+                    });
+                    (slot, stuck)
+                }
+            }
+        };
+        let wait = if stuck {
+            KEYCHAIN_BLOCKED
+        } else {
+            KEYCHAIN_WAIT
+        };
+        let (m, c) = &*slot;
+        let got = c
+            .wait_timeout_while(m.lock().unwrap_or_else(|e| e.into_inner()), wait, |v| {
+                v.is_none()
+            })
+            .unwrap_or_else(|e| e.into_inner())
+            .0
+            .clone();
+        match got {
+            Some(v) => v,
+            None => {
                 eprintln!(
-                    "thumbs: the keychain didn't answer for thumbs:{adapter} {name} in {}s; \
+                    "thumbs: the keychain didn't answer for {service} {account} in {}s; \
                      allow thumbs in the keychain dialog, or check the keychain is unlocked",
-                    KEYCHAIN_WAIT.as_secs()
+                    wait.as_secs()
                 );
                 None
             }
         }
+    }
+}
+
+/// How long a read waits while another is already stuck on a dialog.
+#[cfg(target_os = "macos")]
+const KEYCHAIN_BLOCKED: std::time::Duration = std::time::Duration::from_secs(2);
+
+#[cfg(target_os = "macos")]
+impl Vault for KeychainVault {
+    fn get(&self, adapter: &str, name: &str) -> Option<String> {
+        Self::read(&format!("thumbs:{adapter}"), name)
     }
     fn set(&self, adapter: &str, name: &str, value: &str) -> Result<(), String> {
         let service = format!("thumbs:{adapter}");
