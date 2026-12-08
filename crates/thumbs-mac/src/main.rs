@@ -22,10 +22,9 @@ fn main() -> eframe::Result {
             .with_min_inner_size([480.0, 420.0]),
         ..Default::default()
     };
-    let result = eframe::run_native(
+    eframe::run_native(
         "thumbs",
         options,
         Box::new(move |cc| Ok(Box::new(App::new(cc, url, session, note)))),
-    );
-    result
+    )
 }
