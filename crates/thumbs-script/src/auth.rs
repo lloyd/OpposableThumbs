@@ -167,12 +167,28 @@ impl Vault for KeychainVault {
         Ok(())
     }
     fn values(&self, adapter: &str) -> Vec<String> {
-        Self::names(adapter)
-            .iter()
-            .filter_map(|n| self.get(adapter, n))
-            .collect()
+        // The names thumbs kept, and the ones a person adds by hand with
+        // `security add-generic-password`, which no list records.
+        let mut names = Self::names(adapter);
+        for n in COMMON {
+            if !names.iter().any(|k| k == n) {
+                names.push(n.to_string());
+            }
+        }
+        names.iter().filter_map(|n| self.get(adapter, n)).collect()
     }
 }
+
+/// Names a person may store by hand for a connection: hidden from traces
+/// even when no list of names records them.
+pub const COMMON: &[&str] = &[
+    "cred:email",
+    "cred:username",
+    "cred:user",
+    "cred:login",
+    "cred:password",
+    "token",
+];
 
 /// The keychain on macOS, else `~/.thumbs/vault.json`.
 pub fn default_vault(home: &std::path::Path) -> Arc<dyn Vault> {
