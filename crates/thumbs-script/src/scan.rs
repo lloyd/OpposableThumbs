@@ -227,7 +227,11 @@ fn template(s: &str) -> String {
         match rest[i..].find('}') {
             Some(j) => {
                 let inner = &rest[i + 2..i + j];
-                // `${a.b}` is {b}; `${n?"?x=1":""}` is {n}.
+                // `${a.b}` is {b}; `${n?"?x=1":""}` is {n}; `${enc(t.id)}` is {id}.
+                let inner = match (inner.find('('), inner.rfind(')')) {
+                    (Some(a), Some(b)) if a < b && a > 0 => &inner[a + 1..b],
+                    _ => inner,
+                };
                 let head = inner
                     .split(['?', ':', '|', '&', '(', '"', '\'', '+', ' '])
                     .next()
@@ -803,6 +807,41 @@ fn webpack_chunks(code: &str, page: &str, script: &str) -> Vec<(String, String)>
     out
 }
 
+/// The modules a Module Federation manifest (`mf-manifest.json`) exposes,
+/// as (name, URL): each exposed module's scripts under its public path,
+/// sync ones first.  Its shared libraries are left out.
+fn federated(body: &str, url: &str) -> Option<Vec<(String, String)>> {
+    let m: Json = serde_json::from_str(body).ok()?;
+    let exposes = m.get("exposes")?.as_array()?;
+    let public = m["metaData"]["publicPath"]
+        .as_str()
+        .filter(|p| p.starts_with("http"))
+        .map(str::to_string)
+        .unwrap_or_else(|| url[..url.rfind('/').map_or(url.len(), |i| i + 1)].to_string());
+    let mut out = Vec::new();
+    for kind in ["sync", "async"] {
+        for e in exposes {
+            let name = e["name"].as_str().unwrap_or("module");
+            for f in e["assets"]["js"][kind].as_array().into_iter().flatten() {
+                let Some(f) = f.as_str() else { continue };
+                let u = format!(
+                    "{}/{}",
+                    public.trim_end_matches('/'),
+                    f.trim_start_matches('/')
+                );
+                let lib = f.rsplit('/').next().unwrap_or(f).to_ascii_lowercase();
+                if LIBRARY.iter().any(|w| lib.contains(w)) {
+                    continue;
+                }
+                if !out.iter().any(|(_, k)| *k == u) {
+                    out.push((format!("{name} ({kind})"), u));
+                }
+            }
+        }
+    }
+    Some(out)
+}
+
 /// `a+"b"+(c)` split at its top-level `+`s.
 fn split_plus(expr: &str) -> Vec<&str> {
     let mut out = Vec::new();
@@ -936,6 +975,24 @@ pub async fn scan(
         for h in handles {
             let Ok((u, r)) = h.await else { continue };
             match r {
+                Ok(r) if r.status < 400 && r.body.trim_start().starts_with('{') => {
+                    match federated(&r.body, &u) {
+                        Some(mods) => {
+                            read_files.push(format!(
+                                "{u}  (a micro-frontend manifest: {} scripts)",
+                                mods.len()
+                            ));
+                            // Its exposed modules go next, ahead of other chunks.
+                            let mut ahead: Vec<(String, String)> = mods
+                                .into_iter()
+                                .filter(|(_, c)| !named.iter().any(|(_, k)| k == c))
+                                .collect();
+                            ahead.append(&mut named);
+                            named = ahead;
+                        }
+                        None => read_files.push(format!("{u}  (skipped: JSON, not a script)")),
+                    }
+                }
                 Ok(r) if r.status < 400 && r.body.trim_start().starts_with('<') => {
                     read_files.push(format!("{u}  (skipped: a page, not a script)"));
                 }
@@ -970,6 +1027,24 @@ pub async fn scan(
     }
     let n = found.paths.len() + found.urls.len();
     let mut text = report(&read_files, &found);
+    let site = |h: &str| {
+        let labels: Vec<&str> = h.split('.').collect();
+        labels[labels.len().saturating_sub(2)..].join(".")
+    };
+    let mfes: Vec<&String> = found
+        .urls
+        .keys()
+        .filter(|u| u.ends_with("mf-manifest.json") && site(host_of(u)) == site(host_of(&at)))
+        .filter(|u| !seen.contains(*u))
+        .collect();
+    if !mfes.is_empty() {
+        text.push_str(
+            "\nMicro-frontends of this app (pass a manifest in scripts to read its modules):\n",
+        );
+        for u in mfes.iter().take(SHOWN) {
+            text.push_str(&format!("  {u}\n"));
+        }
+    }
     let unread: Vec<&(String, String)> = named.iter().filter(|(_, u)| !seen.contains(u)).collect();
     if !unread.is_empty() {
         text.push_str(&format!(
@@ -1036,6 +1111,7 @@ function f(t){return {clientId:t.clientId}}
         }
         assert_eq!(f.oauth.len(), 4, "{:?}", f.oauth);
         assert_eq!(template("/x${n?\"?r=1\":\"\"}"), "/x{n}");
+        assert_eq!(template("/t/${encodeURIComponent(t.id)}/m"), "/t/{id}/m");
         let r = report(&["x".into()], &f);
         let sign_in = r.find("Sign-in candidates").unwrap();
         assert!(r[sign_in..].contains("/auth/login"), "{r}");
@@ -1100,6 +1176,28 @@ function f(t){return {clientId:t.clientId}}
                 (
                     "lib-axios".to_string(),
                     "https://www.example-app.net/static/js/async/lib-axios.bb22.js".to_string()
+                ),
+            ]
+        );
+    }
+
+    #[test]
+    fn a_federation_manifest_names_its_modules_not_its_libraries() {
+        let m = r#"{"metaData": {"publicPath": "https://example-app.net/mf/chat/"},
+            "shared": [{"assets": {"js": {"sync": ["static/js/react.1.js"]}}}],
+            "exposes": [{"name": "app", "assets": {"js": {
+                "sync": ["static/js/async/expose_app.2.js", "static/js/async/lib-react.3.js"],
+                "async": ["static/js/async/41.4.js"]}}}]}"#;
+        assert_eq!(
+            federated(m, "https://example-app.net/mf/chat/mf-manifest.json").unwrap(),
+            [
+                (
+                    "app (sync)".to_string(),
+                    "https://example-app.net/mf/chat/static/js/async/expose_app.2.js".to_string()
+                ),
+                (
+                    "app (async)".to_string(),
+                    "https://example-app.net/mf/chat/static/js/async/41.4.js".to_string()
                 ),
             ]
         );
