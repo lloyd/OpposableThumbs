@@ -209,8 +209,13 @@ pub const COMMON: &[&str] = &[
     "token",
 ];
 
-/// The keychain on macOS, else `~/.thumbs/vault.json`.
+/// The keychain on macOS, else `~/.thumbs/vault.json`; `THUMBS_VAULT`
+/// names a file to use instead.
 pub fn default_vault(home: &std::path::Path) -> Arc<dyn Vault> {
+    // A file instead, for a test or a node that can't reach the keychain.
+    if let Some(path) = std::env::var_os("THUMBS_VAULT").filter(|p| !p.is_empty()) {
+        return Arc::new(FileVault::new(PathBuf::from(path)));
+    }
     #[cfg(target_os = "macos")]
     {
         let _ = home;
@@ -787,7 +792,7 @@ fn random(n: usize) -> Result<Vec<u8>, String> {
 }
 
 /// Base64url without padding, as PKCE wants.
-fn b64url(bytes: &[u8]) -> String {
+pub(crate) fn b64url(bytes: &[u8]) -> String {
     const A: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_";
     let mut out = String::new();
     for c in bytes.chunks(3) {
