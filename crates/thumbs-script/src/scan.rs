@@ -63,6 +63,13 @@ const THIRD_PARTY: &[&str] = &[
     "twitter.com",
     "linkedin.com",
     "instagram.com",
+    "posthog.com",
+    "customer.io",
+    "yandex.com",
+    "json-schema.org",
+    "datadoghq-browser-agent.com",
+    "datad0g-browser-agent.com",
+    "browser-intake-datadoghq.com",
 ];
 
 const STATIC: &[&str] = &[
@@ -92,6 +99,95 @@ struct Found {
     paths: BTreeMap<String, usize>,
     graphql: BTreeSet<String>,
     config: BTreeSet<String>,
+    oauth: BTreeSet<String>,
+}
+
+/// Keys of an OAuth or OpenID client's config, as a sign-in library takes them.
+const OAUTH: &[&str] = &[
+    "issuer",
+    "clientid",
+    "client_id",
+    "redirecturi",
+    "redirect_uri",
+    "scopes",
+    "audience",
+    "authorizationendpoint",
+    "authorization_endpoint",
+    "tokenendpoint",
+    "token_endpoint",
+];
+
+/// Whether `v` looks like what an OAuth client's `key` holds, not a
+/// library's message or a placeholder.
+fn oauth_value(key: &str, v: &str) -> bool {
+    let token = |w: &str| {
+        !w.is_empty()
+            && w.chars()
+                .all(|c| c.is_ascii_alphanumeric() || "-_.:/".contains(c))
+    };
+    match key {
+        "scopes" => {
+            let words: Vec<&str> = v.split(' ').collect();
+            words.iter().all(|w| token(w) && !w.starts_with('/'))
+                && words
+                    .iter()
+                    .any(|w| *w == "openid" || w.contains(':') || w.contains('.'))
+        }
+        "clientid" | "client_id" | "audience" => {
+            token(v)
+                && v.len() >= 4
+                && !v.contains("://")
+                && v.chars().any(|c| c.is_ascii_digit())
+                && v.chars().any(|c| c.is_ascii_alphabetic())
+        }
+        _ => (v.starts_with("https://") || v.starts_with("http://")) && !v.contains(['{', ' ']),
+    }
+}
+
+/// The value after `key` at `from` in `code`: a string, an array of
+/// strings, or a constant that names one.  None for anything computed.
+fn value_at(code: &str, from: usize) -> Option<String> {
+    let rest = code[from..].trim_start_matches(['"', '\'']).trim_start();
+    let rest = rest
+        .strip_prefix(':')
+        .or_else(|| rest.strip_prefix('='))?
+        .trim_start();
+    let first = rest.chars().next()?;
+    if first == '"' || first == '\'' || first == '`' {
+        let v = literals(rest).next()?;
+        return (!v.is_empty() && v.len() <= 200 && !v.contains("${")).then(|| v.to_string());
+    }
+    if first == '[' {
+        let inner = &rest[1..rest.find(']')?.min(400)];
+        let all: Vec<&str> = literals(inner).collect();
+        return (!all.is_empty()).then(|| all.join(" "));
+    }
+    let ident: String = rest
+        .chars()
+        .take_while(|c| c.is_alphanumeric() || *c == '_' || *c == '$')
+        .collect();
+    if ident.is_empty() || rest[ident.len()..].starts_with(['.', '(', '[']) {
+        return None;
+    }
+    // A constant: `const CY="https://..."` somewhere in the same code.
+    for pat in [
+        format!("{ident}=\""),
+        format!("{ident} = \""),
+        format!("{ident}='"),
+    ] {
+        let mut at = 0;
+        while let Some(i) = code[at..].find(&pat) {
+            let start = at + i;
+            at = start + pat.len();
+            let before = code[..start].chars().last().unwrap_or(' ');
+            if before.is_alphanumeric() || before == '_' || before == '$' || before == '.' {
+                continue;
+            }
+            let v = literals(&code[start + pat.len() - 1..]).next()?;
+            return (!v.is_empty() && v.len() <= 200).then(|| v.to_string());
+        }
+    }
+    None
 }
 
 fn host_of(url: &str) -> &str {
@@ -131,10 +227,15 @@ fn template(s: &str) -> String {
         match rest[i..].find('}') {
             Some(j) => {
                 let inner = &rest[i + 2..i + j];
-                let name: String = inner
-                    .rsplit(['.', ' '])
+                // `${a.b}` is {b}; `${n?"?x=1":""}` is {n}.
+                let head = inner
+                    .split(['?', ':', '|', '&', '(', '"', '\'', '+', ' '])
                     .next()
-                    .unwrap_or(inner)
+                    .unwrap_or(inner);
+                let name: String = head
+                    .rsplit('.')
+                    .next()
+                    .unwrap_or(head)
                     .chars()
                     .filter(|c| c.is_alphanumeric() || *c == '_')
                     .collect();
@@ -234,6 +335,23 @@ fn read(code: &str, found: &mut Found) {
     }
     // Config the bundle carries: apiUrl: "...", API_BASE = "...", baseURL ...
     let lower = code.to_ascii_lowercase();
+    for key in OAUTH {
+        let mut from = 0;
+        while let Some(i) = lower[from..].find(key) {
+            let at = from + i;
+            from = at + key.len();
+            let before = lower[..at].chars().last().unwrap_or(' ');
+            if before.is_alphanumeric() || before == '_' || before == '.' {
+                continue;
+            }
+            if let Some(v) = value_at(code, from).filter(|v| oauth_value(key, v)) {
+                found.oauth.insert(format!("{}: {v}", &code[at..from]));
+            }
+            if found.oauth.len() > 40 {
+                break;
+            }
+        }
+    }
     for key in [
         "apiurl",
         "api_url",
@@ -334,6 +452,11 @@ fn report(pages: &[String], found: &Found) -> String {
         &mut out,
         "Hosts the code calls",
         top(&found.hosts, |_| true),
+    );
+    section(
+        &mut out,
+        "OAuth client config (for a sign-in of several steps)",
+        found.oauth.iter().cloned().collect(),
     );
     section(&mut out, "Config", found.config.iter().cloned().collect());
     section(
@@ -513,10 +636,257 @@ fn chunks(code: &str, page: &str, script: &str) -> Vec<String> {
                 && l.len() < 200
                 && !l.contains(['$', '{', ' ', '*'])
                 && l.chars().any(|c| c.is_ascii_alphabetic())
+                && !l.rsplit('/').next().unwrap_or("").starts_with('.')
         })
         .filter_map(|l| resolve(l, page, script))
         .filter(|u| host_of(u) == host_of(page) || !third_party(host_of(u)))
         .collect()
+}
+
+/// Words in a chunk's name that mark it as a library, not the app's own code.
+const LIBRARY: &[&str] = &[
+    "vendor",
+    "polyfill",
+    "lib-",
+    "node_modules",
+    "react",
+    "player",
+    "datadog",
+    "sentry",
+    "locale",
+    "intl",
+    "moment",
+    "lodash",
+    "chart",
+    "pdf",
+    "editor",
+    "monaco",
+    "emoji",
+    "posthog",
+    "analytics",
+    "segment",
+    "amplitude",
+    "mixpanel",
+];
+
+/// One part of a webpack chunk URL: `"static/js/"`, the chunk id, or a
+/// map from id to name or hash (`||e` when it falls back to the id).
+enum Part {
+    Lit(String),
+    Id,
+    Map(BTreeMap<String, String>, bool),
+}
+
+/// The chunks webpack's runtime can load, from its URL function
+/// (`__webpack_require__.u = e => "static/js/" + {id: name}[e] + "." + {id: hash}[e] + ".js"`),
+/// as (name, URL), named chunks first.  The public path (`.p = "..."`)
+/// roots them; without one they hang off the script's base like any chunk.
+fn webpack_chunks(code: &str, page: &str, script: &str) -> Vec<(String, String)> {
+    let public = ["\".p=\"", ".p=\"", ".p='"]
+        .iter()
+        .filter_map(|pat| code.find(pat).map(|i| i + pat.len()))
+        .find_map(|i| {
+            let q = code.as_bytes()[i - 1] as char;
+            code[i..].split(q).next().map(str::to_string)
+        })
+        .filter(|p| p.starts_with("http") || p.starts_with('/'));
+    let mut out = Vec::new();
+    let mut from = 0;
+    while let Some(i) = code[from..].find(".u=") {
+        let at = from + i + 3;
+        from = at;
+        let rest = &code[at..];
+        let (var, body) = if let Some(r) = rest.strip_prefix("function(") {
+            let Some((v, b)) = r.split_once("){return") else {
+                continue;
+            };
+            (v.trim().to_string(), b)
+        } else {
+            let v: String = rest
+                .chars()
+                .take_while(|c| c.is_alphanumeric() || *c == '_' || *c == '$')
+                .collect();
+            match rest[v.len()..].strip_prefix("=>") {
+                Some(b) if !v.is_empty() => (v, b),
+                _ => continue,
+            }
+        };
+        let window = &body[..body.len().min(1 << 20)];
+        let Some(end) = [".js\"", ".js'"]
+            .iter()
+            .filter_map(|e| window.find(e))
+            .min()
+            .map(|e| e + 4)
+        else {
+            continue;
+        };
+        let parts: Vec<Part> = split_plus(&window[..end])
+            .into_iter()
+            .filter_map(|p| part(p, &var))
+            .collect();
+        if !parts.iter().any(|p| matches!(p, Part::Map(..))) {
+            continue;
+        }
+        let ids: BTreeSet<&String> = parts
+            .iter()
+            .filter_map(|p| match p {
+                Part::Map(m, _) => Some(m.keys()),
+                _ => None,
+            })
+            .flatten()
+            .collect();
+        for id in ids {
+            let mut file = String::new();
+            let mut name = None;
+            let ok = parts.iter().all(|p| match p {
+                Part::Lit(s) => {
+                    file.push_str(s);
+                    true
+                }
+                Part::Id => {
+                    file.push_str(id);
+                    true
+                }
+                Part::Map(m, fallback) => match m.get(id) {
+                    Some(v) => {
+                        if !v.chars().all(|c| c.is_ascii_hexdigit()) {
+                            name = Some(v.clone());
+                        }
+                        file.push_str(v);
+                        true
+                    }
+                    None if *fallback => {
+                        file.push_str(id);
+                        true
+                    }
+                    None => false,
+                },
+            });
+            if !ok {
+                continue;
+            }
+            let url = match &public {
+                Some(p) if p.starts_with("http") => Some(format!(
+                    "{}/{}",
+                    p.trim_end_matches('/'),
+                    file.trim_start_matches('/')
+                )),
+                Some(p) => resolve(
+                    &format!(
+                        "{}/{}",
+                        p.trim_end_matches('/'),
+                        file.trim_start_matches('/')
+                    ),
+                    script,
+                    script,
+                ),
+                None => resolve(&file, page, script),
+            };
+            if let Some(url) = url {
+                out.push((name.unwrap_or_else(|| id.clone()), url));
+            }
+        }
+    }
+    // The app's own named chunks first, then numbered ones, libraries last.
+    let rank = |n: &str| {
+        let l = n.to_ascii_lowercase();
+        if LIBRARY.iter().any(|w| l.contains(w)) {
+            2
+        } else if n.chars().all(|c| c.is_ascii_digit()) {
+            1
+        } else {
+            0
+        }
+    };
+    out.sort_by_key(|(n, _)| rank(n));
+    out.dedup_by(|a, b| a.1 == b.1);
+    out
+}
+
+/// `a+"b"+(c)` split at its top-level `+`s.
+fn split_plus(expr: &str) -> Vec<&str> {
+    let mut out = Vec::new();
+    let (mut depth, mut quote, mut start) = (0i32, None, 0);
+    let b = expr.as_bytes();
+    let mut i = 0;
+    while i < b.len() {
+        let c = b[i];
+        match quote {
+            Some(q) => {
+                if c == b'\\' {
+                    i += 1;
+                } else if c == q {
+                    quote = None;
+                }
+            }
+            None => match c {
+                b'"' | b'\'' | b'`' => quote = Some(c),
+                b'(' | b'{' | b'[' => depth += 1,
+                b')' | b'}' | b']' => depth -= 1,
+                b'+' if depth == 0 => {
+                    out.push(&expr[start..i]);
+                    start = i + 1;
+                }
+                _ => {}
+            },
+        }
+        i += 1;
+    }
+    out.push(&expr[start..]);
+    out
+}
+
+fn part(p: &str, var: &str) -> Option<Part> {
+    let mut p = p.trim();
+    while p.starts_with('(') && p.ends_with(')') && split_plus(&p[1..p.len() - 1]).len() == 1 {
+        p = p[1..p.len() - 1].trim();
+    }
+    if p == var {
+        return Some(Part::Id);
+    }
+    let q = p.chars().next()?;
+    if (q == '"' || q == '\'') && p.ends_with(q) && p.len() >= 2 {
+        return Some(Part::Lit(p[1..p.len() - 1].to_string()));
+    }
+    // `{1:"a",2:"b"}[e]`, `({..})[e]` or `{..}[e]||e`
+    let fallback = p.ends_with(&format!("||{var}"));
+    let close = p.rfind('}')?;
+    let inner = p[..close]
+        .trim_start_matches('(')
+        .trim_start()
+        .strip_prefix('{')?;
+    let mut map = BTreeMap::new();
+    for pair in split_commas(inner) {
+        let Some((k, v)) = pair.split_once(':') else {
+            continue;
+        };
+        let k = k.trim().trim_matches(['"', '\'']);
+        let v = v.trim();
+        let vq = v.chars().next().unwrap_or(' ');
+        if (vq == '"' || vq == '\'') && v.ends_with(vq) && v.len() >= 2 {
+            map.insert(k.to_string(), v[1..v.len() - 1].to_string());
+        }
+    }
+    (!map.is_empty()).then_some(Part::Map(map, fallback))
+}
+
+fn split_commas(s: &str) -> Vec<&str> {
+    let mut out = Vec::new();
+    let (mut quote, mut start) = (None, 0);
+    for (i, c) in s.char_indices() {
+        match quote {
+            Some(q) if c == q => quote = None,
+            Some(_) => {}
+            None if c == '"' || c == '\'' => quote = Some(c),
+            None if c == ',' => {
+                out.push(&s[start..i]);
+                start = i + 1;
+            }
+            None => {}
+        }
+    }
+    out.push(&s[start..]);
+    out
 }
 
 /// Reads the page at `url`, the scripts it loads, the chunks those load,
@@ -532,13 +902,28 @@ pub async fn scan(
     let mut seen: BTreeSet<String> = BTreeSet::new();
     let mut queue: Vec<String> = scripts(&body, &at);
     queue.extend(more);
+    // Chunks webpack can load, by name, read after everything else found.
+    let mut named: Vec<(String, String)> = Vec::new();
     let mut read_files = if at == url {
         vec![url.to_string()]
     } else {
         vec![format!("{url} -> {at}")]
     };
     // Breadth first, a round of fetches at a time, until the cap.
-    while !queue.is_empty() && seen.len() < SCRIPTS {
+    while seen.len() < SCRIPTS {
+        if queue.is_empty() {
+            let room = SCRIPTS - seen.len();
+            let next: Vec<String> = named
+                .iter()
+                .map(|(_, u)| u.clone())
+                .filter(|u| !seen.contains(u))
+                .take(room.min(10))
+                .collect();
+            if next.is_empty() {
+                break;
+            }
+            queue = next;
+        }
         let round: Vec<String> = queue
             .drain(..)
             .filter(|u| seen.insert(u.clone()))
@@ -551,8 +936,16 @@ pub async fn scan(
         for h in handles {
             let Ok((u, r)) = h.await else { continue };
             match r {
+                Ok(r) if r.status < 400 && r.body.trim_start().starts_with('<') => {
+                    read_files.push(format!("{u}  (skipped: a page, not a script)"));
+                }
                 Ok(r) if r.status < 400 && r.body.len() <= SCRIPT_MAX => {
                     read(&r.body, &mut found);
+                    for (n, c) in webpack_chunks(&r.body, &at, &u) {
+                        if !named.iter().any(|(_, k)| *k == c) {
+                            named.push((n, c));
+                        }
+                    }
                     queue.extend(
                         chunks(&r.body, &at, &u)
                             .into_iter()
@@ -576,7 +969,18 @@ pub async fn scan(
         ));
     }
     let n = found.paths.len() + found.urls.len();
-    Ok((report(&read_files, &found), n))
+    let mut text = report(&read_files, &found);
+    let unread: Vec<&(String, String)> = named.iter().filter(|(_, u)| !seen.contains(u)).collect();
+    if !unread.is_empty() {
+        text.push_str(&format!(
+            "\nChunks of the app not read ({}); scan again with the ones your goal needs in scripts:\n",
+            unread.len()
+        ));
+        for (name, u) in unread.iter().take(SHOWN) {
+            text.push_str(&format!("  {name}: {u}\n"));
+        }
+    }
+    Ok((text, n))
 }
 
 #[cfg(test)]
@@ -597,6 +1001,9 @@ const r = await http.get('/api/v1/me');
 const logo = "/static/media/logo.svg";
 const q = `query UpcomingEvents($team: ID!) { events(team: $team) { id } }`;
 track("https://www.google-analytics.com/collect");
+const CB="https://app.example-app.net/login/callback";
+const auth = new Auth({scopes:["openid","email"],issuer:"https://id.example-app.net/oauth2/default",clientId:"abc123XYZ",redirectUri:CB,storageKey:"x"});
+function f(t){return {clientId:t.clientId}}
 "#;
 
     #[test]
@@ -619,6 +1026,16 @@ track("https://www.google-analytics.com/collect");
                 .iter()
                 .any(|c| c.contains("https://api.example-app.net/v2"))
         );
+        for want in [
+            "issuer: https://id.example-app.net/oauth2/default",
+            "clientId: abc123XYZ",
+            "redirectUri: https://app.example-app.net/login/callback",
+            "scopes: openid email",
+        ] {
+            assert!(f.oauth.contains(want), "{want} not in {:?}", f.oauth);
+        }
+        assert_eq!(f.oauth.len(), 4, "{:?}", f.oauth);
+        assert_eq!(template("/x${n?\"?r=1\":\"\"}"), "/x{n}");
         let r = report(&["x".into()], &f);
         let sign_in = r.find("Sign-in candidates").unwrap();
         assert!(r[sign_in..].contains("/auth/login"), "{r}");
@@ -656,6 +1073,34 @@ track("https://www.google-analytics.com/collect");
             [
                 "https://app.example-app.net/static/js/main.abc123.js",
                 "https://cdn.example-app.net/chunk-9.js"
+            ]
+        );
+    }
+
+    #[test]
+    fn webpack_names_its_chunks_in_a_map() {
+        let code = r#"(()=>{__webpack_require__.u=e=>"static/js/async/"+(({12:"Calendar",34:"lib-axios"})[e]||e)+"."+({12:"aa11",34:"bb22",56:"cc33"})[e]+".js"})(),__webpack_require__.p="https://www.example-app.net/";
+        n.u=function(e){return"chunk-"+e+".js"}"#;
+        let got = webpack_chunks(
+            code,
+            "https://www.example-app.net/home",
+            "https://www.example-app.net/static/js/index.1.js",
+        );
+        assert_eq!(
+            got,
+            [
+                (
+                    "Calendar".to_string(),
+                    "https://www.example-app.net/static/js/async/Calendar.aa11.js".to_string()
+                ),
+                (
+                    "56".to_string(),
+                    "https://www.example-app.net/static/js/async/56.cc33.js".to_string()
+                ),
+                (
+                    "lib-axios".to_string(),
+                    "https://www.example-app.net/static/js/async/lib-axios.bb22.js".to_string()
+                ),
             ]
         );
     }
