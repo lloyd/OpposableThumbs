@@ -291,10 +291,20 @@ pub(crate) async fn traced(
     }
 }
 
-/// A short status for a sign-in step: its first, its last, or its failure.
+/// A short status for a sign-in: its first step, a failure, or the token kept.
 /// `what` reads `login [step N of M ]METHOD host/path`.
 fn sign_in_status(what: &str, status: u16) -> Option<String> {
     let rest = what.strip_prefix("login ")?;
+    // `login signed in to HOST in N steps`: the token is kept.
+    if let Some(done) = rest.strip_prefix("signed in to ") {
+        let (host, n) = done.rsplit_once(" in ")?;
+        let n: u32 = n.strip_suffix(" steps")?.parse().ok()?;
+        return Some(if n > 1 {
+            format!("Signed in ({n} steps)")
+        } else {
+            format!("Signed in to {host}")
+        });
+    }
     let (n, m, rest) = match rest.strip_prefix("step ") {
         Some(r) => {
             let mut w = r.splitn(4, ' ');
@@ -313,12 +323,7 @@ fn sign_in_status(what: &str, status: u16) -> Option<String> {
             format!("Sign-in to {host} failed")
         });
     }
-    match (n == 1, n == m) {
-        (true, true) => Some(format!("Signed in to {host}")),
-        (true, false) => Some(format!("Signing in to {host}")),
-        (false, true) => Some(format!("Signed in ({m} steps)")),
-        _ => None,
-    }
+    (n == 1).then(|| format!("Signing in to {host}"))
 }
 
 /// Emits one step under the call, returning its line.
@@ -383,8 +388,9 @@ mod sign_in_tests {
             s("login step 2 of 4 GET id.example.com/authorize", 302),
             None
         );
+        assert_eq!(s("login step 4 of 4 POST api.example.com/x", 200), None);
         assert_eq!(
-            s("login step 4 of 4 POST api.example.com/x", 200).as_deref(),
+            s("login signed in to id.example.com in 4 steps", 200).as_deref(),
             Some("Signed in (4 steps)")
         );
         assert_eq!(
@@ -392,7 +398,7 @@ mod sign_in_tests {
             Some("Sign-in failed at step 3 of 4 (id.example.com)")
         );
         assert_eq!(
-            s("login POST app.example.com/session", 200).as_deref(),
+            s("login signed in to app.example.com in 1 steps", 200).as_deref(),
             Some("Signed in to app.example.com")
         );
         assert_eq!(s("token expired", 401), None);

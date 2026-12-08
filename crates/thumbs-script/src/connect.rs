@@ -170,6 +170,8 @@ impl Connect {
         let steps = a.steps()?;
         let mut run = a.start()?;
         let mut resp = None;
+        let began = Instant::now();
+        let mut first = String::new();
         for (n, step) in steps.iter().enumerate() {
             let req = a.request(step, &run)?;
             let hide = |text: &str, run: &crate::auth::Run| {
@@ -180,6 +182,9 @@ impl Connect {
             let url = self
                 .allowed(&req.url)
                 .map_err(|why| format!("login: {}", hide(&why, &run)))?;
+            if n == 0 {
+                first = url.host_str().unwrap_or("").to_string();
+            }
             let started = Instant::now();
             let r = self
                 .net
@@ -226,6 +231,12 @@ impl Connect {
             )
         })?;
         a.keep(token.clone())?;
+        // Said once the token is kept, so "signed in" is never early.
+        (self.sink)(Event::Auth {
+            what: format!("login signed in to {first} in {} steps", steps.len()),
+            status: resp.status,
+            ms: began.elapsed().as_millis() as u64,
+        });
         Ok(token)
     }
 
