@@ -846,6 +846,24 @@ async fn a_researcher_runs_on_its_model_asks_for_a_key_outside_the_chat_and_show
         )
         .await;
     assert!(!r.ok, "only token or cred:<field> names a secret");
+
+    // The account's name kept as cred:email answers an ask for cred:username.
+    vault
+        .set("teamworks", "cred:email", "sam@example.com")
+        .unwrap();
+    let before = asked.lock().unwrap().len();
+    let r = ask
+        .call(
+            child(host.clone()),
+            json!({"connection": "teamworks", "name": "cred:username", "why": "x"}),
+        )
+        .await;
+    assert!(
+        r.ok && r.content.contains("{{cred:email}}"),
+        "{}",
+        r.content
+    );
+    assert_eq!(asked.lock().unwrap().len(), before, "not asked");
 }
 
 /// GitHub's code search and two pages, for the researcher's own tools.
