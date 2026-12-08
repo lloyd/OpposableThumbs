@@ -187,6 +187,7 @@ mod tests {
                 ServerMsg::Live {
                     session: "main".into(),
                     seq: 10,
+                    open: Vec::new(),
                 },
             ],
         )
@@ -226,6 +227,7 @@ mod tests {
                 ServerMsg::Live {
                     session: "main".into(),
                     seq: 1,
+                    open: Vec::new(),
                 },
             ],
         )

@@ -484,7 +484,13 @@ impl Tool for AdapterTest {
                 .filter(|l| l.starts_with("http: "))
                 .count();
             match &r {
-                Ok(_) => crate::map::status(&cx, &format!("It works: {n} calls to {name}")),
+                Ok(_) => crate::map::status(
+                    &cx,
+                    &format!(
+                        "It works: {n} call{} to {name}",
+                        if n == 1 { "" } else { "s" }
+                    ),
+                ),
                 Err(_) => crate::map::status(&cx, "That didn't work; fixing it"),
             }
         }

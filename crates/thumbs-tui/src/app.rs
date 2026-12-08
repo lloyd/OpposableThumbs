@@ -403,6 +403,7 @@ impl App {
                 format!("thumbs wants your {connection} {name}; answer in the Mac app"),
                 false,
             ),
+            EventKind::SecretSettled { .. } => {}
         }
     }
 
@@ -824,6 +825,7 @@ pub(crate) mod tests {
             ServerMsg::Live {
                 session: "main".into(),
                 seq: 9,
+                open: Vec::new(),
             },
         ]
     }

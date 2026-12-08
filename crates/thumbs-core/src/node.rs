@@ -84,7 +84,16 @@ pub struct Node {
     next_conn: AtomicU64,
     next_id: AtomicU64,
     /// Secrets asked of a client and not yet answered, by ask id.
-    secrets: Mutex<HashMap<String, tokio::sync::oneshot::Sender<Option<String>>>>,
+    secrets: Mutex<HashMap<String, Pending>>,
+}
+
+/// A secret prompt a client shows: the session it's shown in, the
+/// connection and name it fills, and every call waiting on the answer.  A
+/// second ask for the same secret joins the first, so the user answers once.
+struct Pending {
+    session: SessionId,
+    key: (String, String),
+    waiters: Vec<tokio::sync::oneshot::Sender<Option<String>>>,
 }
 
 impl Node {
@@ -353,6 +362,25 @@ impl Node {
         })
     }
 
+    /// The secret prompts shown in `session` that still wait on an answer.
+    fn open_asks(&self, session: &str) -> Vec<String> {
+        let secrets = self.secrets.lock().unwrap();
+        let mut open: Vec<String> = secrets
+            .iter()
+            .filter(|(_, p)| p.session == session)
+            .map(|(id, _)| id.clone())
+            .collect();
+        open.sort();
+        open
+    }
+
+    /// Tells the session a secret prompt is over: answered, or let go.
+    fn settled(&self, session: &str, ask: String, given: bool) {
+        if let Some(s) = self.session(session) {
+            s.emit(None, EventKind::SecretSettled { ask, given });
+        }
+    }
+
     pub(crate) fn session(&self, id: &str) -> Option<Arc<Session>> {
         self.sessions
             .lock()
@@ -450,6 +478,7 @@ impl Node {
                 filter: Filter::default(),
             },
             from,
+            self.open_asks(session),
         );
         Ok(rx)
     }
@@ -467,6 +496,7 @@ impl Node {
                 filter: Filter::default(),
             },
             Seq::MAX,
+            Vec::new(),
         );
         let mine = s.post("user", text, false, None);
         let mut last_text = String::new();
@@ -566,7 +596,8 @@ impl Node {
                     tx: conn.tx.clone(),
                     filter: conn.filter.clone(),
                 };
-                self.session_or_err(&session)?.attach(sub, from);
+                let open = self.open_asks(&session);
+                self.session_or_err(&session)?.attach(sub, from, open);
             }
             ClientMsg::Detach { session } => self.session_or_err(&session)?.detach(conn.id),
             ClientMsg::Say { session, text } => {
@@ -593,11 +624,16 @@ impl Node {
                 });
             }
             ClientMsg::Secret { ask, value } => {
-                let tx = self.secrets.lock().unwrap().remove(&ask);
-                let Some(tx) = tx else {
+                let pending = self.secrets.lock().unwrap().remove(&ask);
+                let Some(pending) = pending else {
                     bail!("nothing is waiting on {ask:?}");
                 };
-                let _ = tx.send(value.map(|v| v.0));
+                let given = value.is_some();
+                let value = value.map(|v| v.0);
+                for tx in pending.waiters {
+                    let _ = tx.send(value.clone());
+                }
+                self.settled(&pending.session, ask, given);
             }
             ClientMsg::ToolSource { name } => {
                 let entry = self
@@ -1022,9 +1058,34 @@ impl Host for Node {
                 None => bail!("no client is attached to ask"),
             }
         }
-        let id = format!("secret-{}", self.next_id.fetch_add(1, Ordering::SeqCst));
         let (tx, rx) = tokio::sync::oneshot::channel();
-        self.secrets.lock().unwrap().insert(id.clone(), tx);
+        let key = (ask.connection.clone(), ask.name.clone());
+        let id = {
+            let mut secrets = self.secrets.lock().unwrap();
+            let joined = secrets
+                .iter_mut()
+                .find(|(_, p)| p.key == key && p.session == at.id);
+            match joined {
+                Some((id, p)) => {
+                    p.waiters.push(tx);
+                    id.clone()
+                }
+                None => {
+                    let id = format!("secret-{}", self.next_id.fetch_add(1, Ordering::SeqCst));
+                    let session = at.id.clone();
+                    let waiters = vec![tx];
+                    let pending = Pending {
+                        session,
+                        key,
+                        waiters,
+                    };
+                    secrets.insert(id.clone(), pending);
+                    id
+                }
+            }
+        };
+        // Asked again, the prompt is shown again: a client that lost it
+        // gets it back, and one that has it keeps the one sheet.
         at.emit(
             None,
             EventKind::SecretAsked {
@@ -1036,7 +1097,20 @@ impl Host for Node {
             },
         );
         let answer = tokio::time::timeout(SECRET_WAIT, rx).await;
-        self.secrets.lock().unwrap().remove(&id);
+        if answer.is_err() {
+            // Nobody answered in time: stop waiting, and when no other call
+            // waits on this prompt, tell the client to take it down.
+            let mut secrets = self.secrets.lock().unwrap();
+            let gone = secrets.get_mut(&id).is_some_and(|p| {
+                p.waiters.retain(|w| !w.is_closed());
+                p.waiters.is_empty()
+            });
+            if gone {
+                secrets.remove(&id);
+                drop(secrets);
+                self.settled(&at.id, id, false);
+            }
+        }
         Ok(answer.ok().and_then(Result::ok).flatten())
     }
 

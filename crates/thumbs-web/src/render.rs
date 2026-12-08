@@ -749,6 +749,7 @@ impl Transcript {
                 esc(connection),
                 esc(name)
             ),
+            EventKind::SecretSettled { .. } => String::new(),
             EventKind::VerifyRan {
                 why, exit, score, ..
             } => format!(

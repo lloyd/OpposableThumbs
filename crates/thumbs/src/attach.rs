@@ -70,7 +70,7 @@ pub async fn attach(a: AttachArgs) -> anyhow::Result<()> {
                 }
                 out.flush()?;
                 match &msg {
-                    ServerMsg::Live { session, seq } if *session == a.session && said.is_none() => {
+                    ServerMsg::Live { session, seq, .. } if *session == a.session && said.is_none() => {
                         if let Some(text) = &a.say {
                             let say = ClientMsg::Say { session: a.session.clone(), text: text.clone() };
                             sink.send(Message::Text(to_line(&say).into())).await?;
@@ -110,7 +110,7 @@ fn show(out: &mut impl Write, msg: &ServerMsg, streamed: &mut bool) -> std::io::
             EventKind::Message { .. } if std::mem::take(streamed) => writeln!(out),
             k => writeln!(out, "#{} {}", e.seq, thumbs_trace::describe(k)),
         },
-        ServerMsg::Live { session, seq } => writeln!(out, "-- {session} is live at #{seq}"),
+        ServerMsg::Live { session, seq, .. } => writeln!(out, "-- {session} is live at #{seq}"),
         ServerMsg::Error { message } => writeln!(out, "error: {message}"),
         _ => Ok(()),
     }

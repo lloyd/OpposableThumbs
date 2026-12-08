@@ -105,9 +105,13 @@ pub enum ServerMsg {
     },
     Event(Event),
     /// Sent once a replay requested by `attach` has caught up to live.
+    /// `open` names the secret prompts still waiting on an answer, so a
+    /// client shows those and not ones the replay asked and nobody settled.
     Live {
         session: SessionId,
         seq: Seq,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        open: Vec<String>,
     },
     Sessions {
         sessions: Vec<SessionInfo>,
@@ -308,6 +312,10 @@ pub enum EventKind {
         why: String,
         hidden: bool,
     },
+    /// A secret prompt is over: the user answered (`given`) or declined,
+    /// or nobody did in time.  A client takes its prompt down.
+    #[serde(rename = "secret.settled")]
+    SecretSettled { ask: String, given: bool },
     #[serde(rename = "script.step")]
     ScriptStep {
         what: String,
@@ -370,6 +378,7 @@ impl EventKind {
             EventKind::Error { .. } => "error",
             EventKind::ScriptStep { .. } => "script.step",
             EventKind::SecretAsked { .. } => "secret.asked",
+            EventKind::SecretSettled { .. } => "secret.settled",
             EventKind::VerifyRan { .. } => "verify.ran",
             EventKind::FilesRestored { .. } => "files.restored",
         }

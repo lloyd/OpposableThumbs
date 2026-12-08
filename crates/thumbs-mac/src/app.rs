@@ -155,7 +155,17 @@ impl App {
         if text.is_empty() || !self.chat.connected {
             return;
         }
-        let session = self.chat.session.clone();
+        let mut session = self.chat.session.clone();
+        if !(self.chat.working || self.urgent) {
+            // A new question typed while watching a researcher that's done
+            // goes to the session it works for, and the view follows.
+            let to = self.chat.say_to();
+            if to != session {
+                self.chat.reset(&to);
+                self.conn.switch(to.clone());
+                session = to;
+            }
+        }
         self.conn.send(if self.chat.working || self.urgent {
             ClientMsg::Steer {
                 session,
@@ -257,10 +267,13 @@ impl App {
             });
             ui.add_space(4.0);
         }
+        let to = self.chat.say_to();
         let hint = if working {
-            "Steer the agent while it works…"
+            "Steer the agent while it works…".to_string()
+        } else if to != self.chat.session {
+            format!("Ask {to}: this agent is done  (Enter sends)")
         } else {
-            "Message the agent  (Enter sends, Shift+Enter adds a line)"
+            "Message the agent  (Enter sends, Shift+Enter adds a line)".to_string()
         };
         let stroke = if working {
             Stroke::new(1.5, ACCENT)
@@ -485,9 +498,10 @@ impl App {
     /// to the node in a `secret` message and nowhere else: not the
     /// transcript, not the model (rule 32).
     fn secret_sheet(&mut self, ctx: &egui::Context) {
-        let Some(p) = self.chat.secret.clone() else {
+        let Some(p) = self.chat.secrets.first().cloned() else {
             return;
         };
+        let waiting = self.chat.secrets.len();
         let mut answer: Option<Option<String>> = None;
         egui::Modal::new(egui::Id::new("secret-sheet"))
             .frame(
@@ -505,11 +519,12 @@ impl App {
                         .strong()
                         .color(TEXT),
                 );
-                ui.label(
-                    RichText::new("Asked by thumbs, not by the model")
-                        .small()
-                        .color(MUTED),
-                );
+                let by = if waiting > 1 {
+                    format!("Asked by thumbs, not by the model · 1 of {waiting}")
+                } else {
+                    "Asked by thumbs, not by the model".to_string()
+                };
+                ui.label(RichText::new(by).small().color(MUTED));
                 ui.add_space(10.0);
                 if !p.why.is_empty() {
                     ui.label(RichText::new(&p.why).color(TEXT));
@@ -549,10 +564,10 @@ impl App {
         if let Some(value) = answer {
             self.secret.clear();
             self.conn.send(ClientMsg::Secret {
-                ask: p.ask,
+                ask: p.ask.clone(),
                 value: value.map(thumbs_proto::Hidden),
             });
-            self.chat.secret = None;
+            self.chat.secrets.retain(|q| q.ask != p.ask);
         }
     }
 }
@@ -1472,7 +1487,7 @@ mod tests {
                 "GET api.github.com/users/lloyd/events/public -> 200  640ms  44665B",
             ),
         );
-        send(3670, step("status", "It works: 1 calls to github"));
+        send(3670, step("status", "It works: 1 call to github"));
         send(3680, ret("c", "adapter_test", 670));
         send(4600, model(910));
         send(
