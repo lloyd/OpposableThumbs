@@ -483,14 +483,14 @@ impl Tool for AdapterTest {
                 .iter()
                 .filter(|l| l.starts_with("http: "))
                 .count();
+            let calls = format!("{n} call{} to {name}", if n == 1 { "" } else { "s" });
             match &r {
-                Ok(_) => crate::map::status(
-                    &cx,
-                    &format!(
-                        "It works: {n} call{} to {name}",
-                        if n == 1 { "" } else { "s" }
-                    ),
-                ),
+                // Nothing came back: the site answered, but not with data,
+                // which is how a sign-in the harness can't do looks.
+                Ok(r) if empty(&r.value) => {
+                    crate::map::status(&cx, &format!("It answered, but empty: {calls}"))
+                }
+                Ok(_) => crate::map::status(&cx, &format!("It works: {calls}")),
                 Err(_) => crate::map::status(&cx, "That didn't work; fixing it"),
             }
         }
@@ -547,5 +547,31 @@ impl AdapterTest {
             )));
         }
         Ok(c)
+    }
+}
+
+/// Whether a script's answer holds nothing: null, "null", or a table of
+/// those beside nothing but numbers (statuses and counts aren't data).
+fn empty(v: &Json) -> bool {
+    match v {
+        Json::Null => true,
+        Json::String(s) => s.trim().is_empty() || s.trim() == "null",
+        Json::Array(a) => a.iter().all(empty),
+        Json::Object(o) => o.values().any(empty) && o.values().all(|v| empty(v) || v.is_number()),
+        _ => false,
+    }
+}
+
+#[cfg(test)]
+mod empty_tests {
+    use super::*;
+
+    #[test]
+    fn a_null_answer_beside_its_status_is_empty() {
+        assert!(empty(&json!({"member": "null", "member_status": 200})));
+        assert!(empty(&json!(null)));
+        assert!(empty(&json!([])));
+        assert!(!empty(&json!({"count": 3})));
+        assert!(!empty(&json!({"games": ["vs RSL"], "status": 200})));
     }
 }
