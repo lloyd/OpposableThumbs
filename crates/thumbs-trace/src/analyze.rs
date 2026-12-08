@@ -98,6 +98,12 @@ pub fn describe(kind: &EventKind) -> String {
         EventKind::SecretAsked {
             connection, name, ..
         } => format!("secret asked  {connection} {name}"),
+        EventKind::SecretSettled { ask, given } => {
+            format!(
+                "secret {ask} {}",
+                if *given { "given" } else { "not given" }
+            )
+        }
         EventKind::Error { message } => format!("ERROR {}", clip(message, 100)),
         EventKind::VerifyRan {
             why,

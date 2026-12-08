@@ -236,7 +236,7 @@ impl Session {
 
     /// Replays from `from`, sends `live`, then streams, with no gap or
     /// repeat because the bus lock is held across all three.
-    pub fn attach(&self, sub: Subscriber, from: Seq) {
+    pub fn attach(&self, sub: Subscriber, from: Seq, open: Vec<String>) {
         let mut bus = self.bus.lock().unwrap();
         bus.subs.retain(|s| s.conn != sub.conn);
         let start = (from.saturating_sub(1) as usize).min(bus.log.len());
@@ -246,6 +246,7 @@ impl Session {
         let _ = sub.tx.send(ServerMsg::Live {
             session: self.id.clone(),
             seq: bus.last,
+            open,
         });
         bus.subs.push(sub);
     }

@@ -156,7 +156,11 @@ fn connector(s: Shared, live: broadcast::Sender<Event>) -> Connect {
                         for e in past.into_iter().filter(|e| e.seq >= from) {
                             let _ = stx.send(ServerMsg::Event(e));
                         }
-                        let _ = stx.send(ServerMsg::Live { session, seq });
+                        let _ = stx.send(ServerMsg::Live {
+                            session,
+                            seq,
+                            open: Vec::new(),
+                        });
                         let stx = stx.clone();
                         tokio::spawn(async move {
                             while let Ok(e) = sub.recv().await {

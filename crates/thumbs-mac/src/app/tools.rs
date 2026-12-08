@@ -209,10 +209,8 @@ impl App {
                     let tools = &groups[name];
                     let default_open = name != BUILT_IN || !query.is_empty();
                     let open = default_open != self.tool_flip.contains(name);
-                    if group_head(ui, name, tools.len(), open) {
-                        if !self.tool_flip.remove(name) {
-                            self.tool_flip.insert(name.clone());
-                        }
+                    if group_head(ui, name, tools.len(), open) && !self.tool_flip.remove(name) {
+                        self.tool_flip.insert(name.clone());
                     }
                     if !open {
                         continue;
@@ -247,10 +245,8 @@ impl App {
                         continue;
                     }
                     let ops_open = !query.is_empty() || self.tool_ops_open.contains(name);
-                    if ops_head(ui, rest.len(), ops_open) {
-                        if !self.tool_ops_open.remove(name) {
-                            self.tool_ops_open.insert(name.clone());
-                        }
+                    if ops_head(ui, rest.len(), ops_open) && !self.tool_ops_open.remove(name) {
+                        self.tool_ops_open.insert(name.clone());
                     }
                     if ops_open {
                         for t in rest.iter().take(OPS_SHOWN) {

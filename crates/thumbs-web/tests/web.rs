@@ -133,7 +133,11 @@ fn fake_node(state: SessionState) -> (Connect, Seen) {
                     ClientMsg::Hello { .. } => vec![fake_welcome(state)],
                     ClientMsg::Attach { session, .. } => {
                         let mut out = script();
-                        out.push(ServerMsg::Live { session, seq: 9 });
+                        out.push(ServerMsg::Live {
+                            session,
+                            seq: 9,
+                            open: Vec::new(),
+                        });
                         out
                     }
                     _ => vec![],
@@ -203,6 +207,7 @@ async fn websocket_round_trips_messages() {
     want.push(to_line(&ServerMsg::Live {
         session: "main".into(),
         seq: 9,
+        open: Vec::new(),
     }));
     for line in want {
         let frame = tokio::time::timeout(Duration::from_secs(5), ws.next())

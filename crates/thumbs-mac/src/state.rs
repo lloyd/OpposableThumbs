@@ -103,8 +103,9 @@ pub struct Chat {
     pub last_error: Option<String>,
     /// Seconds east of UTC, for message times.
     pub offset: i64,
-    /// A secret the harness is waiting on, shown as a sheet until answered.
-    pub secret: Option<SecretPrompt>,
+    /// Secrets the harness is waiting on, oldest first: the sheet shows the
+    /// first until it's answered or settled, then the next.
+    pub secrets: Vec<SecretPrompt>,
     /// A researcher is out working for this session: its turn may have
     /// ended, but the work hasn't, until the researcher reports back.
     pub researching: bool,
@@ -135,6 +136,28 @@ impl Chat {
             session: session.to_string(),
             ..Chat::default()
         }
+    }
+
+    /// Where a new message goes: this session while it works, else the
+    /// session at the top of its parents.  A researcher that's done has
+    /// spent its turns; the question is for the agent it worked for.
+    pub fn say_to(&self) -> String {
+        let mut at = self.session.clone();
+        if self.working {
+            return at;
+        }
+        for _ in 0..self.sessions.len() {
+            let up = self
+                .sessions
+                .iter()
+                .find(|s| s.id == at)
+                .and_then(|s| s.parent.clone());
+            match up {
+                Some(p) if self.sessions.iter().any(|s| s.id == p) => at = p,
+                _ => break,
+            }
+        }
+        at
     }
 
     /// Forgets the transcript before a fresh replay, keeping what's node-wide.
@@ -242,7 +265,9 @@ impl Chat {
                 sessions.push(session);
                 self.set_sessions(sessions);
             }
-            ServerMsg::Live { session, seq } if session == self.session => {
+            ServerMsg::Live { session, seq, open } if session == self.session => {
+                // The replay asked for these; only the open ones still wait.
+                self.secrets.retain(|p| open.contains(&p.ask));
                 self.live = true;
                 self.last_seq = self.last_seq.max(seq);
             }
@@ -305,17 +330,29 @@ impl Chat {
                     .strip_prefix("cred:")
                     .unwrap_or(&name)
                     .replace('_', " ");
-                self.note(format!("asked for your {connection} {what}"));
-                self.secret = Some(SecretPrompt {
+                let prompt = SecretPrompt {
                     ask,
                     connection,
                     what,
                     why,
                     hidden,
-                });
+                };
+                // Asked again, the same prompt: keep its place in line.
+                match self.secrets.iter_mut().find(|p| p.ask == prompt.ask) {
+                    Some(p) => *p = prompt,
+                    None => {
+                        self.note(format!(
+                            "asked for your {} {}",
+                            prompt.connection, prompt.what
+                        ));
+                        self.secrets.push(prompt);
+                    }
+                }
             }
+            EventKind::SecretSettled { ask, .. } => self.secrets.retain(|p| p.ask != ask),
+            // A turn can end while a prompt still waits: an interrupted
+            // call goes on as a job.  The prompt stays until it's settled.
             EventKind::TurnEnded { reason, .. } => {
-                self.secret = None;
                 self.working = false;
                 self.finish_streaming();
                 if reason != "done" && reason != "stop" && reason != "end" {
@@ -646,7 +683,7 @@ impl Chat {
                 _ => {}
             }
         }
-        if self.secret.is_some() {
+        if !self.secrets.is_empty() {
             stage = Some(Stage::SigningIn);
         }
         stage.map(|s| (s, detail))
@@ -714,6 +751,20 @@ mod tests {
             created_at: String::new(),
             last_seq: 0,
         }
+    }
+
+    #[test]
+    fn a_question_typed_at_a_researcher_thats_done_goes_to_main() {
+        let mut c = Chat::new("research_teamworks-2");
+        let mut r = info("research_teamworks-2", SessionState::Idle);
+        r.parent = Some("main".into());
+        c.sessions = vec![info("main", SessionState::Idle), r];
+        assert_eq!(c.say_to(), "main");
+        // While it works, what's typed steers it.
+        c.working = true;
+        assert_eq!(c.say_to(), "research_teamworks-2");
+        // Main itself, or a session whose parent is gone, keeps its own.
+        assert_eq!(Chat::new("main").say_to(), "main");
     }
 
     #[test]
@@ -951,6 +1002,7 @@ mod tests {
         c.apply(ServerMsg::Live {
             session: "main".into(),
             seq: 7,
+            open: Vec::new(),
         });
         assert!(c.live);
         assert_eq!(c.last_seq, 7);
@@ -1064,24 +1116,42 @@ mod tests {
         );
     }
 
-    #[test]
-    fn a_secret_asked_opens_the_sheet_until_the_turn_ends() {
-        let mut c = Chat::new("main");
-        c.apply(ev(
-            1,
+    fn asked(seq: u64, ask: &str, name: &str) -> ServerMsg {
+        ev(
+            seq,
             EventKind::SecretAsked {
-                ask: "secret-4".into(),
-                connection: "teamworks".into(),
-                name: "cred:password".into(),
-                why: "Your Teamworks login".into(),
-                hidden: true,
+                ask: ask.into(),
+                connection: "frontier".into(),
+                name: name.into(),
+                why: "to sign in".into(),
+                hidden: name == "cred:password",
+            },
+        )
+    }
+
+    #[test]
+    fn secrets_asked_together_wait_in_line_past_the_turns_end() {
+        // The Frontier session: password and email asked at once, the user's
+        // "are you stuck?" ends the turn, and the password must still show.
+        let mut c = Chat::new("main");
+        c.apply(asked(1, "secret-4", "cred:password"));
+        c.apply(asked(2, "secret-5", "cred:email"));
+        let first = &c.secrets[0];
+        assert_eq!(
+            (first.ask.as_str(), first.what.as_str()),
+            ("secret-4", "password")
+        );
+        assert!(first.hidden);
+        assert_eq!(c.secrets.len(), 2);
+        c.apply(ev(
+            3,
+            EventKind::SecretSettled {
+                ask: "secret-5".into(),
+                given: true,
             },
         ));
-        let p = c.secret.clone().unwrap();
-        assert_eq!((p.ask.as_str(), p.what.as_str()), ("secret-4", "password"));
-        assert!(p.hidden);
         c.apply(ev(
-            2,
+            4,
             EventKind::TurnEnded {
                 reason: "done".into(),
                 ms: 9,
@@ -1091,7 +1161,25 @@ mod tests {
                 cached: 0,
             },
         ));
-        assert!(c.secret.is_none());
+        let left: Vec<_> = c.secrets.iter().map(|p| p.ask.as_str()).collect();
+        assert_eq!(left, ["secret-4"]);
+        // Asked again, it's the same prompt, not a second sheet.
+        c.apply(asked(5, "secret-4", "cred:password"));
+        assert_eq!(c.secrets.len(), 1);
+    }
+
+    #[test]
+    fn a_replay_keeps_only_the_prompts_still_open() {
+        let mut c = Chat::new("main");
+        c.apply(asked(1, "secret-1", "cred:password"));
+        c.apply(asked(2, "secret-2", "cred:email"));
+        c.apply(ServerMsg::Live {
+            session: "main".into(),
+            seq: 2,
+            open: vec!["secret-2".into()],
+        });
+        let left: Vec<_> = c.secrets.iter().map(|p| p.ask.as_str()).collect();
+        assert_eq!(left, ["secret-2"]);
     }
 
     #[test]
@@ -1202,7 +1290,7 @@ mod tests {
             },
         ));
         assert_eq!(c.stage().unwrap().0, Stage::SigningIn);
-        c.secret = None;
+        c.secrets.clear();
         c.apply(called(7, "adapter_test"));
         assert_eq!(c.stage().unwrap().0, Stage::Checking);
         c.apply(step(8, "status", "Saved club_next_game"));

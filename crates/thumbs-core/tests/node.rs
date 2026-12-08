@@ -2343,3 +2343,72 @@ async fn a_secret_is_asked_of_the_watching_client_and_never_traced() {
     );
     assert!(!shown.contains(secret), "{shown}");
 }
+
+#[tokio::test]
+async fn the_same_secret_asked_twice_is_one_prompt_answered_once() {
+    // The Frontier session: two calls ask at once, the client must not lose
+    // one under the other, and one answer serves both.
+    let model = FakeModel::new(
+        "fake",
+        vec![
+            Reply::Calls(vec![("key_ask", "{}".into()), ("key_ask", "{}".into())]),
+            Reply::Text("saved"),
+        ],
+    );
+    let (node, _trace_dir) = node_with("secret2", vec![model], vec![Arc::new(KeyAsk)]);
+    let s = node.open_session(Some("twice".into()), None, None).unwrap();
+    let (tx, mut rx) = node.connect();
+    tx.send(ClientMsg::Attach {
+        session: s.clone(),
+        from: 0,
+    })
+    .unwrap();
+    tx.send(ClientMsg::Say {
+        session: s.clone(),
+        text: "connect teamworks".into(),
+    })
+    .unwrap();
+    let mut asks = vec![];
+    let mut settled = vec![];
+    let mut results = vec![];
+    loop {
+        let m = tokio::time::timeout(Duration::from_secs(5), rx.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        let ServerMsg::Event(e) = m else { continue };
+        match e.kind {
+            EventKind::SecretAsked { ask, .. } => {
+                asks.push(ask.clone());
+                if asks.len() == 2 {
+                    // A client attaching now sees the prompt is still open.
+                    let (tx2, mut rx2) = node.connect();
+                    tx2.send(ClientMsg::Attach {
+                        session: s.clone(),
+                        from: 0,
+                    })
+                    .unwrap();
+                    let open = loop {
+                        if let Some(ServerMsg::Live { open, .. }) = rx2.recv().await {
+                            break open;
+                        }
+                    };
+                    assert_eq!(open, std::slice::from_ref(&ask));
+                    tx.send(ClientMsg::Secret {
+                        ask,
+                        value: Some(thumbs_proto::Hidden("abc".into())),
+                    })
+                    .unwrap();
+                }
+            }
+            EventKind::SecretSettled { ask, given } => settled.push((ask, given)),
+            EventKind::ToolReturned { preview, .. } => results.push(preview),
+            EventKind::TurnEnded { .. } => break,
+            _ => {}
+        }
+    }
+    assert_eq!(asks.len(), 2);
+    assert_eq!(asks[0], asks[1], "one prompt, shown twice");
+    assert_eq!(settled, [(asks[0].clone(), true)]);
+    assert_eq!(results, ["got 3 chars", "got 3 chars"]);
+}
