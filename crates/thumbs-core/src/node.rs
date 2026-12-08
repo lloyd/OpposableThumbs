@@ -1273,7 +1273,14 @@ mod tests {
         std::fs::write(
             dir.join("main.jsonl"),
             [
-                line("main", 1, "2026-12-08T10:00:00.000Z", "repo_popularity", 300, true),
+                line(
+                    "main",
+                    1,
+                    "2026-12-08T10:00:00.000Z",
+                    "repo_popularity",
+                    300,
+                    true,
+                ),
                 line("main", 2, "2026-12-08T10:01:00.000Z", "other", 9, true),
             ]
             .join("\n"),
@@ -1281,7 +1288,14 @@ mod tests {
         .unwrap();
         std::fs::write(
             dir.join("soccer.jsonl"),
-            line("soccer", 1, "2026-12-07T09:00:00.000Z", "repo_popularity", 1200, false),
+            line(
+                "soccer",
+                1,
+                "2026-12-07T09:00:00.000Z",
+                "repo_popularity",
+                1200,
+                false,
+            ),
         )
         .unwrap();
         let runs = tool_runs(&dir, "repo_popularity");
