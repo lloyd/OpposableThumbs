@@ -44,3 +44,20 @@ Take:
 - Two secret prompts at once: they come one after the other ("1 of 2"), and a prompt stays up until it's answered, even if the turn ends.
 - A live test says "It answered, but empty": the site wants a browser session.  The researcher switches to the Chrome lesson by itself.
 - You typed into a researcher's session after it finished: the question goes to main and the view follows.
+
+## Third take: a site with no API and an OAuth sign-in
+
+The researcher reads the web app's own JavaScript and replays its sign-in;
+no browser lesson unless the account asks for a second factor.
+
+1. Ask: "what's my next game?" Main starts the researcher.
+2. Statuses to expect: "Reading <host>'s web app", "Found N endpoints in
+   <host>'s code", "Using your saved <site> email", "Signing in to <id host>",
+   "Signed in (N steps)", "It works: N calls to <site>", then the answer.
+3. If a status reads "Sign-in failed at step N of M", the trace's auth line
+   names the step; a second factor sends the researcher to browser_teach.
+
+Before recording: the account's email and password are in the keychain
+(`thumbs:<site>`, `cred:email`, `cred:password`), and
+`cargo run -p thumbs-script --example scan -- <app url>` lists the OAuth
+client config and the sign-in calls, as a check the scan sees them.
