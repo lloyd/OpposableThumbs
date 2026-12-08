@@ -95,6 +95,15 @@ impl Site {
             headers: vec![("Content-Type".into(), "application/json".into())],
             body: body.to_string(),
         };
+        // The web app: sign in, then the schedule, all through the API with
+        // the session cookie, the way a real site's front end works.
+        if req.method == "GET" && matches!(route, "" | "/" | "/app") {
+            return HttpResponse {
+                status: 200,
+                headers: vec![("Content-Type".into(), "text/html; charset=utf-8".into())],
+                body: APP.into(),
+            };
+        }
         if req.method == "POST" && route == "/api/expire" {
             self.expire();
             return json_resp(200, json!({"expired": true}));
@@ -183,3 +192,43 @@ impl Site {
         })
     }
 }
+
+/// The club's web app, a page that calls the API as a browser would.
+const APP: &str = r#"<!doctype html>
+<html lang="en"><head><meta charset="utf-8"><title>Club schedule</title>
+<style>body{font:15px system-ui,sans-serif;max-width:560px;margin:40px auto;color:#222}
+input,button{font:inherit;padding:6px 10px;margin:4px 0;display:block}li{margin:6px 0}</style></head>
+<body><h1>Club schedule</h1>
+<form id="login" hidden><input id="email" type="email" placeholder="Email"><input id="password" type="password" placeholder="Password"><button>Sign in</button></form>
+<div id="app" hidden><p id="who"></p><div id="teams"></div><ul id="events"></ul></div>
+<script>
+const api = (p, o) => fetch("api/" + p, Object.assign({credentials: "same-origin"}, o)).then(r => r.ok ? r.json() : Promise.reject(r.status));
+async function show() {
+  try {
+    const me = await api("me");
+    document.getElementById("login").hidden = true;
+    document.getElementById("app").hidden = false;
+    document.getElementById("who").textContent = "Signed in as " + me.name;
+    const teams = document.getElementById("teams");
+    teams.innerHTML = "";
+    for (const t of me.teams) {
+      const b = document.createElement("button");
+      b.textContent = "Calendar: " + t.name;
+      b.onclick = async () => {
+        const ev = await api("teams/" + t.id + "/events");
+        document.getElementById("events").innerHTML = ev.events.map(e => "<li>" + e.start + " " + e.title + " at " + e.place + "</li>").join("");
+      };
+      teams.appendChild(b);
+    }
+  } catch (_) {
+    document.getElementById("login").hidden = false;
+  }
+}
+document.getElementById("login").onsubmit = async (e) => {
+  e.preventDefault();
+  await api("login", {method: "POST", headers: {"Content-Type": "application/json"},
+    body: JSON.stringify({email: document.getElementById("email").value, password: document.getElementById("password").value})});
+  show();
+};
+show();
+</script></body></html>"#;

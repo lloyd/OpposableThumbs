@@ -214,6 +214,7 @@ async fn main() -> anyhow::Result<()> {
         trace_page: None,
         capture: None,
         site: None,
+        teach: None,
     })
     .await
 }

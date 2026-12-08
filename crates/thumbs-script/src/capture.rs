@@ -533,6 +533,28 @@ impl Store {
         Ok(taken.len())
     }
 
+    /// Starts `name` over: its exchanges and its session note go.
+    pub fn clear(&self, name: &str) {
+        let _ = std::fs::remove_file(self.dir.join(format!("{name}.jsonl")));
+        let _ = std::fs::remove_file(self.dir.join(format!("{name}.session")));
+        self.cleaners.lock().unwrap().remove(name);
+    }
+
+    /// Which header carries the signed-in session kept for `name`: its
+    /// name only, beside the capture; the value is in the vault.
+    pub fn session(&self, name: &str) -> Option<String> {
+        std::fs::read_to_string(self.dir.join(format!("{name}.session")))
+            .ok()
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
+    }
+
+    pub fn set_session(&self, name: &str, header: &str) -> Result<(), String> {
+        std::fs::create_dir_all(&self.dir).map_err(|e| format!("{}: {e}", self.dir.display()))?;
+        let path = self.dir.join(format!("{name}.session"));
+        std::fs::write(&path, header).map_err(|e| format!("{}: {e}", path.display()))
+    }
+
     /// Every exchange in a capture, in the order they arrived.
     pub fn read(&self, name: &str) -> Result<Vec<Exchange>, String> {
         let path = self.dir.join(format!("{name}.jsonl"));

@@ -57,6 +57,7 @@ pub fn tools(learn: Arc<Learn>) -> Vec<Arc<dyn Tool>> {
         Arc::new(crate::map::AdapterOps(learn.clone())),
         Arc::new(crate::map::ToolSave(learn.clone())),
         Arc::new(crate::map::SignIn(learn.clone())),
+        Arc::new(crate::teach::BrowserTeach(learn.clone())),
     ];
     base.into_iter()
         .chain(crate::research::tools(learn))
@@ -89,7 +90,7 @@ pub(crate) fn builder_budget() -> Json {
 /// What the builder is told.  The capture and the goal go at the end.
 const TASK: &str = r#"You build an adapter: Lua that answers questions from a site's private JSON API, learned from a browser session someone captured.
 
-1. Read the capture with capture_read. Find the login, how the token or cookie is sent afterwards, and the calls that answer the goal. Values like {{cred:password}} and {{secret:body.auth.access_token}} are placeholders for secrets you will never see; the name says where the value first appeared.
+1. Read the capture with capture_read. Find the login, how the token or cookie is sent afterwards, and the calls that answer the goal. If capture_read says the user's signed-in session is kept, use the auth it gives and write no login. Values like {{cred:password}} and {{secret:body.auth.access_token}} are placeholders for secrets you will never see; the name says where the value first appeared.
 2. Write the adapter with adapter_write. Its name is the capture's name. The manifest is Lua that returns a table:
 
    return {
@@ -203,6 +204,11 @@ impl Tool for CaptureRead {
         };
         let pages = all.len().div_ceil(PAGE).max(1);
         let mut out = format!("{name}: {} exchanges, page {page} of {pages}\n", all.len());
+        if page == 1
+            && let Some(note) = crate::teach::session_note(&self.0.captures, name)
+        {
+            out.push_str(&note);
+        }
         for (i, ex) in all.iter().enumerate().skip((page - 1) * PAGE).take(PAGE) {
             out.push_str(&show(i + 1, ex));
         }

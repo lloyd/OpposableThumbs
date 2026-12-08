@@ -47,6 +47,20 @@ pub type SiteHandler = Arc<
         + Sync,
 >;
 
+/// Takes a capture name: the lesson for it, if thumbs opened one.
+pub type LessonFn = Arc<dyn Fn(&str) -> Option<serde_json::Value> + Send + Sync>;
+/// Takes a capture name: what thumbs said to Done, or why it couldn't.
+pub type DoneFn = Arc<dyn Fn(&str) -> Result<String, String> + Send + Sync>;
+
+/// Showing thumbs a site in the browser: the page Chrome opens on, the
+/// lesson the extension takes from it, and the user's Done.
+#[derive(Clone)]
+pub struct Teach {
+    pub page: Arc<dyn Fn(&str) -> String + Send + Sync>,
+    pub lesson: LessonFn,
+    pub done: DoneFn,
+}
+
 pub struct WebOptions {
     pub listen: SocketAddr,
     pub connect: Connect,
@@ -54,6 +68,7 @@ pub struct WebOptions {
     pub trace_page: Option<TracePage>,
     pub capture: Option<CaptureSink>,
     pub site: Option<SiteHandler>,
+    pub teach: Option<Teach>,
 }
 
 /// Binds `opts.listen` and serves until the process ends.
@@ -76,6 +91,7 @@ struct App {
     trace_page: Option<TracePage>,
     capture: Option<CaptureSink>,
     site: Option<SiteHandler>,
+    teach: Option<Teach>,
 }
 
 fn router(opts: WebOptions) -> Router {
@@ -85,6 +101,7 @@ fn router(opts: WebOptions) -> Router {
         trace_page: opts.trace_page,
         capture: opts.capture,
         site: opts.site,
+        teach: opts.teach,
     };
     Router::new()
         .route("/ws", get(ws))
@@ -98,6 +115,9 @@ fn router(opts: WebOptions) -> Router {
         .route("/traces", get(traces))
         .route("/trace/{session}", get(trace))
         .route("/capture", post(capture))
+        .route("/teach", get(teach_page))
+        .route("/teach/lesson", post(teach_lesson))
+        .route("/teach/done", post(teach_done))
         .route("/site/{*rest}", axum::routing::any(site))
         .with_state(app)
 }
@@ -164,6 +184,72 @@ async fn capture(
         Ok(Ok(line)) => (StatusCode::OK, line).into_response(),
         Ok(Err(e)) => (StatusCode::BAD_REQUEST, e).into_response(),
         Err(e) => (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()).into_response(),
+    }
+}
+
+/// From the extension, over loopback: the only caller a lesson trusts.
+fn from_extension(peer: &SocketAddr, headers: &axum::http::HeaderMap) -> bool {
+    let origin = headers
+        .get(header::ORIGIN)
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or("");
+    peer.ip().is_loopback() && origin.starts_with("chrome-extension://")
+}
+
+#[derive(Deserialize)]
+struct TeachQuery {
+    #[serde(default)]
+    c: String,
+}
+
+/// The page Chrome opens on, which the extension takes over.  It holds no
+/// secret, so any loopback browser may load it.
+async fn teach_page(
+    State(app): State<App>,
+    ConnectInfo(peer): ConnectInfo<SocketAddr>,
+    Query(q): Query<TeachQuery>,
+) -> Response {
+    let Some(t) = app.teach.filter(|_| peer.ip().is_loopback()) else {
+        return (StatusCode::NOT_FOUND, "no lessons here\n").into_response();
+    };
+    Html((t.page)(&q.c)).into_response()
+}
+
+/// The lesson, for the extension: a POST, so Chrome sends its origin.
+async fn teach_lesson(
+    State(app): State<App>,
+    ConnectInfo(peer): ConnectInfo<SocketAddr>,
+    headers: axum::http::HeaderMap,
+    body: String,
+) -> Response {
+    if !from_extension(&peer, &headers) {
+        return (StatusCode::FORBIDDEN, "lessons go only to the extension\n").into_response();
+    }
+    let msg: serde_json::Value = serde_json::from_str(&body).unwrap_or_default();
+    let capture = msg["capture"].as_str().unwrap_or("");
+    match app.teach.and_then(|t| (t.lesson)(capture)) {
+        Some(l) => axum::Json(l).into_response(),
+        None => (StatusCode::NOT_FOUND, format!("no lesson {capture}\n")).into_response(),
+    }
+}
+
+async fn teach_done(
+    State(app): State<App>,
+    ConnectInfo(peer): ConnectInfo<SocketAddr>,
+    headers: axum::http::HeaderMap,
+    body: String,
+) -> Response {
+    if !from_extension(&peer, &headers) {
+        return (StatusCode::FORBIDDEN, "only the extension says done\n").into_response();
+    }
+    let Some(t) = app.teach else {
+        return (StatusCode::NOT_FOUND, "no lessons here\n").into_response();
+    };
+    let msg: serde_json::Value = serde_json::from_str(&body).unwrap_or_default();
+    let capture = msg["capture"].as_str().unwrap_or("");
+    match (t.done)(capture) {
+        Ok(line) => (StatusCode::OK, line).into_response(),
+        Err(e) => (StatusCode::NOT_FOUND, e).into_response(),
     }
 }
 

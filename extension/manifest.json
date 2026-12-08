@@ -1,10 +1,22 @@
 {
   "manifest_version": 3,
-  "name": "Thumbs teacher",
-  "version": "0.1.0",
-  "description": "Shows a thumbs node one tab's API traffic, so it can build an adapter for the site.",
-  "permissions": ["debugger", "storage", "tabs"],
-  "host_permissions": ["http://127.0.0.1/*", "http://localhost/*"],
-  "background": {"service_worker": "background.js"},
-  "action": {"default_popup": "popup.html", "default_title": "Teach thumbs this site"}
+  "name": "thumbs",
+  "version": "0.2.0",
+  "description": "Lets thumbs learn a site from your own browser: it records what the site's web app calls while you click through, so thumbs can build a tool for it.",
+  "permissions": [
+    "debugger",
+    "storage",
+    "tabs"
+  ],
+  "host_permissions": [
+    "http://127.0.0.1/*",
+    "http://localhost/*"
+  ],
+  "background": {
+    "service_worker": "background.js"
+  },
+  "action": {
+    "default_popup": "popup.html",
+    "default_title": "thumbs"
+  }
 }
