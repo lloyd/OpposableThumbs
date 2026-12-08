@@ -967,3 +967,244 @@ async fn the_researcher_searches_github_code_signed_in_and_reads_pages_as_text()
     .await;
     assert!(!r.ok, "plain http off loopback is refused");
 }
+
+/// A web app with no published API: its page loads a webpack bundle whose
+/// code names an OAuth client and a token exchange, and a chunk that calls
+/// the schedule.  Signing in takes a password check, an authorize
+/// redirect with PKCE, a token call and an exchange.
+#[derive(Default)]
+struct FakeApp {
+    challenge: Mutex<String>,
+    sent: Mutex<Vec<HttpRequest>>,
+}
+
+const APP_PASSWORD: &str = "hunter2 & co";
+
+#[async_trait]
+impl Net for FakeApp {
+    async fn send(&self, req: &HttpRequest) -> Result<HttpResponse, String> {
+        self.sent.lock().unwrap().push(req.clone());
+        let reply = |status: u16, headers: Vec<(String, String)>, body: String| {
+            Ok(HttpResponse {
+                status,
+                headers,
+                body,
+            })
+        };
+        let header = |n: &str| {
+            req.headers
+                .iter()
+                .find(|(k, _)| k.eq_ignore_ascii_case(n))
+                .map(|(_, v)| v.clone())
+                .unwrap_or_default()
+        };
+        let u = reqwest::Url::parse(&req.url).unwrap();
+        let q = |k: &str| {
+            u.query_pairs()
+                .find(|(n, _)| n == k)
+                .map(|(_, v)| v.into_owned())
+                .unwrap_or_default()
+        };
+        let form = |k: &str| {
+            reqwest::Url::parse(&format!(
+                "https://x.invalid/?{}",
+                req.body.clone().unwrap_or_default()
+            ))
+            .unwrap()
+            .query_pairs()
+            .find(|(n, _)| n == k)
+            .map(|(_, v)| v.into_owned())
+            .unwrap_or_default()
+        };
+        match (u.host_str().unwrap(), u.path()) {
+            ("app.club.example", "/") => reply(
+                200,
+                vec![],
+                r#"<html><script defer src="/static/js/index.1a.js"></script></html>"#.into(),
+            ),
+            ("app.club.example", "/static/js/index.1a.js") => reply(
+                200,
+                vec![],
+                r#"(()=>{r.u=e=>"static/js/async/"+(({7:"Schedule",9:"lib-react"})[e]||e)+"."+({7:"aa",9:"bb"})[e]+".js"})(),r.p="/";
+const CB="https://app.club.example/login/callback";
+const auth=new Auth({issuer:"https://id.club.example/oauth2",clientId:"club4web",redirectUri:CB,scopes:["openid","games:read"]});
+function swap(t){return fetch(`${API}/auth/exchange`,{method:"POST",headers:{Authorization:`Bearer ${t}`}})}
+function authn(e){return post(issuerOrigin+"/api/v1/authn",{username:e.u,password:e.p})}"#
+                    .into(),
+            ),
+            ("app.club.example", "/static/js/async/Schedule.aa.js") => reply(
+                200,
+                vec![],
+                r#"const API="https://api.club.example";export const games=t=>get(`${API}/v2/me/games?from=${t}`);"#.into(),
+            ),
+            ("id.club.example", "/api/v1/authn") => {
+                let b: Json = serde_json::from_str(req.body.as_deref().unwrap_or("")).unwrap();
+                if b != json!({"username": "sam@club.example", "password": APP_PASSWORD}) {
+                    return reply(401, vec![], "{}".into());
+                }
+                reply(200, vec![], json!({"status": "SUCCESS", "sessionToken": "st-1f"}).to_string())
+            }
+            ("id.club.example", "/oauth2/v1/authorize") => {
+                if q("sessionToken") != "st-1f" || q("client_id") != "club4web" {
+                    return reply(400, vec![], "{}".into());
+                }
+                *self.challenge.lock().unwrap() = q("code_challenge");
+                reply(
+                    302,
+                    vec![(
+                        "Location".into(),
+                        format!("https://app.club.example/login/callback?code=c-77&state={}", q("state")),
+                    )],
+                    String::new(),
+                )
+            }
+            ("id.club.example", "/oauth2/v1/token") => {
+                if form("code") != "c-77" || form("code_verifier").len() < 43 || self.challenge.lock().unwrap().is_empty() {
+                    return reply(400, vec![], "{}".into());
+                }
+                reply(200, vec![], json!({"access_token": "okta-at-5"}).to_string())
+            }
+            ("api.club.example", "/auth/exchange") => {
+                if header("authorization") != "Bearer okta-at-5" {
+                    return reply(401, vec![], "{}".into());
+                }
+                reply(200, vec![], json!({"access_token": "club-jwt-9"}).to_string())
+            }
+            ("api.club.example", "/v2/me/games") => {
+                if header("authorization") != "Bearer club-jwt-9" {
+                    return reply(401, vec![], "{}".into());
+                }
+                reply(
+                    200,
+                    vec![],
+                    json!({"games": [{"opponent": "Real Salt Lake", "start": "2026-12-12T15:00:00Z"}]}).to_string(),
+                )
+            }
+            _ => reply(404, vec![], String::new()),
+        }
+    }
+}
+
+const CLUB_MANIFEST: &str = r#"return {
+  name = "club", description = "Games on the club app",
+  hosts = {"id.club.example", "api.club.example"},
+  base_url = "https://api.club.example",
+  auth = {
+    steps = {
+      {url = "https://id.club.example/api/v1/authn",
+       headers = {["Content-Type"] = "application/json"},
+       body = '{"username": "{{cred:email}}", "password": "{{cred:password}}"}',
+       take = {session = {json = "sessionToken"}}},
+      {method = "GET",
+       url = "https://id.club.example/oauth2/v1/authorize?client_id=club4web&response_type=code&scope=openid%20games%3Aread&redirect_uri=https%3A%2F%2Fapp.club.example%2Flogin%2Fcallback&state={{random:state}}&code_challenge={{pkce:challenge}}&code_challenge_method=S256&sessionToken={{session}}",
+       take = {code = {query = "code"}}},
+      {url = "https://id.club.example/oauth2/v1/token",
+       headers = {["Content-Type"] = "application/x-www-form-urlencoded"},
+       body = "grant_type=authorization_code&client_id=club4web&redirect_uri=https://app.club.example/login/callback&code={{code}}&code_verifier={{pkce:verifier}}",
+       take = {okta = {json = "access_token"}}},
+      {url = "https://api.club.example/auth/exchange",
+       headers = {Authorization = "Bearer {{okta}}"}},
+    },
+    token = {json = "access_token"},
+    send = {header = "Authorization", prefix = "Bearer "},
+  },
+  tools = {
+    next_game = {description = "The next game on the user's schedule",
+                 input = {type = "object", properties = {}}},
+  },
+}"#;
+
+const NEXT_GAME: &str = r#"
+local r = http.send{url = "https://api.club.example/v2/me/games?from=" .. now()}
+local g = json.decode(r.body).games[1]
+return {opponent = g.opponent, start = g.start}
+"#;
+
+#[tokio::test]
+async fn an_app_with_no_api_is_read_from_its_code_signed_in_through_oauth_and_used() {
+    let dir = tempfile::tempdir().unwrap();
+    let net = Arc::new(FakeApp::default());
+    let vault = Arc::new(MemVault::default());
+    vault.set("club", "cred:email", "sam@club.example").unwrap();
+    vault.set("club", "cred:password", APP_PASSWORD).unwrap();
+    let adapters = Adapters::default();
+    let learn = Learn {
+        adapters: adapters.clone(),
+        dir: dir.path().join("adapters"),
+        captures: Arc::new(Store::new(dir.path().join("captures"))),
+        vault: vault.clone(),
+        net: net.clone(),
+        sign_in: Default::default(),
+        research: None,
+        ask: None,
+    };
+    let all = tools(Arc::new(learn));
+    let host = Arc::new(Rec::default());
+
+    // The researcher reads the app's code: the sign-in, its OAuth client
+    // and the schedule's endpoint, which is in a chunk loaded on demand.
+    let r = call(
+        &all,
+        &host,
+        "site_scan",
+        json!({"url": "https://app.club.example/"}),
+    )
+    .await;
+    assert!(r.ok, "{}", r.content);
+    for want in [
+        "Schedule.aa.js",
+        "clientId: club4web",
+        "issuer: https://id.club.example/oauth2",
+        "redirectUri: https://app.club.example/login/callback",
+        "scopes: openid games:read",
+        "/auth/exchange",
+        "Bearer ${t}",
+        "/api/v1/authn",
+        "/v2/me/games?from={t}",
+    ] {
+        assert!(r.content.contains(want), "no {want:?} in:\n{}", r.content);
+    }
+    let (app, lib) = (
+        r.content.find("Schedule.aa.js").unwrap(),
+        r.content.find("lib-react.bb.js").unwrap(),
+    );
+    assert!(app < lib, "the app's chunk is read before a library's");
+
+    // It writes the sign-in as steps and a tool, and tests it live.
+    let r = call(
+        &all,
+        &host,
+        "adapter_write",
+        json!({"name": "club", "manifest": CLUB_MANIFEST, "tools": {"next_game": NEXT_GAME}}),
+    )
+    .await;
+    assert!(r.ok, "{}", r.content);
+    let r = call(
+        &all,
+        &host,
+        "adapter_test",
+        json!({"adapter": "club", "tool": "next_game", "live": true}),
+    )
+    .await;
+    assert!(
+        r.ok && r.content.contains("Real Salt Lake"),
+        "{}",
+        r.content
+    );
+    assert_eq!(vault.get("club", "token").as_deref(), Some("club-jwt-9"));
+
+    // Main calls the tool it made.
+    let mut script = thumbs_script::tool::tools(adapters.clone());
+    script.retain(|t| t.spec().name == "club_next_game");
+    let r = script[0].call(cx(host.clone()), json!({})).await;
+    assert!(
+        r.ok && r.content.contains("Real Salt Lake"),
+        "{}",
+        r.content
+    );
+
+    let shown = format!("{}\n{}", host.events.lock().unwrap().join("\n"), r.content);
+    for secret in [APP_PASSWORD, "st-1f", "c-77", "okta-at-5", "club-jwt-9"] {
+        assert!(!shown.contains(secret), "{secret} shown:\n{shown}");
+    }
+}
