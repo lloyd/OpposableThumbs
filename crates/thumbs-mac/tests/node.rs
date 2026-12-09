@@ -63,6 +63,7 @@ fn the_window_opens_a_real_node_session_and_shows_its_turn() {
             .arg(dir.join("traces"))
             .args(["node", "--listen", &addr])
             .env("HOME", &dir)
+            .env("THUMBS_VAULT", dir.join("vault.json"))
             .stdout(Stdio::null())
             .stderr(Stdio::null())
             .spawn()
