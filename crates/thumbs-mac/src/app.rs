@@ -10,6 +10,7 @@ use eframe::egui::{
 };
 use thumbs_proto::{ClientMsg, ToolSpec};
 
+mod model;
 mod sessions;
 mod tools;
 mod views;
@@ -72,6 +73,8 @@ pub struct App {
     run_for: Option<String>,
     /// The turn the Sessions waterfall shows; none for the whole session.
     turn_pick: Option<usize>,
+    /// The provider and key sheet, open on a first run or when asked.
+    model_sheet: Option<model::ModelSheet>,
 }
 
 impl App {
@@ -87,6 +90,9 @@ impl App {
         let mut app = App::with_conn(conn, url, session);
         app.chat.offset = crate::clock::local_offset();
         app.launch = launch;
+        if crate::launch::needs_model() {
+            app.model_sheet = Some(model::ModelSheet::new(true));
+        }
         app
     }
 
@@ -111,6 +117,7 @@ impl App {
             run_args: String::new(),
             run_for: None,
             turn_pick: None,
+            model_sheet: None,
         }
     }
 
@@ -459,6 +466,7 @@ impl App {
             }
         }
         self.secret_sheet(ui.ctx());
+        self.model_sheet(ui.ctx());
     }
 
     /// Which place the window shows.

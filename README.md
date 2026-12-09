@@ -142,6 +142,8 @@ open http://127.0.0.1:7878/               # the web UI
 target/release/thumbs attach --say "hi"   # a plain line client
 ```
 
+With no config, the Mac app opens on a welcome sheet: pick Anthropic or OpenAI, paste an API key, and it runs `thumbs setup`, which checks the key with one request for the provider's model list, keeps it in the Keychain (`thumbs:model`, made by the `security` tool so the same tool reads it back without a dialog; `~/.thumbs/keys/`, readable only by its owner, off macOS) and writes a config that runs the connect profile below on it: a quick model for the chat and a strong one for the researcher.  The key reaches `thumbs setup` on its stdin and is never in an argument, a file or a trace.  Clicking the model's name in the sidebar opens the same sheet to change it, and the app restarts the node it started so the new model takes.  From a terminal: `thumbs setup --provider anthropic < key.txt`.
+
 Typing while the agent works steers it, and urgent cuts off the model call in flight.  `thumbs run --cwd DIR --json "prompt"` runs one turn headless, and `--continue --session ID` picks a session back up from its trace.
 
 ### Config
@@ -298,13 +300,15 @@ Or let `sign_in` ask for it: give the host the page where a token is made, and `
 page = "https://github.com/settings/personal-access-tokens/new"
 ```
 
-Each step a client should show as it happens is a `status` step: "Building a connector for github", "Mapping 1288 operations from api.github.com", "Signed in to github", "Saved github_open_pulls".  The Mac app shows them as lines of their own, the code in a card, and a run of tool registrations, replacements or requests as one line.  It has three places in a dark sidebar.  Ask is the chat, where a turn that is making a tool gets the build panel: a stage track (Find, Connect, Sign in, Check, Save), the newest real lines, and counts of operations mapped, requests and seconds.  Tools lists every tool by connection, saved ones first, and shows the picked one's inputs, hosts, runs this session and source, which a client gets with `tool_source {name}` (the answer is `{name, language, source}`: Lua for a script, `sh` for a command, none for a tool built into the node).  Sessions shows each session's roll-up (wall, model and tool time, calls, requests, tokens, cache) and a waterfall of a turn: model calls, tool calls and the requests under them, and researchers from spawn to report, all from the events the session already records.  `demo/connect.txt` is the prompt for a session that does all of this on its own; start it with a start list, so a thousand tools stay out of the prompt and are reached with `tool_search`:
+Each step a client should show as it happens is a `status` step: "Building a connector for github", "Mapping 1288 operations from api.github.com", "Signed in to github", "Saved github_open_pulls".  The Mac app shows them as lines of their own, the code in a card, and a run of tool registrations, replacements or requests as one line.  It has three places in a dark sidebar.  Ask is the chat, where a turn that is making a tool gets the build panel: a stage track (Find, Connect, Sign in, Check, Save), the newest real lines, and counts of operations mapped, requests and seconds.  Tools lists every tool by connection, saved ones first, and shows the picked one's inputs, hosts, runs this session and source, which a client gets with `tool_source {name}` (the answer is `{name, language, source}`: Lua for a script, `sh` for a command, none for a tool built into the node).  Sessions shows each session's roll-up (wall, model and tool time, calls, requests, tokens, cache) and a waterfall of a turn: model calls, tool calls and the requests under them, and researchers from spawn to report, all from the events the session already records.  `demo/connect.txt` is the prompt for a session that does all of this on its own.  The `connect` profile ships in the binary with that prompt and a start list, so a thousand tools stay out of the prompt and are reached with `tool_search`; a `[profiles.connect]` in the config is laid over it, and usually says only the model:
 
 ```toml
-[profiles.connect]
-system_prompt_file = "~/dev/anthdemo/OpposableThumbs/demo/connect.txt"
-[profiles.connect.tools]
-start = ["adapter_map", "adapter_ops", "adapter_test", "tool_save", "sign_in", "adapter_research"]
+profile = "connect"
+[profiles.connect.model]
+kind = "anthropic"
+base_url = "https://api.anthropic.com"
+model = "claude-haiku-5-5"
+api_key_cmd = "security find-generic-password -s thumbs:model -a anthropic -w"
 ```
 
 ### Researching a site
