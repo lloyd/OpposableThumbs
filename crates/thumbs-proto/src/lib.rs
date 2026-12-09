@@ -158,6 +158,47 @@ pub struct SessionInfo {
     pub created_at: String,
     #[serde(default)]
     pub last_seq: Seq,
+    #[serde(default)]
+    pub work: Box<Work>,
+}
+
+/// What a session has done, for a client that lists sessions without
+/// replaying each one.
+#[derive(Serialize, Deserialize, Clone, Debug, Default, PartialEq)]
+pub struct Work {
+    /// What the user last asked, cut to a couple of hundred characters.
+    #[serde(default)]
+    pub asked: Option<String>,
+    /// Finished turns, and the time they took.
+    #[serde(default)]
+    pub turns: u32,
+    #[serde(default)]
+    pub ms: u64,
+    /// When something last happened: RFC 3339, UTC.
+    #[serde(default)]
+    pub at: String,
+}
+
+impl Work {
+    pub fn of(events: &[Event]) -> Work {
+        let mut work = Work {
+            at: events.last().map(|e| e.at.clone()).unwrap_or_default(),
+            ..Work::default()
+        };
+        for e in events {
+            match &e.kind {
+                EventKind::InboxReceived { from, text, .. } if from == "user" => {
+                    work.asked = Some(text.chars().take(200).collect());
+                }
+                EventKind::TurnEnded { ms, .. } => {
+                    work.turns += 1;
+                    work.ms += ms;
+                }
+                _ => {}
+            }
+        }
+        work
+    }
 }
 
 #[derive(Serialize, Deserialize, Clone, Copy, Debug, PartialEq, Eq)]

@@ -750,6 +750,7 @@ mod tests {
             name: None,
             created_at: String::new(),
             last_seq: 0,
+            work: Default::default(),
         }
     }
 

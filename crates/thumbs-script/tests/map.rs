@@ -775,6 +775,7 @@ async fn a_researcher_runs_on_its_model_asks_for_a_key_outside_the_chat_and_show
         name: None,
         created_at: String::new(),
         last_seq: 0,
+        work: Default::default(),
     });
     let again = call(
         &all,

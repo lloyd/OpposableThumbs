@@ -180,6 +180,7 @@ fn info(id: &str, state: SessionState) -> SessionInfo {
         name: None,
         created_at: "2026-12-04T19:00:00.000Z".into(),
         last_seq: 0,
+        work: Default::default(),
     }
 }
 

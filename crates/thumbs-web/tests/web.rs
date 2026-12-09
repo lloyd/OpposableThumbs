@@ -115,6 +115,7 @@ fn fake_welcome(state: SessionState) -> ServerMsg {
             name: None,
             created_at: String::new(),
             last_seq: 9,
+            work: Default::default(),
         }],
     }
 }

@@ -718,6 +718,7 @@ pub(crate) mod tests {
             name: None,
             created_at: "2026-12-04T19:00:00Z".into(),
             last_seq: 0,
+            work: Default::default(),
         }
     }
 

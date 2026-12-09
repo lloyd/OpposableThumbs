@@ -77,7 +77,7 @@ pub fn title_of(t: &ToolSpec) -> String {
 
 /// Every call of `name`, oldest first: other sessions' from the node's
 /// traces, then this session's as they happen.  Each says where it ran.
-fn durations(app: &App, name: &str) -> Vec<(String, u64, bool)> {
+pub(super) fn durations(app: &App, name: &str) -> Vec<(String, u64, bool)> {
     let here = &app.chat.session;
     let mut runs: Vec<(String, u64, bool)> = app
         .chat

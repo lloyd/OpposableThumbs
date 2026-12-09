@@ -9,7 +9,7 @@ use std::sync::{Arc, Mutex, Weak};
 use std::time::{Duration, Instant};
 
 use thumbs_proto::{
-    Event, EventKind, Seq, ServerMsg, SessionId, SessionInfo, SessionState, ToolSpec,
+    Event, EventKind, Seq, ServerMsg, SessionId, SessionInfo, SessionState, ToolSpec, Work,
 };
 use tokio::sync::mpsc::{self, UnboundedReceiver, UnboundedSender};
 use tokio_util::sync::CancellationToken;
@@ -265,6 +265,7 @@ impl Session {
     }
 
     pub fn info(&self) -> SessionInfo {
+        let bus = self.bus.lock().unwrap();
         SessionInfo {
             id: self.id.clone(),
             cwd: self.cwd.display().to_string(),
@@ -277,7 +278,8 @@ impl Session {
             parent: self.parent.clone(),
             name: self.name.clone(),
             created_at: self.created_at.clone(),
-            last_seq: self.bus.lock().unwrap().last,
+            last_seq: bus.last,
+            work: Box::new(Work::of(&bus.log)),
         }
     }
 

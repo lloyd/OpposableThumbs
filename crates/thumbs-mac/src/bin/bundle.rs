@@ -56,8 +56,16 @@ fn main() {
             );
         }
     }
+    let fonts = target.join("fonts");
     let out = out.unwrap_or(workspace_target);
     let made = thumbs_mac::bundle::bundle(&binary, &extras, &out)
+        .and_then(|app| thumbs_mac::bundle::add_icon(&app).map(|()| app))
+        .inspect(|app| {
+            // Without it, titles fall back to the Mac's own serif.
+            if let Err(e) = thumbs_mac::bundle::add_fonts(app, &fonts) {
+                eprintln!("thumbs-mac-bundle: no Fraunces: {e}");
+            }
+        })
         .and_then(|app| thumbs_mac::bundle::sign(&app).map(|()| app));
     match made {
         Ok(app) => println!("{}", app.canonicalize().unwrap_or(app).display()),
