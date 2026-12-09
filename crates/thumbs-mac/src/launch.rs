@@ -208,6 +208,85 @@ fn thumbs_dir() -> PathBuf {
     dir
 }
 
+/// The config the shared node reads: `$THUMBS_CONFIG`, else
+/// `~/.thumbs/config.toml`.
+pub fn config_path() -> PathBuf {
+    match std::env::var_os("THUMBS_CONFIG") {
+        Some(p) => PathBuf::from(p),
+        None => thumbs_dir().join("config.toml"),
+    }
+}
+
+/// A first run: with no config the node talks to a local model nobody
+/// started, so the window asks for a provider's key before anything else.
+pub fn needs_model() -> bool {
+    !config_path().exists()
+}
+
+/// Runs `thumbs setup` with the key on its stdin, never its arguments.  It
+/// checks the key, keeps it in the keychain and writes the config.  Its one
+/// line of output, or why it failed.
+pub fn setup_model(provider: &str, key: &str) -> Result<String, String> {
+    use std::io::Write;
+    let path = login_path().or_else(|| std::env::var_os("PATH"));
+    let exe = std::env::current_exe().ok();
+    let binary = find_thumbs(exe.as_deref(), path.as_ref())
+        .ok_or_else(|| format!("no `{BINARY}` binary beside the app or on PATH"))?;
+    let mut child = Command::new(binary)
+        .args(["setup", "--provider", provider])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .map_err(|e| format!("can't run {BINARY} setup: {e}"))?;
+    if let Some(mut stdin) = child.stdin.take() {
+        stdin
+            .write_all(key.trim().as_bytes())
+            .map_err(|e| format!("can't hand over the key: {e}"))?;
+    }
+    let out = child
+        .wait_with_output()
+        .map_err(|e| format!("{BINARY} setup: {e}"))?;
+    let text = |b: &[u8]| String::from_utf8_lossy(b).trim().to_string();
+    if out.status.success() {
+        Ok(text(&out.stdout))
+    } else {
+        let why = text(&out.stderr);
+        Err(why.strip_prefix("thumbs: ").unwrap_or(&why).to_string())
+    }
+}
+
+/// Stops the shared node the app started and starts it again, so it reads a
+/// new config.  A node someone else runs is left alone.
+pub fn restart_node(url: &str) -> Node {
+    let record = thumbs_dir().join("node.json");
+    let Some(hp) = host_port(url) else {
+        return Node::Failed(format!("can't read a host and port from {url}"));
+    };
+    match read_record(&record).filter(|r| r.listen == hp) {
+        Some(r) if running(&r) => {
+            if !stop(&r) {
+                return Node::Failed("the node didn't stop; quit and reopen the app".into());
+            }
+            let _ = fs::remove_file(&record);
+        }
+        _ if is_local(&hp) && answers(&addr_of(&hp)) => {
+            return Node::Failed(format!(
+                "the node at {hp} wasn't started by the app: restart it to use the new model"
+            ));
+        }
+        _ => {}
+    }
+    ensure_node(url)
+}
+
+fn addr_of(hp: &str) -> SocketAddr {
+    hp.to_socket_addrs()
+        .ok()
+        .and_then(|mut a| a.next())
+        .unwrap_or_else(|| SocketAddr::from(([127, 0, 0, 1], 0)))
+}
+
 /// Makes sure this build's node answers at `url`.  A local URL with nothing
 /// behind it gets the shared node; one the app started from an older build
 /// is replaced; any other node that answers is used as it is.

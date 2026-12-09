@@ -179,11 +179,19 @@ impl App {
             };
             ui.horizontal(|ui| {
                 ui.add_space(28.0);
-                ui.label(
-                    RichText::new(model)
-                        .font(FontId::monospace(11.0))
-                        .color(FAINT),
-                );
+                let line = ui
+                    .add(
+                        egui::Label::new(
+                            RichText::new(model)
+                                .font(FontId::monospace(11.0))
+                                .color(FAINT),
+                        )
+                        .sense(Sense::click()),
+                    )
+                    .on_hover_text("Change the model");
+                if line.clicked() {
+                    self.change_model();
+                }
             });
             ui.horizontal(|ui| {
                 ui.add_space(28.0);

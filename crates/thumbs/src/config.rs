@@ -83,6 +83,34 @@ pub struct Settings {
     pub research: Option<serde_json::Value>,
 }
 
+/// The prompt and starting tools of the connect profile: the assistant that
+/// builds tools for the user's sites.
+fn builtin_connect() -> Table {
+    let mut tools = Table::new();
+    tools.insert(
+        "start".into(),
+        Value::Array(
+            [
+                "adapter_map",
+                "adapter_ops",
+                "adapter_test",
+                "tool_save",
+                "sign_in",
+                "adapter_research",
+            ]
+            .map(|t| Value::String(t.into()))
+            .to_vec(),
+        ),
+    );
+    let mut t = Table::new();
+    t.insert(
+        "system_prompt".into(),
+        Value::String(include_str!("../../../demo/connect.txt").into()),
+    );
+    t.insert("tools".into(), Value::Table(tools));
+    t
+}
+
 fn home() -> PathBuf {
     std::env::var_os("HOME")
         .map(PathBuf::from)
@@ -155,11 +183,19 @@ pub fn resolve(
     mf: &ModelFlags,
     dir: &Path,
 ) -> anyhow::Result<Settings> {
-    let profiles = match table.remove("profiles") {
+    let mut profiles = match table.remove("profiles") {
         Some(Value::Table(t)) => t,
         Some(_) => bail!("profiles must be a table of tables, like [profiles.sonnet]"),
         None => Table::new(),
     };
+    // The connect profile ships in the binary, so a config written by
+    // `thumbs setup` holds only the model; a [profiles.connect] in the file
+    // is laid over it.
+    let mut connect = builtin_connect();
+    if let Some(Value::Table(p)) = profiles.get("connect") {
+        merge(&mut connect, p);
+    }
+    profiles.insert("connect".into(), Value::Table(connect));
     // `profile = "NAME"` at the top is the one a node uses when no flag
     // names one, so the Mac app's node starts with it too.
     let default = match table.remove("profile") {
@@ -383,7 +419,7 @@ start = "pi"
         assert_eq!(pi.preset, Some(Preset::Pi));
         assert_eq!(pi.session.tools.start, ToolStart::Mode(StartMode::All));
         let err = settings(CONFIG, Some("nope"), ModelFlags::default()).unwrap_err();
-        assert!(err.to_string().contains("big, pi"), "{err}");
+        assert!(err.to_string().contains("big, connect, pi"), "{err}");
     }
 
     #[test]

@@ -6,6 +6,7 @@
 mod attach;
 mod config;
 mod inspect;
+mod onboard;
 mod replay;
 mod run;
 mod serve;
@@ -40,6 +41,9 @@ enum Cmd {
     Attach(attach::AttachArgs),
     /// Lists the tools a node with this config registers
     Tools(inspect::ToolsArgs),
+    /// First run: checks an API key from stdin, keeps it in the keychain and
+    /// writes a config for it
+    Setup(onboard::SetupArgs),
     /// Reads traces
     #[command(subcommand)]
     Trace(inspect::TraceCmd),
@@ -64,6 +68,7 @@ async fn main() -> ExitCode {
         Cmd::Tools(a) => inspect::tools(&cli.config, a)
             .await
             .map(|()| ExitCode::SUCCESS),
+        Cmd::Setup(a) => onboard::setup(cli.config.config.as_deref(), a).await,
         Cmd::Trace(c) => inspect::trace(&cli.config, c).map(|()| ExitCode::SUCCESS),
         Cmd::Mcp(c) => inspect::mcp(&cli.config, c)
             .await
