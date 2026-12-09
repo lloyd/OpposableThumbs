@@ -10,6 +10,8 @@ use eframe::egui::{
 };
 use thumbs_proto::{ClientMsg, ToolSpec};
 
+mod face;
+mod home;
 mod sessions;
 mod tools;
 mod views;
@@ -24,7 +26,6 @@ use crate::state::{Chat, Item, ToolRow};
 // labels; copper as text or a line is the darker copper, which reads on bone.
 pub(crate) const ACCENT: Color32 = Color32::from_rgb(0x9b, 0x45, 0x24);
 pub(crate) const COPPER: Color32 = Color32::from_rgb(0xf2, 0x8b, 0x54);
-pub(crate) const ACCENT_SOFT: Color32 = Color32::from_rgb(0xf8, 0xe4, 0xd6);
 pub(crate) const BONE: Color32 = Color32::from_rgb(0xf4, 0xf1, 0xe9);
 pub(crate) const USER_FILL: Color32 = Color32::from_rgb(0xe8, 0xe4, 0xd9);
 pub(crate) const ASSISTANT_FILL: Color32 = Color32::from_rgb(0xff, 0xff, 0xff);
@@ -72,6 +73,14 @@ pub struct App {
     run_for: Option<String>,
     /// The turn the Sessions waterfall shows; none for the whole session.
     turn_pick: Option<usize>,
+    /// Ask shows home rather than the open session.
+    home: bool,
+    /// Tools whose runs home has asked the node for.
+    asked_runs: std::collections::BTreeSet<String>,
+    /// How long the node last took to answer.
+    latency: Option<u64>,
+    /// The height of the window's own buttons, which sit over the sidebar.
+    titlebar: f32,
 }
 
 impl App {
@@ -87,6 +96,10 @@ impl App {
         let mut app = App::with_conn(conn, url, session);
         app.chat.offset = crate::clock::local_offset();
         app.launch = launch;
+        app.home = true;
+        if cfg!(target_os = "macos") {
+            app.titlebar = 28.0;
+        }
         app
     }
 
@@ -111,6 +124,10 @@ impl App {
             run_args: String::new(),
             run_for: None,
             turn_pick: None,
+            home: false,
+            asked_runs: Default::default(),
+            latency: None,
+            titlebar: 0.0,
         }
     }
 
@@ -140,11 +157,13 @@ impl App {
                     self.chat.reset(&session);
                     self.chat.connected = true;
                     self.status = "connected".into();
+                    self.conn.send(ClientMsg::Tools);
                 }
                 Incoming::Disconnected { reason } => {
                     self.chat.connected = false;
                     self.status = format!("reconnecting: {reason}");
                 }
+                Incoming::Answered { ms } => self.latency = Some(ms),
                 Incoming::Msg(msg) => self.chat.apply(msg),
             }
         }
@@ -177,166 +196,183 @@ impl App {
         });
         self.input.clear();
         self.urgent = false;
+        self.home = false;
     }
 
-    fn header(&mut self, ui: &mut egui::Ui) {
-        ui.horizontal(|ui| {
-            let mut picked = self.chat.session.clone();
-            egui::ComboBox::from_id_salt("session")
-                .selected_text(&picked)
-                .width(120.0)
-                .show_ui(ui, |ui| {
-                    for s in &self.chat.sessions {
-                        let label = match &s.name {
-                            Some(n) if n != &s.id => format!("{}  ({n})", s.id),
-                            _ => s.id.clone(),
-                        };
-                        ui.selectable_value(&mut picked, s.id.clone(), label);
-                    }
-                });
-            if picked != self.chat.session {
-                self.chat.reset(&picked);
-                self.conn.switch(picked);
-            }
-            if !self.chat.model.is_empty() {
-                let model = ui.label(
-                    RichText::new(&self.chat.model)
-                        .font(FontId::monospace(13.0))
-                        .color(TEXT),
-                );
-                if !self.chat.endpoint.is_empty() {
-                    model.on_hover_text(format!("{} via {}", self.chat.model, self.chat.endpoint));
-                    ui.label(RichText::new(&self.chat.endpoint).small().color(MUTED));
-                }
-            }
-            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                let color = if self.chat.connected { OK } else { ERR };
-                let (rect, dot) =
-                    ui.allocate_exact_size(egui::vec2(10.0, 10.0), egui::Sense::hover());
-                ui.painter().circle_filled(rect.center(), 4.5, color);
-                let mut about = format!("{} ({})", self.status, self.url);
-                if !self.launch.is_empty() {
-                    about = format!("{about}\n{}", self.launch);
-                }
-                dot.on_hover_text(about);
-                if self.chat.tokens_in > 0 {
-                    let cache = self.chat.cache_pct().unwrap_or(0);
-                    ui.label(
-                        RichText::new(format!(
-                            "{} in · {} out · {cache}% cached",
-                            short(self.chat.tokens_in),
-                            short(self.chat.tokens_out)
-                        ))
-                        .small()
-                        .color(MUTED),
-                    );
-                }
-                if self.chat.working || self.chat.researching {
-                    let what = if self.chat.working {
-                        "working"
-                    } else {
-                        "researching"
-                    };
-                    pill(ui, what, ACCENT, ACCENT_SOFT);
-                    ui.add(egui::Spinner::new().size(14.0).color(ACCENT));
-                } else if self.chat.connected {
-                    pill(ui, "idle", OK, Color32::from_rgb(0xdd, 0xe9, 0xd9));
-                } else {
-                    pill(ui, "offline", ERR, ERROR_FILL);
-                }
-            });
-        });
+    /// What the composer's text is set in, and its first line's inset.
+    fn ask_face(home: bool) -> face::Face {
+        face::sans(if home { 16.0 } else { 15.0 }, 400.0)
     }
 
-    fn composer(&mut self, ui: &mut egui::Ui) {
+    /// How wide the composer's text may run in a pill `w` wide.
+    fn ask_width(&self, ui: &egui::Ui, w: f32, home: bool) -> f32 {
+        let controls = if home {
+            8.0 + keycap_width(ui) + 8.0 + 44.0 + 7.0
+        } else if self.chat.working {
+            150.0 + 8.0 + 40.0 + 7.0
+        } else {
+            8.0 + 40.0 + 7.0
+        };
+        let inset = if home { 25.0 } else { 23.0 };
+        (w - inset - controls).max(40.0)
+    }
+
+    fn ask_galley(p: &egui::Painter, text: &str, wrap: f32, home: bool) -> Arc<Galley> {
+        let mut job = LayoutJob::single_section(text.to_string(), App::ask_face(home).format(TEXT));
+        job.wrap.max_width = wrap;
+        p.layout_job(job)
+    }
+
+    /// How tall the composer is: one line in a pill, growing with the text.
+    fn pill_height(&self, ui: &egui::Ui, w: f32, home: bool) -> f32 {
+        let one = if home { 58.0 } else { 54.0 };
+        let wrap = self.ask_width(ui, w, home);
+        let p = ui.painter();
+        let row = App::ask_galley(p, "x", wrap, home).size().y;
+        let all = App::ask_galley(p, &self.input, wrap, home).size().y;
+        one + (all - row).clamp(0.0, row * 7.0)
+    }
+
+    /// The pill the user types in.  Home's is larger, and casts a shadow.
+    fn composer(&mut self, ui: &mut egui::Ui, rect: egui::Rect, home: bool) {
+        use egui::{Align2, Rect, WidgetType, pos2, vec2};
         let id = Id::new("composer");
+        if ui.input_mut(|i| i.consume_key(Modifiers::COMMAND, Key::K)) {
+            ui.memory_mut(|m| m.request_focus(id));
+        }
         let focused = ui.memory(|m| m.has_focus(id));
-        let send = focused
+        let mut send = focused
             && ui.input_mut(|i| !i.modifiers.shift && i.consume_key(Modifiers::NONE, Key::Enter));
+        // A click on a button takes the focus from the text, so it goes
+        // back once the text has been drawn.
+        let mut refocus = false;
         let working = self.chat.working;
-        if working {
-            ui.horizontal(|ui| {
-                pill(ui, "agent working", ACCENT, ACCENT_SOFT);
-                ui.label(
-                    RichText::new(
-                        "Enter steers it without stopping it.  Tick Urgent to cut off the model call now.",
-                    )
-                    .small()
-                    .color(MUTED),
-                );
-            });
-            ui.add_space(4.0);
+        let p = ui.painter().clone();
+        let one = if home { 58.0 } else { 54.0 };
+        let radius = one / 2.0;
+        if home {
+            let ink = |a: f32| TEXT.gamma_multiply(a);
+            face::shadow(ui, rect, radius, (12.0, 32.0, -16.0), ink(0.25));
+            face::shadow(ui, rect, radius, (1.0, 2.0, 0.0), ink(0.06));
         }
-        let to = self.chat.say_to();
-        let hint = if working {
-            "Steer the agent while it works…".to_string()
-        } else if to != self.chat.session {
-            format!("Ask {to}: this agent is done  (Enter sends)")
+        let line = home::FIELD_LINE;
+        face::boxed(&p, rect, radius, Color32::WHITE, line);
+
+        // The button.
+        let d = if home { 44.0 } else { 40.0 };
+        let button = Rect::from_min_size(
+            pos2(rect.right() - 7.0 - d, rect.bottom() - 7.0 - d),
+            vec2(d, d),
+        );
+        let steer = working || self.urgent;
+        let label = if steer { "Steer" } else { "Send" };
+        let resp = home::clickable(ui, button, label, WidgetType::Button);
+        let (fill, ink) = if self.urgent {
+            (ERR, Color32::WHITE)
+        } else if home {
+            (COPPER, TEXT)
         } else {
-            "Message the agent  (Enter sends, Shift+Enter adds a line)".to_string()
+            (TEXT, BONE)
         };
-        let stroke = if working {
-            Stroke::new(1.5, ACCENT)
-        } else {
-            Stroke::new(1.0, BORDER)
-        };
-        let edit = egui::TextEdit::multiline(&mut self.input)
-            .id(id)
-            .hint_text(hint)
-            .desired_rows(3)
-            .desired_width(f32::INFINITY)
-            .frame(
-                egui::Frame::new()
-                    .fill(ASSISTANT_FILL)
-                    .stroke(stroke)
-                    .inner_margin(Margin::symmetric(12, 10))
-                    .corner_radius(CornerRadius::same(10)),
-            )
-            .return_key(KeyboardShortcut::new(Modifiers::SHIFT, Key::Enter));
-        let response = ui.add(edit);
-        if !self.chat.connected && !focused && self.input.is_empty() {
-            response.on_hover_text("Not connected to a node yet");
-        }
-        ui.add_space(6.0);
-        let mut clicked_send = false;
-        ui.horizontal(|ui| {
-            let label = if self.urgent {
-                RichText::new("Urgent").color(ERR).strong()
-            } else {
-                RichText::new("Urgent")
-            };
-            let urgent = ui
-                .checkbox(&mut self.urgent, label)
-                .on_hover_text("An urgent steer cuts off the model call in progress");
-            // Toggling mid-sentence shouldn't cost the user their place in the composer.
-            if urgent.changed() {
-                ui.memory_mut(|m| m.request_focus(id));
+        let dim = if self.chat.connected { 1.0 } else { 0.5 };
+        p.circle_filled(button.center(), d / 2.0, fill.gamma_multiply(dim));
+        let size = if home { 18.0 } else { 16.0 };
+        let icon = Rect::from_center_size(button.center(), vec2(size, size));
+        face::art(ui, icon, face::UP, ink);
+        send |= resp.clicked();
+
+        let mid = rect.bottom() - one / 2.0;
+        if home {
+            let w = keycap_width(ui);
+            let cap = Rect::from_min_size(pos2(button.left() - 8.0 - w, mid - 11.0), vec2(w, 22.0));
+            face::boxed(&p, cap, 6.0, Color32::WHITE, BORDER);
+            face::sans(12.0, 400.0).line(
+                &p,
+                "\u{2318}K",
+                pos2(cap.center().x, cap.top() + 1.0),
+                face::Side::Center,
+                20.0,
+                MUTED,
+            );
+        } else if working {
+            // Two things only a turn under way needs, kept quiet.
+            let f = face::sans(13.0, 500.0);
+            let stop = Rect::from_center_size(pos2(button.left() - 30.0, mid), vec2(44.0, 28.0));
+            let r = home::clickable(ui, stop, "Stop", WidgetType::Button);
+            let color = if r.hovered() { TEXT } else { MUTED };
+            let at = pos2(stop.center().x, mid - 10.5);
+            f.line(&p, "Stop", at, face::Side::Center, 21.0, color);
+            if r.clicked() {
+                self.conn.send(ClientMsg::Cancel {
+                    session: self.chat.session.clone(),
+                });
             }
-            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                let label = if working || self.urgent {
-                    "Steer"
-                } else {
-                    "Send"
-                };
-                let (fill, ink) = if self.urgent {
-                    (ERR, Color32::WHITE)
-                } else {
-                    (COPPER, TEXT)
-                };
-                let button = egui::Button::new(RichText::new(label).color(ink).strong())
-                    .fill(fill)
-                    .corner_radius(CornerRadius::same(16));
-                clicked_send = ui.add_enabled(self.chat.connected, button).clicked();
-                let stop = ui.add_enabled(working, egui::Button::new("Stop"));
-                if stop.clicked() {
-                    self.conn.send(ClientMsg::Cancel {
-                        session: self.chat.session.clone(),
-                    });
-                }
-            });
+            let hot = Rect::from_center_size(pos2(button.left() - 95.0, mid), vec2(72.0, 26.0));
+            let r = home::clickable(ui, hot, "Urgent", WidgetType::Button)
+                .on_hover_text("Cuts off the model call in progress");
+            let (fg, fill) = match (self.urgent, r.hovered()) {
+                (true, _) => (ERR, ERROR_FILL),
+                (_, true) => (TEXT, Color32::TRANSPARENT),
+                _ => (MUTED, Color32::TRANSPARENT),
+            };
+            p.rect_filled(hot, CornerRadius::same(13), fill);
+            let at = pos2(hot.center().x, mid - 10.5);
+            f.line(&p, "Urgent", at, face::Side::Center, 21.0, fg);
+            if r.clicked() {
+                self.urgent = !self.urgent;
+                refocus = true;
+            }
+        }
+
+        // The text, on the pill's one line or growing up from it.
+        let inset = if home { 25.0 } else { 23.0 };
+        let wrap = self.ask_width(ui, rect.width(), home);
+        let row = App::ask_galley(&p, "x", wrap, home).size().y;
+        let pad = (one - row) / 2.0;
+        let field = Rect::from_min_size(
+            pos2(rect.left() + inset, rect.top() + pad),
+            vec2(wrap, rect.height() - 2.0 * pad),
+        );
+        if self.input.is_empty() {
+            let to = self.chat.say_to();
+            let hint = if working {
+                "Add a detail while it works…".to_string()
+            } else if home {
+                "What do you need?".to_string()
+            } else if to != self.chat.session {
+                format!("Ask {to}: this agent is done")
+            } else {
+                "What next?".to_string()
+            };
+            let gray = Color32::from_rgb(0x75, 0x75, 0x75);
+            let g = App::ask_face(home).wrap(&p, &hint, gray, wrap, row, 1);
+            let at = Align2::LEFT_CENTER.anchor_size(field.left_center(), g.size());
+            p.galley(at.min, g, gray);
+        }
+        let mut layout = |ui: &egui::Ui, buf: &dyn egui::TextBuffer, wrap: f32| {
+            App::ask_galley(ui.painter(), buf.as_str(), wrap, home)
+        };
+        ui.scope_builder(egui::UiBuilder::new().max_rect(field), |ui| {
+            ScrollArea::vertical()
+                .id_salt("composer-scroll")
+                .max_height(field.height())
+                .show(ui, |ui| {
+                    ui.add(
+                        egui::TextEdit::multiline(&mut self.input)
+                            .id(id)
+                            .desired_rows(1)
+                            .desired_width(wrap)
+                            .frame(egui::Frame::NONE)
+                            .margin(Margin::ZERO)
+                            .layouter(&mut layout)
+                            .return_key(KeyboardShortcut::new(Modifiers::SHIFT, Key::Enter)),
+                    );
+                });
         });
-        if send || clicked_send {
+        if send {
             self.submit();
+        }
+        if send || refocus {
             ui.memory_mut(|m| m.request_focus(id));
         }
     }
@@ -346,7 +382,7 @@ impl App {
             .auto_shrink([false, false])
             .stick_to_bottom(true)
             .show(ui, |ui| {
-                ui.add_space(10.0);
+                ui.add_space(24.0);
                 if self.chat.items.is_empty() {
                     ui.vertical_centered(|ui| {
                         ui.add_space(40.0);
@@ -427,16 +463,8 @@ impl App {
     pub fn draw(&mut self, ui: &mut egui::Ui) {
         self.pump();
         egui::Panel::left("places")
-            .frame(
-                egui::Frame::new()
-                    .fill(views::WORKSHOP)
-                    .inner_margin(Margin {
-                        left: 12,
-                        right: 12,
-                        top: 18,
-                        bottom: 16,
-                    }),
-            )
+            .frame(egui::Frame::new().fill(views::WORKSHOP))
+            .show_separator_line(false)
             .resizable(false)
             .exact_size(216.0)
             .show(ui, |ui| self.sidebar(ui));
@@ -467,30 +495,42 @@ impl App {
     }
 
     fn ask(&mut self, ui: &mut egui::Ui) {
-        let bar = egui::Frame::new()
-            .fill(Color32::WHITE)
-            .inner_margin(Margin::symmetric(16, 10));
-        egui::Panel::top("header")
-            .frame(bar)
-            .show(ui, |ui| self.header(ui));
+        if self.at_home() {
+            egui::CentralPanel::default_margins()
+                .frame(egui::Frame::new().fill(BONE))
+                .show(ui, |ui| self.home(ui));
+            return;
+        }
+        let frame = |top: i8, bottom: i8| {
+            egui::Frame::new().fill(BONE).inner_margin(Margin {
+                left: 36,
+                right: 36,
+                top,
+                bottom,
+            })
+        };
         egui::Panel::bottom("composer")
-            .frame(bar.inner_margin(Margin::same(14)))
+            .frame(frame(18, 24))
+            .show_separator_line(false)
             .resizable(false)
-            .show(ui, |ui| self.composer(ui));
+            .show(ui, |ui| {
+                let w = ui.available_width();
+                let h = self.pill_height(ui, w, false);
+                let (rect, _) = ui.allocate_exact_size(egui::vec2(w, h), egui::Sense::hover());
+                self.composer(ui, rect, false);
+            });
         if let Some((stage, _)) = self.chat.stage() {
             egui::Panel::top("stage")
-                .frame(
-                    egui::Frame::new()
-                        .fill(BONE)
-                        .inner_margin(Margin::symmetric(18, 12)),
-                )
-                .show(ui, |ui| views::build_panel(ui, self, stage));
+                .frame(frame(24, 12))
+                .show_separator_line(false)
+                .show(ui, |ui| {
+                    if views::build_panel(ui, self, stage) {
+                        self.go(View::Sessions);
+                    }
+                });
         }
-        let body = egui::Frame::new()
-            .fill(BONE)
-            .inner_margin(Margin::symmetric(18, 0));
         egui::CentralPanel::default_margins()
-            .frame(body)
+            .frame(frame(0, 0))
             .show(ui, |ui| self.transcript(ui));
     }
 
@@ -517,6 +557,7 @@ impl App {
                     RichText::new(format!("Your {} {}", p.connection, p.what))
                         .size(18.0)
                         .strong()
+                        .variation(b"wght", 600.0)
                         .color(TEXT),
                 );
                 let by = if waiting > 1 {
@@ -548,9 +589,14 @@ impl App {
                 let entered = field.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
                 ui.add_space(14.0);
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                    let save = egui::Button::new(RichText::new("Save").color(TEXT).strong())
-                        .fill(COPPER)
-                        .corner_radius(CornerRadius::same(16));
+                    let save = egui::Button::new(
+                        RichText::new("Save")
+                            .color(TEXT)
+                            .strong()
+                            .variation(b"wght", 600.0),
+                    )
+                    .fill(COPPER)
+                    .corner_radius(CornerRadius::same(16));
                     let filled = !self.secret.trim().is_empty();
                     if (ui.add_enabled(filled, save).clicked() || (entered && filled)) && filled {
                         answer = Some(Some(std::mem::take(&mut self.secret)));
@@ -578,15 +624,33 @@ pub(crate) fn pill(ui: &mut egui::Ui, text: &str, fg: Color32, bg: Color32) {
         .corner_radius(CornerRadius::same(10))
         .inner_margin(Margin::symmetric(9, 2))
         .show(ui, |ui| {
-            ui.label(RichText::new(text).small().strong().color(fg));
+            ui.label(
+                RichText::new(text)
+                    .small()
+                    .strong()
+                    .variation(b"wght", 600.0)
+                    .color(fg),
+            );
         });
+}
+
+/// The width of home's ⌘K.
+fn keycap_width(ui: &egui::Ui) -> f32 {
+    face::sans(12.0, 400.0).width(ui.painter(), "\u{2318}K") + 14.0
 }
 
 fn item_ui(ui: &mut egui::Ui, n: usize, item: &Item) {
     match item {
         Item::User { text, tag, at } => {
             let body = plain(ui, text);
-            bubble(ui, true, USER_FILL, tag.as_deref(), body, at.as_deref())
+            bubble(
+                ui,
+                true,
+                Color32::WHITE,
+                tag.as_deref(),
+                body,
+                at.as_deref(),
+            )
         }
         Item::Assistant { text, at, .. } => {
             let body = rich(ui, text);
@@ -675,10 +739,17 @@ fn tool_card_ui(
         .fill(ASSISTANT_FILL)
         .stroke(Stroke::new(1.0, BORDER))
         .corner_radius(CornerRadius::same(20))
-        .inner_margin(Margin::same(18))
+        .inner_margin(Margin::symmetric(22, 18))
         .show(ui, |ui| {
             ui.horizontal(|ui| {
-                ui.label(RichText::new("NEW TOOL").small().strong().color(ACCENT));
+                ui.label(
+                    RichText::new("NEW TOOL")
+                        .small()
+                        .strong()
+                        .variation(b"wght", 600.0)
+                        .color(ACCENT),
+                );
+                pill(ui, source, TEXT, BONE);
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                     pill(
                         ui,
@@ -688,9 +759,14 @@ fn tool_card_ui(
                     );
                 });
             });
-            ui.label(RichText::new(title).size(18.0).strong().color(TEXT));
+            ui.label(
+                RichText::new(title)
+                    .size(20.0)
+                    .strong()
+                    .variation(b"wght", 600.0)
+                    .color(TEXT),
+            );
             ui.horizontal(|ui| {
-                pill(ui, source, TEXT, BONE);
                 ui.label(
                     RichText::new(format!("{source}_{name}"))
                         .small()
@@ -698,18 +774,26 @@ fn tool_card_ui(
                         .color(MUTED),
                 );
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                    let button = |text: &str| {
-                        egui::Button::new(RichText::new(text).color(TEXT))
-                            .fill(BONE)
-                            .stroke(Stroke::new(1.0, BORDER))
-                            .corner_radius(CornerRadius::same(16))
+                    let button = |text: &str, main: bool| {
+                        let (fill, line) = if main {
+                            (COPPER, COPPER)
+                        } else {
+                            (Color32::WHITE, home::FIELD_LINE)
+                        };
+                        let weight = if main { 600.0 } else { 500.0 };
+                        let label = RichText::new(text).color(TEXT);
+                        egui::Button::new(label.variation(b"wght", weight))
+                            .fill(fill)
+                            .stroke(Stroke::new(1.0, line))
+                            .corner_radius(CornerRadius::same(20))
+                            .min_size(egui::vec2(if main { 103.0 } else { 82.0 }, 40.0))
                     };
-                    if idle && ui.add(button("Run again")).clicked() {
-                        clicked = Card::Again;
-                    }
                     let label = if open { "Hide" } else { "Inspect" };
-                    if ui.add(button(label)).clicked() {
+                    if ui.add(button(label, false)).clicked() {
                         clicked = Card::Inspect;
+                    }
+                    if idle && ui.add(button("Run again", true)).clicked() {
+                        clicked = Card::Again;
                     }
                 });
             });
@@ -739,7 +823,13 @@ enum Card {
 fn inspect_ui(ui: &mut egui::Ui, spec: &ToolSpec) {
     let row = |ui: &mut egui::Ui, head: &str, text: String| {
         ui.horizontal_wrapped(|ui| {
-            ui.label(RichText::new(head).small().strong().color(MUTED));
+            ui.label(
+                RichText::new(head)
+                    .small()
+                    .strong()
+                    .variation(b"wght", 600.0)
+                    .color(MUTED),
+            );
             ui.label(RichText::new(text).color(TEXT));
         });
     };
@@ -784,11 +874,18 @@ fn sign_in_ui(ui: &mut egui::Ui, url: &str, code: &str, done: bool) {
         .inner_margin(Margin::symmetric(16, 12))
         .show(ui, |ui| {
             let head = if done { "signed in" } else { "sign in" };
-            ui.label(RichText::new(head).small().strong().color(MUTED));
+            ui.label(
+                RichText::new(head)
+                    .small()
+                    .strong()
+                    .variation(b"wght", 600.0)
+                    .color(MUTED),
+            );
             ui.label(
                 RichText::new(code)
                     .font(FontId::monospace(28.0))
                     .strong()
+                    .variation(b"wght", 600.0)
                     .color(fg),
             );
             if !url.is_empty() {
@@ -821,16 +918,14 @@ fn max_width(ui: &egui::Ui) -> f32 {
 }
 
 fn format(size: f32, color: Color32) -> TextFormat {
-    TextFormat {
-        font_id: FontId::proportional(size),
-        color,
-        ..Default::default()
-    }
+    let mut f = face::sans(size, 400.0).format(color);
+    f.line_height = Some((size * 1.5).round());
+    f
 }
 
 /// Text exactly as typed, for what people write.
 fn plain(ui: &egui::Ui, text: &str) -> Vec<Piece> {
-    let mut job = LayoutJob::single_section(text.to_string(), format(15.0, TEXT));
+    let mut job = LayoutJob::single_section(text.to_string(), format(14.0, TEXT));
     job.wrap.max_width = max_width(ui);
     vec![Piece::Text(ui.painter().layout_job(job))]
 }
@@ -845,15 +940,15 @@ fn rich(ui: &egui::Ui, text: &str) -> Vec<Piece> {
                 let mut job = LayoutJob::default();
                 for (i, l) in t.lines().enumerate() {
                     if i > 0 {
-                        job.append("\n", 0.0, format(15.0, TEXT));
+                        job.append("\n", 0.0, format(14.0, TEXT));
                     }
                     match md::line(l) {
                         Line::Heading(h) => inline_job(&mut job, h, 16.5, STRONG),
                         Line::Bullet(indent, item) => {
-                            job.append(&format!("{indent}• "), 0.0, format(15.0, MUTED));
-                            inline_job(&mut job, item, 15.0, TEXT);
+                            job.append(&format!("{indent}• "), 0.0, format(14.0, MUTED));
+                            inline_job(&mut job, item, 14.0, TEXT);
                         }
-                        Line::Plain(p) => inline_job(&mut job, p, 15.0, TEXT),
+                        Line::Plain(p) => inline_job(&mut job, p, 14.0, TEXT),
                     }
                 }
                 job.wrap.max_width = max;
@@ -883,7 +978,11 @@ fn inline_job(job: &mut LayoutJob, s: &str, size: f32, color: Color32) {
     for run in md::inline(s) {
         match run {
             Inline::Plain(t) => job.append(t, 0.0, format(size, color)),
-            Inline::Bold(t) => job.append(t, 0.0, format(size, STRONG)),
+            Inline::Bold(t) => {
+                let mut f = face::sans(size, 600.0).format(STRONG);
+                f.line_height = Some((size * 1.5).round());
+                job.append(t, 0.0, f)
+            }
             Inline::Code(t) => job.append(
                 t,
                 0.0,
@@ -908,12 +1007,14 @@ fn bubble(
 ) {
     let max = max_width(ui);
     let who = who.map(|w| {
-        WidgetText::from(RichText::new(w).small().strong().color(MUTED)).into_galley(
-            ui,
-            Some(TextWrapMode::Truncate),
-            max,
-            TextStyle::Small,
+        WidgetText::from(
+            RichText::new(w)
+                .small()
+                .strong()
+                .variation(b"wght", 600.0)
+                .color(MUTED),
         )
+        .into_galley(ui, Some(TextWrapMode::Truncate), max, TextStyle::Small)
     });
     // Measured up front because a wrapping label otherwise takes every pixel it's offered.
     let width = body
@@ -927,10 +1028,17 @@ fn bubble(
         Layout::left_to_right(Align::Min)
     };
     ui.with_layout(layout, |ui| {
+        let radius = CornerRadius {
+            nw: 18,
+            ne: 18,
+            sw: if mine { 18 } else { 4 },
+            se: if mine { 4 } else { 18 },
+        };
         let shown = egui::Frame::new()
             .fill(fill)
-            .corner_radius(CornerRadius::same(12))
-            .inner_margin(Margin::symmetric(14, 10))
+            .stroke(Stroke::new(1.0, BORDER))
+            .corner_radius(radius)
+            .inner_margin(Margin::symmetric(16, 10))
             .show(ui, |ui| {
                 ui.set_width(width);
                 ui.with_layout(Layout::top_down(Align::Min), |ui| {
@@ -985,6 +1093,7 @@ fn tool_ui(ui: &mut egui::Ui, n: usize, row: &ToolRow) {
                         RichText::new(&row.tool)
                             .font(mono.clone())
                             .strong()
+                            .variation(b"wght", 600.0)
                             .color(ACCENT),
                     );
                     ui.label(
@@ -997,7 +1106,12 @@ fn tool_ui(ui: &mut egui::Ui, n: usize, row: &ToolRow) {
                             Some(r) => {
                                 ui.label(RichText::new(seconds(r.ms)).small().color(MUTED));
                                 let (word, color) = if r.ok { ("ok", OK) } else { ("failed", ERR) };
-                                ui.label(RichText::new(word).strong().color(color));
+                                ui.label(
+                                    RichText::new(word)
+                                        .strong()
+                                        .variation(b"wght", 600.0)
+                                        .color(color),
+                                );
                             }
                             None => {
                                 ui.label(RichText::new("running").small().color(MUTED));
@@ -1033,8 +1147,7 @@ fn tool_ui(ui: &mut egui::Ui, n: usize, row: &ToolRow) {
         });
 }
 
-/// The serif the design sets titles in: New York or Georgia on a Mac,
-/// egui's own face where neither is installed.
+/// The serif the design sets titles in, or egui's own face without one.
 pub(crate) fn serif(ui: &egui::Ui, size: f32) -> FontId {
     let family = egui::FontFamily::Name("serif".into());
     let bound = ui
@@ -1047,44 +1160,48 @@ pub(crate) fn serif(ui: &egui::Ui, size: f32) -> FontId {
     }
 }
 
-/// The Mac's own faces: SF for text, SF Mono for code, New York (or
-/// Georgia) for titles.  A face that isn't there falls back to egui's.
+/// The design's faces: SF for text, Menlo for code, Fraunces for titles.
+/// A face that isn't there falls back to the next, then to egui's.
 fn mac_fonts(ctx: &egui::Context) {
+    use egui::epaint::text::VariationCoords;
     use egui::{FontData, FontFamily};
-    use std::sync::Arc;
     let mut fonts = egui::FontDefinitions::default();
-    let mut load = |name: &str, paths: &[&str]| -> bool {
+    let mut load = |name: &str, paths: &[std::path::PathBuf], coords: VariationCoords| -> bool {
         for p in paths {
             if let Ok(bytes) = std::fs::read(p) {
-                fonts
-                    .font_data
-                    .insert(name.into(), Arc::new(FontData::from_owned(bytes)));
+                let mut data = FontData::from_owned(bytes);
+                data.tweak.coords = coords;
+                // Browsers on a Mac don't hint.
+                data.tweak.hinting = Some(false);
+                fonts.font_data.insert(name.into(), Arc::new(data));
                 return true;
             }
         }
         false
     };
-    let sans = load(
-        "sf",
-        &[
-            "/System/Library/Fonts/SFNS.ttf",
-            "/System/Library/Fonts/SFNSText.ttf",
-        ],
-    );
+    let system = |names: &[&str]| -> Vec<std::path::PathBuf> {
+        names
+            .iter()
+            .map(|n| std::path::Path::new("/System/Library/Fonts").join(n))
+            .collect()
+    };
+    // SF's own defaults are its display cut; this is its text one.
+    let text = VariationCoords::new([(b"wght", 400.0), (b"opsz", 17.0)]);
+    let sans = load("sf", &system(&["SFNS.ttf", "SFNSText.ttf"]), text);
     let mono = load(
-        "sf-mono",
-        &[
-            "/System/Library/Fonts/SFNSMono.ttf",
-            "/System/Library/Fonts/Menlo.ttc",
-        ],
+        "menlo",
+        &system(&["Menlo.ttc", "SFNSMono.ttf"]),
+        VariationCoords::default(),
     );
-    let serif = load(
-        "serif",
-        &[
-            "/System/Library/Fonts/NewYork.ttf",
-            "/System/Library/Fonts/Supplemental/Georgia.ttf",
-        ],
-    );
+    let mut titles = bundled("Fraunces.ttf");
+    titles.extend(system(&["NewYork.ttf", "Supplemental/Georgia.ttf"]));
+    let title = VariationCoords::new([
+        (b"wght", 500.0),
+        (b"opsz", 34.0),
+        (b"SOFT", 0.0),
+        (b"WONK", 0.0),
+    ]);
+    let serif = load("serif", &titles, title);
     let families = &mut fonts.families;
     if sans {
         families
@@ -1096,7 +1213,7 @@ fn mac_fonts(ctx: &egui::Context) {
         families
             .entry(FontFamily::Monospace)
             .or_default()
-            .insert(0, "sf-mono".into());
+            .insert(0, "menlo".into());
     }
     let mut serif_list = families
         .get(&FontFamily::Proportional)
@@ -1107,6 +1224,19 @@ fn mac_fonts(ctx: &egui::Context) {
     }
     families.insert(FontFamily::Name("serif".into()), serif_list);
     ctx.set_fonts(fonts);
+}
+
+/// Where a font the bundler fetched may be: the app's Resources, or the
+/// `fonts` folder of the target directory a development build runs from.
+fn bundled(name: &str) -> Vec<std::path::PathBuf> {
+    let Ok(exe) = std::env::current_exe() else {
+        return Vec::new();
+    };
+    exe.ancestors()
+        .skip(1)
+        .take(6)
+        .flat_map(|d| [d.join("Resources").join(name), d.join("fonts").join(name)])
+        .collect()
 }
 
 /// The app's look, for anything that draws an [`App`] outside `eframe`.
@@ -1124,7 +1254,11 @@ pub fn style(ctx: &egui::Context) {
             .insert(TextStyle::Monospace, FontId::monospace(13.0));
         s.spacing.item_spacing = egui::vec2(8.0, 6.0);
         s.spacing.button_padding = egui::vec2(12.0, 5.0);
+        // macOS draws text a little heavier than its outlines.
+        s.visuals.text_options.color_transfer_function =
+            egui::epaint::FontColorTransferFunction::Gamma(0.5);
         s.visuals.selection.bg_fill = USER_FILL;
+        s.visuals.selection.stroke.color = TEXT;
         s.visuals.panel_fill = BONE;
         s.visuals.window_fill = ASSISTANT_FILL;
         s.visuals.extreme_bg_color = ASSISTANT_FILL;
@@ -1214,6 +1348,7 @@ mod tests {
         );
         let mut h = Harness::new_ui_state(|ui, app: &mut App| app.draw(ui), app);
         h.step();
+        while sent.try_recv().is_ok() {}
 
         h.get_by_role(Role::MultilineTextInput).focus();
         h.step();
@@ -1236,9 +1371,7 @@ mod tests {
             kind: EventKind::TurnStarted {},
         };
         node.send(Incoming::Msg(ServerMsg::Event(started))).unwrap();
-        // The composer grows a line explaining steering, so let the layout settle.
         h.run_steps(3);
-        assert!(h.query_by_label("agent working").is_some());
         h.get_by_label("Urgent").click();
         h.step();
         h.get_by_role(Role::MultilineTextInput)
@@ -1545,6 +1678,10 @@ mod tests {
             image.save(dir.join(name)).unwrap();
         };
         shot(&mut h, "build.png");
+        h.state_mut().chat.working = true;
+        h.run_steps(3);
+        shot(&mut h, "building.png");
+        h.state_mut().chat.working = false;
 
         node.send(Incoming::Msg(ServerMsg::Tools {
             tools: vec![
@@ -1610,6 +1747,140 @@ mod tests {
         });
         h.run_steps(4);
         shot(&mut h, "sessions-hover.png");
+    }
+
+    /// Home with the design's own words on it, to `home.png` under
+    /// `THUMBS_VIEWS_DIR`, to lay over the design's board.
+    #[test]
+    fn home_renders() {
+        let Some(dir) = std::env::var_os("THUMBS_VIEWS_DIR") else {
+            return;
+        };
+        let (commands, _sent) = mpsc::channel();
+        let (node, incoming) = mpsc::channel();
+        let mut app = App::with_conn(
+            Conn::from_channels(commands, incoming),
+            "ws://127.0.0.1:7878".into(),
+            "main".into(),
+        );
+        app.input = "What has lloyd been up to on GitHub this week?".into();
+        app.chat.model = "claude-opus-4-5".into();
+        let send = |m| node.send(m).unwrap();
+        send(Incoming::Connected {
+            session: "main".into(),
+        });
+        send(Incoming::Answered { ms: 12 });
+        let now = home::now_ms();
+        let stamp = |ago: i64| {
+            let out = std::process::Command::new("date")
+                .args(["-u", "-r", &((now - ago) / 1000).to_string()])
+                .arg("+%Y-%m-%dT%H:%M:%S.000Z")
+                .output()
+                .unwrap();
+            String::from_utf8(out.stdout).unwrap().trim().to_string()
+        };
+        let day = 86_400_000;
+        let mut sessions: Vec<thumbs_proto::SessionInfo> = [
+            (
+                "main",
+                "What has lloyd been up to on GitHub this week?",
+                3,
+                41_200,
+                130_000,
+            ),
+            (
+                "soccer",
+                "When is my kid's next soccer game?",
+                4,
+                112_000,
+                day,
+            ),
+            (
+                "lantern-pulls",
+                "Open pulls in lantern, oldest first",
+                2,
+                22_700,
+                3 * day,
+            ),
+        ]
+        .into_iter()
+        .map(|(id, asked, turns, ms, ago)| thumbs_proto::SessionInfo {
+            id: id.into(),
+            cwd: String::new(),
+            model: "claude-opus-4-5".into(),
+            state: thumbs_proto::SessionState::Idle,
+            parent: None,
+            name: None,
+            created_at: stamp(ago),
+            last_seq: 0,
+            work: Box::new(thumbs_proto::Work {
+                asked: Some(asked.into()),
+                turns,
+                ms,
+                at: stamp(ago),
+            }),
+        })
+        .collect();
+        for i in 0..6 {
+            let mut s = sessions[0].clone();
+            s.id = format!("old{i}");
+            s.work = Default::default();
+            sessions.push(s);
+        }
+        send(Incoming::Msg(ServerMsg::Sessions { sessions }));
+        let spec = |name: String, source: &str, chest: &str| ToolSpec {
+            name,
+            description: String::new(),
+            input_schema: serde_json::json!({}),
+            version: 1,
+            source: source.into(),
+            domains: vec![],
+            chest: Some(chest.into()),
+        };
+        let kept = [
+            ("github", "open_pulls", 31, 212),
+            ("github", "repo_recent_activity", 18, 240),
+            ("club", "next_games", 9, 1400),
+            ("weather.gov", "forecast_for_a_place", 6, 310),
+        ];
+        let mut tools: Vec<ToolSpec> = kept
+            .iter()
+            .map(|(site, name, ..)| spec(format!("{site}_{name}"), "lua", site))
+            .collect();
+        tools.extend((0..1302).map(|i| spec(format!("github_op{i}"), "api", "github")));
+        send(Incoming::Msg(ServerMsg::Tools { tools }));
+        for (site, name, calls, ms) in kept {
+            send(Incoming::Msg(ServerMsg::ToolSource {
+                name: format!("{site}_{name}"),
+                language: "lua".into(),
+                source: None,
+                runs: vec![
+                    thumbs_proto::ToolRun {
+                        session: "soccer".into(),
+                        at: String::new(),
+                        ms,
+                        ok: true,
+                    };
+                    calls
+                ],
+            }));
+        }
+        // The harness draws inside an 8 point margin.
+        let mut h = Harness::builder()
+            .with_size(egui::vec2(1296.0, 816.0))
+            .with_pixels_per_point(2.0)
+            .build_ui_state(
+                |ui, app: &mut App| {
+                    style(ui.ctx());
+                    app.draw(ui)
+                },
+                app,
+            );
+        h.run_steps(5);
+        let image = h.render().expect("a GPU adapter to render with");
+        image
+            .save(std::path::PathBuf::from(dir).join("home.png"))
+            .unwrap();
     }
 
     #[test]

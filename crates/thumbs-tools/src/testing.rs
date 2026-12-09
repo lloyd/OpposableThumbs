@@ -38,6 +38,7 @@ pub fn session(
         name: name.map(Into::into),
         created_at: "2026-12-04T00:00:00.000Z".into(),
         last_seq: 0,
+        work: Default::default(),
     }
 }
 

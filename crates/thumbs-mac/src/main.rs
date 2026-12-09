@@ -18,7 +18,13 @@ fn main() -> eframe::Result {
     let options = eframe::NativeOptions {
         viewport: eframe::egui::ViewportBuilder::default()
             .with_title("thumbs")
-            .with_inner_size([860.0, 920.0])
+            // An empty icon keeps the bundle's; with none, eframe puts its own in the Dock.
+            .with_icon(eframe::egui::IconData::default())
+            // The content runs to the top, with the window's buttons over the sidebar.
+            .with_fullsize_content_view(true)
+            .with_titlebar_shown(false)
+            .with_title_shown(false)
+            .with_inner_size([1280.0, 800.0])
             .with_min_inner_size([480.0, 420.0]),
         ..Default::default()
     };

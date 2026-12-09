@@ -134,6 +134,7 @@ impl App {
                 name: None,
                 created_at: String::new(),
                 last_seq: 0,
+                work: Default::default(),
             });
         }
         let known: Vec<String> = all.iter().map(|s| s.id.clone()).collect();
@@ -926,7 +927,13 @@ fn span_card(
                             .corner_radius(CornerRadius::same(255))
                             .inner_margin(Margin::symmetric(8, 0))
                             .show(ui, |ui| {
-                                ui.label(RichText::new(text).size(12.0).strong().color(WORKSHOP));
+                                ui.label(
+                                    RichText::new(text)
+                                        .size(12.0)
+                                        .strong()
+                                        .variation(b"wght", 600.0)
+                                        .color(WORKSHOP),
+                                );
                             });
                     });
                 });
@@ -1330,7 +1337,7 @@ fn spoken_len(ms: u64) -> String {
 }
 
 /// A session's length in the list: 41.2 s, 1 m 52 s.
-fn clock_len(ms: u64) -> String {
+pub(super) fn clock_len(ms: u64) -> String {
     if ms < 60_000 {
         seconds(ms)
     } else {
@@ -1339,7 +1346,7 @@ fn clock_len(ms: u64) -> String {
     }
 }
 
-fn plural(n: usize, word: &str) -> String {
+pub(super) fn plural(n: usize, word: &str) -> String {
     if n == 1 {
         format!("1 {word}")
     } else {

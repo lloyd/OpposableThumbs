@@ -5,8 +5,7 @@
 use std::time::Duration;
 
 use eframe::egui::{
-    self, Align, Align2, Color32, CornerRadius, FontId, Layout, Margin, RichText, Sense, Stroke,
-    TextFormat, text::LayoutJob,
+    self, Color32, CornerRadius, FontId, Sense, Stroke, TextFormat, text::LayoutJob,
 };
 use thumbs_proto::ClientMsg;
 
@@ -17,55 +16,12 @@ use crate::state::Stage;
 pub(crate) const WORKSHOP: Color32 = Color32::from_rgb(0x17, 0x1d, 0x1a);
 pub(crate) const RAISED: Color32 = Color32::from_rgb(0x22, 0x2b, 0x25);
 const SAGE: Color32 = Color32::from_rgb(0xa7, 0xc6, 0xa0);
+/// Outlines on the workshop's dark.
+const EDGE: Color32 = Color32::from_rgb(0x3a, 0x47, 0x3d);
 const DIM: Color32 = Color32::from_rgb(0x8a, 0x96, 0x8b);
 /// A place's name when it isn't the one open, and the counts beside it.
 const NAV: Color32 = Color32::from_rgb(0xc9, 0xd0, 0xc6);
 const FAINT: Color32 = Color32::from_rgb(0xa8, 0xb2, 0xa8);
-
-/// The mark: a copper wrench on a raised tile.
-fn mark(ui: &mut egui::Ui) {
-    let (r, _) = ui.allocate_exact_size(egui::vec2(28.0, 28.0), Sense::hover());
-    let p = ui.painter();
-    p.rect_filled(
-        r,
-        CornerRadius::same(8),
-        Color32::from_rgb(0x2e, 0x38, 0x30),
-    );
-    let s = r.width() / 24.0;
-    let at = |x: f32, y: f32| r.min + egui::vec2(x * s, y * s);
-    let stroke = Stroke::new(2.6 * s, COPPER);
-    p.line_segment([at(7.5, 16.5), at(12.8, 11.2)], stroke);
-    p.circle_stroke(at(15.0, 9.0), 2.6 * s, Stroke::new(2.2 * s, COPPER));
-}
-
-/// Each place's line icon, 16 px, in `color`.
-fn icon(p: &egui::Painter, view: View, c: egui::Pos2, color: Color32) {
-    let s = 16.0 / 24.0;
-    let at = |x: f32, y: f32| c + egui::vec2((x - 12.0) * s, (y - 12.0) * s);
-    let stroke = Stroke::new(1.6, color);
-    match view {
-        View::Ask => {
-            let pts = vec![
-                at(4.0, 5.0),
-                at(20.0, 5.0),
-                at(20.0, 16.0),
-                at(9.0, 16.0),
-                at(4.0, 20.0),
-                at(4.0, 5.0),
-            ];
-            p.add(egui::Shape::line(pts, stroke));
-        }
-        View::Tools => {
-            p.line_segment([at(5.0, 19.0), at(11.5, 12.5)], stroke);
-            p.circle_stroke(at(15.0, 9.0), 4.0 * s * 1.2, stroke);
-        }
-        View::Sessions => {
-            p.line_segment([at(4.0, 6.0), at(14.0, 6.0)], stroke);
-            p.line_segment([at(4.0, 12.0), at(20.0, 12.0)], stroke);
-            p.line_segment([at(4.0, 18.0), at(11.0, 18.0)], stroke);
-        }
-    }
-}
 
 /// Where the window is.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
@@ -76,152 +32,188 @@ pub enum View {
     Sessions,
 }
 
-/// The build panel's track, in order.
-const TRACK: [&str; 5] = ["Find", "Connect", "Sign in", "Check", "Save"];
+/// The build panel's track, in order, and the tools whose calls each step is.
+const TRACK: [(&str, &[&str]); 6] = [
+    ("Find", &["tool_search"]),
+    (
+        "Map",
+        &[
+            "adapter_map",
+            "adapter_research",
+            "adapter_learn",
+            "adapter_ops",
+        ],
+    ),
+    ("Sign in", &["sign_in"]),
+    ("Write", &["adapter_write"]),
+    ("Check", &["adapter_test"]),
+    ("Saved", &["tool_save"]),
+];
 
-fn track_index(stage: Stage) -> usize {
+/// Where on the track a turn is: its stage, and while it's making, whether
+/// it has got as far as writing.
+fn track_index(stage: Stage, wrote: bool) -> usize {
     match stage {
         Stage::Finding => 0,
+        Stage::Making if wrote => 3,
         Stage::Making => 1,
         Stage::SigningIn => 2,
-        Stage::Checking => 3,
-        Stage::Ready => 4,
-        Stage::Using => 5,
+        Stage::Checking => 4,
+        Stage::Ready => 5,
+        Stage::Using => 6,
     }
 }
 
 impl App {
-    /// The dark rail: the wordmark, the three places and the node.
+    /// The dark rail: the wordmark, the three places, what's recent and the
+    /// node.  Measures are the design's.
     pub(super) fn sidebar(&mut self, ui: &mut egui::Ui) {
-        // The mark and the wordmark.
-        ui.horizontal(|ui| {
-            ui.add_space(8.0);
-            mark(ui);
-            ui.add_space(2.0);
-            ui.label(
-                RichText::new("thumbs")
-                    .font(super::serif(ui, 22.0))
-                    .color(BONE),
-            );
-        });
-        ui.add_space(22.0);
-        let saved = self
-            .chat
-            .tools
-            .iter()
-            .filter(|t| super::tools::is_saved(t))
-            .count();
+        use super::face::{self, Side, art, mono, sans, serif};
+        use egui::{Rect, WidgetType, pos2, vec2};
+        const LH: f32 = 21.0;
+        let full = ui.max_rect();
+        let p = ui.painter().clone();
+        let (left, right) = (full.left() + 12.0, full.right() - 12.0);
+        let mut y = full.top() + self.titlebar + 18.0;
+
+        let tile = Rect::from_min_size(pos2(left + 8.0, y + 4.0), vec2(28.0, 28.0));
+        art(ui, tile, face::MARK, Color32::WHITE);
+        serif(22.0, 600.0).spaced(-0.01).line(
+            &p,
+            "thumbs",
+            pos2(left + 46.0, y + 7.5),
+            Side::Left,
+            LH,
+            BONE,
+        );
+        y += 36.0 + 22.0;
+
         let sessions = {
             let open = &self.chat.session;
             let listed = self.chat.sessions.iter().any(|s| &s.id == open);
             self.chat.sessions.len() + usize::from(!open.is_empty() && !listed)
         };
-        let tools = self.chat.tools.len();
+        let tools = match self.chat.tools.len() {
+            0 => String::new(),
+            n => n.to_string(),
+        };
         let places = [
-            (View::Ask, "Ask", String::new()),
+            (View::Ask, "Ask", face::ASK, String::new()),
+            (View::Tools, "Tools", face::WRENCH, tools),
             (
-                View::Tools,
-                "Tools",
-                match (tools, saved) {
-                    (0, _) => String::new(),
-                    _ => tools.to_string(),
-                },
+                View::Sessions,
+                "Sessions",
+                face::LINES,
+                sessions.to_string(),
             ),
-            (View::Sessions, "Sessions", sessions.to_string()),
         ];
-        ui.spacing_mut().item_spacing.y = 2.0;
-        for (view, name, count) in places {
+        for (view, name, svg, count) in places {
             let on = self.view == view;
-            let w = ui.available_width();
-            let (r, resp) = ui.allocate_exact_size(egui::vec2(w, 36.0), Sense::click());
-            let p = ui.painter();
+            let r = Rect::from_min_max(pos2(left, y), pos2(right, y + 36.0));
+            let resp = super::home::clickable(ui, r, name, WidgetType::Button);
+            let mut x = left + 12.0;
             if on {
                 p.rect_filled(r, CornerRadius::same(8), RAISED);
-                let bar = egui::Rect::from_min_size(
-                    egui::pos2(r.left(), r.center().y - 8.0),
-                    egui::vec2(3.0, 16.0),
-                );
+                let bar = Rect::from_min_size(pos2(left, y + 10.0), vec2(3.0, 16.0));
                 p.rect_filled(bar, CornerRadius::same(2), COPPER);
+                x += 10.0;
             } else if resp.hovered() {
-                p.rect_filled(
-                    r,
-                    CornerRadius::same(8),
-                    Color32::from_rgb(0x1d, 0x24, 0x20),
-                );
+                let hover = Color32::from_rgb(0x1d, 0x24, 0x20);
+                p.rect_filled(r, CornerRadius::same(8), hover);
             }
             let color = if on { BONE } else { NAV };
-            icon(p, view, egui::pos2(r.left() + 20.0, r.center().y), color);
-            p.text(
-                egui::pos2(r.left() + 38.0, r.center().y),
-                Align2::LEFT_CENTER,
-                name,
-                FontId::proportional(13.0),
-                color,
-            );
-            p.text(
-                egui::pos2(r.right() - 12.0, r.center().y),
-                Align2::RIGHT_CENTER,
-                count,
-                FontId::proportional(12.0),
-                FAINT,
-            );
+            let icon = Rect::from_min_size(pos2(x, y + 10.0), vec2(16.0, 16.0));
+            art(ui, icon, svg, color);
+            let at = pos2(x + 26.0, y + 7.5);
+            sans(13.0, 500.0).line(&p, name, at, Side::Left, LH, color);
+            let at = pos2(right - 12.0, y + 7.5);
+            sans(12.0, 400.0)
+                .tabular()
+                .line(&p, &count, at, Side::Right, LH, FAINT);
             if resp.clicked() {
+                if view == View::Ask && on {
+                    self.home = true;
+                }
                 self.go(view);
             }
+            y += 38.0;
         }
-        // Where the node is, how it's connected, and the model.
-        ui.with_layout(Layout::bottom_up(Align::Min), |ui| {
-            ui.spacing_mut().item_spacing.y = 4.0;
-            let model = if self.chat.model.is_empty() {
-                "no model yet".to_string()
-            } else {
-                self.chat.model.clone()
-            };
-            ui.horizontal(|ui| {
-                ui.add_space(28.0);
-                ui.label(
-                    RichText::new(model)
-                        .font(FontId::monospace(11.0))
-                        .color(FAINT),
-                );
-            });
-            ui.horizontal(|ui| {
-                ui.add_space(28.0);
-                let state = if self.chat.connected {
-                    "connected"
-                } else {
-                    "connecting…"
-                };
-                ui.label(RichText::new(state).size(12.0).color(FAINT));
-            });
-            let (r, dot) =
-                ui.allocate_exact_size(egui::vec2(ui.available_width(), 18.0), Sense::hover());
-            let color = if self.chat.connected { SAGE } else { ERR };
-            let c = egui::pos2(r.left() + 16.0, r.center().y);
-            let p = ui.painter();
-            p.circle_filled(c, 7.0, color.gamma_multiply(0.18));
-            p.circle_filled(c, 4.0, color);
-            let local = super::super::launch::host_port(&self.url)
-                .is_some_and(|h| h.starts_with("127.0.0.1") || h.starts_with("localhost"));
-            p.text(
-                egui::pos2(r.left() + 28.0, r.center().y),
-                Align2::LEFT_CENTER,
-                if local {
-                    "Node on this Mac"
-                } else {
-                    "Remote node"
-                },
-                FontId::proportional(12.0),
-                BONE,
-            );
-            dot.on_hover_text(format!("{} ({})", self.status, self.url));
-            let line = ui.available_rect_before_wrap().bottom();
-            ui.painter().hline(
-                ui.max_rect().x_range(),
-                line - 8.0,
-                Stroke::new(1.0, Color32::from_rgb(0x2e, 0x38, 0x30)),
-            );
-        });
+        y += 20.0;
+
+        // The node, at the foot: where it is, how it answers, its model.
+        let foot = full.bottom() - 16.0 - 72.0;
+        let rule = Rect::from_min_max(pos2(left, foot), pos2(right, foot + 1.0));
+        p.rect_filled(rule, 0.0, Color32::from_rgb(0x2e, 0x38, 0x30));
+        let top = foot + 13.0;
+        let color = if self.chat.connected { SAGE } else { ERR };
+        let c = pos2(left + 16.0, top + 8.5);
+        p.circle_filled(c, 7.0, color.gamma_multiply(0.18));
+        p.circle_filled(c, 4.0, color);
+        let local = super::super::launch::host_port(&self.url)
+            .is_some_and(|h| h.starts_with("127.0.0.1") || h.starts_with("localhost"));
+        let x = left + 28.0;
+        let small = sans(12.0, 400.0);
+        let place = if local {
+            "Node on this Mac"
+        } else {
+            "Remote node"
+        };
+        small.line(&p, place, pos2(x, top), Side::Left, 17.0, BONE);
+        let state = match (self.chat.connected, self.latency) {
+            (true, Some(ms)) => format!("connected · {} ms", ms.max(1)),
+            (true, None) => "connected".into(),
+            _ => "connecting…".into(),
+        };
+        small.line(&p, &state, pos2(x, top + 21.0), Side::Left, 17.0, FAINT);
+        let model = match self.chat.model.as_str() {
+            "" => "no model yet",
+            m => m,
+        };
+        let at = pos2(x, top + 42.0);
+        mono(11.0).fit(&p, model, at, Side::Left, 17.0, FAINT, right - 12.0 - x);
+        let mut about = format!("{} ({})", self.status, self.url);
+        for more in [&self.chat.endpoint, &self.launch] {
+            if !more.is_empty() {
+                about = format!("{about}\n{more}");
+            }
+        }
+        let r = Rect::from_min_max(pos2(left, foot), pos2(right, full.bottom()));
+        ui.interact(r, ui.id().with("node"), Sense::hover())
+            .on_hover_text(about);
+
+        // What was asked lately.
+        let recent = self.recent();
+        if self.view != View::Ask || recent.is_empty() {
+            return;
+        }
+        let at = pos2(left + 12.0, y);
+        let caps = sans(11.0, 400.0).spaced(0.08);
+        caps.line(&p, "RECENT", at, Side::Left, LH, FAINT);
+        y += 29.0;
+        let mut open = None;
+        for s in recent.iter().take(8) {
+            if y + 31.0 > foot - 8.0 {
+                break;
+            }
+            let asked = s.work.asked.as_deref().unwrap_or_default();
+            let r = Rect::from_min_max(pos2(left, y), pos2(right, y + 31.0));
+            let resp = super::home::clickable(ui, r, asked, WidgetType::Button);
+            let color = if resp.hovered() { BONE } else { NAV };
+            let took =
+                super::sessions::clock_len((s.work.ms + 500) / 1000 * 1000).replace(".0 s", " s");
+            let at = pos2(right - 12.0, y + 5.0);
+            let t = small.tabular().line(&p, &took, at, Side::Right, LH, FAINT);
+            let at = pos2(left + 12.0, y + 5.0);
+            let width = t.left() - 8.0 - at.x;
+            sans(13.0, 400.0).fit(&p, asked, at, Side::Left, LH, color, width);
+            if resp.clicked() {
+                open = Some(s.id.clone());
+            }
+            y += 33.0;
+        }
+        if let Some(id) = open {
+            self.open_session(&id);
+        }
     }
 
     /// Moves to a place, asking the node for what it shows.
@@ -241,59 +233,128 @@ impl App {
 }
 
 /// The moment: a dark panel over the chat while a tool is made, with the
-/// stage track, the newest real lines, and what it has done so far.
-pub(super) fn build_panel(ui: &mut egui::Ui, app: &App, stage: Stage) {
+/// stage track, the newest real lines, and what it has done so far.  Says
+/// whether its button to the waterfall was clicked.
+pub(super) fn build_panel(ui: &mut egui::Ui, app: &App, stage: Stage) -> bool {
+    use super::face::{self, Side, mono, sans, serif};
+    use egui::{Rect, WidgetType, pos2, vec2};
     let (ops, requests, started) = app.chat.build_counts();
-    let ticker = app.chat.ticker(4);
+    let lines = app.chat.ticker(4);
     let elapsed = started.map(|s| (now_ms() - s).max(0) as u64);
     ui.ctx().request_repaint_after(Duration::from_millis(100));
-    egui::Frame::new()
-        .fill(WORKSHOP)
-        .corner_radius(CornerRadius::same(22))
-        .inner_margin(Margin::symmetric(24, 18))
-        .show(ui, |ui| {
-            ui.set_width(ui.available_width());
-            ui.label(
-                RichText::new("BUILDING A TOOL")
-                    .size(11.0)
-                    .strong()
-                    .color(COPPER),
-            );
-            ui.add_space(4.0);
-            ui.horizontal(|ui| {
-                ui.add(egui::Spinner::new().size(20.0).color(COPPER));
-                ui.label(
-                    RichText::new(headline(app, stage))
-                        .size(24.0)
-                        .strong()
-                        .color(BONE),
-                );
-            });
-            ui.add_space(12.0);
-            track(ui, track_index(stage));
-            ui.add_space(12.0);
-            let n = ticker.len();
-            for (i, line) in ticker.iter().enumerate() {
-                let newest = i + 1 == n;
-                let color = if newest { BONE } else { DIM };
-                ui.label(
-                    RichText::new(super::one_line(line, 110))
-                        .font(FontId::monospace(12.5))
-                        .color(color),
-                );
-            }
-            ui.add_space(12.0);
-            ui.horizontal(|ui| {
-                counter(ui, &short(ops), "operations mapped");
-                ui.add_space(28.0);
-                counter(ui, &requests.to_string(), "requests");
-                ui.add_space(28.0);
-                let t = elapsed.map_or("·".to_string(), |ms| {
-                    format!("{:.1} s", ms as f64 / 1000.0)
-                });
-                counter(ui, &t, "elapsed");
-            });
-        });
+
+    let w = ui.available_width();
+    let inner = w - 56.0;
+    let stacked = inner < 720.0;
+    let log_h = 26.0 + 24.0 * lines.len().max(3) as f32 - 6.0;
+    let tiles_h = if stacked { 81.0 } else { log_h };
+    let grid_h = if stacked {
+        log_h + 16.0 + tiles_h
+    } else {
+        log_h
+    };
+    let h = 24.0 + 65.0 + 20.0 + 72.0 + 20.0 + grid_h + 24.0;
+    let (rect, _) = ui.allocate_exact_size(vec2(w, h), Sense::hover());
+    let p = ui.painter().clone();
+    face::shadow(
+        ui,
+        rect,
+        22.0,
+        (24.0, 48.0, -28.0),
+        WORKSHOP.gamma_multiply(0.7),
+    );
+    p.rect_filled(rect, CornerRadius::same(22), WORKSHOP);
+    let (left, right) = (rect.left() + 28.0, rect.right() - 28.0);
+    let mut y = rect.top() + 24.0;
+
+    // What's being made.
+    let turn = format!(
+        "BUILDING A TOOL · TURN {}",
+        app.chat.timeline.turns().max(1)
+    );
+    let spin = ui.ctx().input(|i| i.time) as f32 * 4.0;
+    let arc: Vec<_> = (0..=24)
+        .map(|i| {
+            let a = spin + i as f32 / 24.0 * 5.2;
+            pos2(left + 7.0, y + 10.5) + 5.25 * egui::vec2(a.cos(), a.sin())
+        })
+        .collect();
+    p.add(egui::Shape::line(arc, Stroke::new(1.4, COPPER)));
+    let caps = sans(12.0, 400.0).spaced(0.08);
+    caps.line(&p, &turn, pos2(left + 22.0, y), Side::Left, 21.0, COPPER);
+    let button = Rect::from_min_size(pos2(right - 128.0, y), vec2(128.0, 32.0));
+    let resp = super::home::clickable(ui, button, "Watch waterfall", WidgetType::Button);
+    let fill = if resp.hovered() { RAISED } else { WORKSHOP };
+    face::boxed(&p, button, 16.0, fill, EDGE);
+    let at = pos2(button.center().x, button.top() + 5.5);
+    sans(12.0, 500.0).line(&p, "Watch waterfall", at, Side::Center, 21.0, BONE);
+    let title = headline(app, stage);
+    let at = pos2(left, y + 25.0);
+    let room = inner - if stacked { 0.0 } else { 144.0 };
+    serif(34.0, 500.0)
+        .spaced(-0.02)
+        .fit(&p, &title, at, Side::Left, 40.0, BONE, room);
+    y += 85.0;
+
+    let area = Rect::from_min_size(pos2(left, y), vec2(inner, 72.0));
+    track(ui, app, stage, area);
+    y += 92.0;
+
+    // The newest lines, the last one brightest.
+    let log_w = if stacked {
+        inner
+    } else {
+        (inner - 16.0) * 1.55 / 2.55
+    };
+    let log = Rect::from_min_size(pos2(left, y), vec2(log_w, log_h));
+    face::boxed(
+        &p,
+        log,
+        14.0,
+        Color32::from_rgb(0x0f, 0x14, 0x11),
+        Color32::from_rgb(0x2e, 0x38, 0x30),
+    );
+    let shades = [BONE, Color32::from_rgb(0xe6, 0xe9, 0xe2), NAV, FAINT];
+    for (i, line) in lines.iter().enumerate() {
+        let color = shades[(lines.len() - 1 - i).min(3)];
+        let at = pos2(log.left() + 17.0, log.top() + 13.0 + 24.0 * i as f32);
+        let line = super::one_line(line, 160);
+        mono(12.0).fit(&p, &line, at, Side::Left, 18.0, color, log_w - 34.0);
+    }
+
+    let (x, top, tiles_w) = if stacked {
+        (left, y + log_h + 16.0, inner)
+    } else {
+        (log.right() + 16.0, y, inner - log_w - 16.0)
+    };
+    let secs = elapsed.map_or("·".into(), |ms| format!("{:.1}", ms as f64 / 1000.0));
+    let tiles = [
+        (short(ops), "", "operations mapped", BONE),
+        (requests.to_string(), "", "requests made", BONE),
+        (secs, "s", "elapsed", COPPER),
+    ];
+    let tile_w = (tiles_w - 16.0) / 3.0;
+    for (i, (value, unit, label, color)) in tiles.into_iter().enumerate() {
+        let at = pos2(x + (tile_w + 8.0) * i as f32, top);
+        let r = Rect::from_min_size(at, vec2(tile_w, tiles_h));
+        p.rect_filled(r, CornerRadius::same(12), RAISED);
+        let at = r.min + vec2(16.0, 12.0);
+        let v = sans(30.0, 600.0).spaced(-0.02).tabular().fit(
+            &p,
+            &value,
+            at,
+            Side::Left,
+            34.0,
+            color,
+            tile_w - 32.0,
+        );
+        let at = pos2(v.right() + 3.0, at.y + 5.0);
+        sans(14.0, 500.0).line(&p, unit, at, Side::Left, 34.0, FAINT);
+        let face = sans(12.0, 400.0);
+        let g = face.wrap(&p, label, FAINT, tile_w - 32.0, 21.0, 2);
+        face.place(&p, g, r.min + vec2(16.0, 48.0), Side::Left, 21.0, FAINT);
+    }
+    resp.clicked()
 }
 
 /// The headline names the site when the turn has said which.
@@ -320,61 +381,58 @@ fn headline(app: &App, stage: Stage) -> String {
     }
 }
 
-/// Five steps on a line: done ones ticked, the live one glowing.
-fn track(ui: &mut egui::Ui, at: usize) {
-    let w = ui.available_width().min(720.0);
-    let (rect, _) = ui.allocate_exact_size(egui::vec2(w, 44.0), Sense::hover());
+/// The steps on a line: done ones ticked, with the time their calls took,
+/// and the live one glowing.
+fn track(ui: &egui::Ui, app: &App, stage: Stage, area: egui::Rect) {
+    use super::face::{self, Side, sans};
+    use crate::timeline::SpanKind;
+    use egui::{Rect, pos2, vec2};
+    let turn = app.chat.timeline.turns().saturating_sub(1);
+    let spans = app.chat.timeline.of_turn(Some(turn));
+    let of = |tools: &[&str]| {
+        let mut calls = spans
+            .iter()
+            .filter(|s| s.kind == SpanKind::Tool && tools.contains(&s.label.as_str()))
+            .peekable();
+        calls.peek()?;
+        Some(calls.filter_map(|s| s.ms).sum::<u64>())
+    };
+    let at = track_index(stage, of(TRACK[3].1).is_some());
     let p = ui.painter();
-    let step = w / TRACK.len() as f32;
-    let y = rect.top() + 12.0;
-    let pulse = (ui.ctx().input(|i| i.time) * 3.0).sin() as f32 * 0.5 + 0.5;
-    for (i, name) in TRACK.iter().enumerate() {
-        let x = rect.left() + step * (i as f32 + 0.5);
+    let step = area.width() / TRACK.len() as f32;
+    for (i, (name, tools)) in TRACK.iter().enumerate() {
+        let x = area.left() + step * i as f32;
+        let c = pos2(x + 14.0, area.top() + 14.0);
+        let done = i < at;
         if i + 1 < TRACK.len() {
-            let color = if i < at { SAGE } else { RAISED };
-            p.line_segment(
-                [egui::pos2(x + 10.0, y), egui::pos2(x + step - 10.0, y)],
-                Stroke::new(2.0, color),
-            );
+            let line =
+                Rect::from_min_max(pos2(x + 36.0, c.y - 1.0), pos2(x + step - 8.0, c.y + 1.0));
+            p.rect_filled(line, CornerRadius::same(1), if done { SAGE } else { EDGE });
         }
-        let c = egui::pos2(x, y);
-        if i < at {
-            p.circle_filled(c, 8.0, SAGE);
-            p.text(
-                c,
-                Align2::CENTER_CENTER,
-                "\u{2713}",
-                FontId::proportional(11.0),
-                WORKSHOP,
-            );
+        if done {
+            p.circle_filled(c, 14.0, SAGE);
+            let tick = Rect::from_center_size(c, vec2(14.0, 14.0));
+            face::art(ui, tick, face::TICK, WORKSHOP);
         } else if i == at {
-            p.circle_filled(c, 8.0 + 4.0 * pulse, COPPER.gamma_multiply(0.25));
-            p.circle_filled(c, 8.0, COPPER);
+            let dot = Rect::from_center_size(c, vec2(28.0, 28.0));
+            face::shadow(ui, dot, 14.0, (0.0, 28.0, 4.0), COPPER.gamma_multiply(0.55));
+            p.circle_filled(c, 20.0, COPPER.gamma_multiply(0.22));
+            p.circle_filled(c, 14.0, COPPER);
+            p.circle_filled(c, 4.0, WORKSHOP);
         } else {
-            p.circle_stroke(c, 7.0, Stroke::new(1.5, DIM));
+            p.circle_stroke(c, 13.0, Stroke::new(2.0, EDGE));
         }
-        let color = if i == at {
-            BONE
-        } else if i < at {
-            SAGE
-        } else {
-            DIM
+        let (color, sub, under) = match of(tools) {
+            _ if i > at => (FAINT, "waiting".into(), super::MUTED),
+            _ if i == at => (COPPER, "now".into(), COPPER),
+            Some(ms) => (SAGE, super::seconds(ms), FAINT),
+            None => (SAGE, String::new(), FAINT),
         };
-        p.text(
-            egui::pos2(x, rect.bottom() - 6.0),
-            Align2::CENTER_BOTTOM,
-            *name,
-            FontId::proportional(12.0),
-            color,
-        );
+        let top = area.top() + 36.0;
+        sans(13.0, 600.0).line(p, name, pos2(x, top), Side::Left, 18.0, color);
+        let face = sans(13.0, 400.0).tabular();
+        face.line(p, &sub, pos2(x, top + 18.0), Side::Left, 18.0, under);
     }
-}
-
-fn counter(ui: &mut egui::Ui, value: &str, label: &str) {
-    ui.vertical(|ui| {
-        ui.label(RichText::new(value).size(22.0).strong().color(COPPER));
-        ui.label(RichText::new(label).small().color(DIM));
-    });
 }
 
 fn code_format(color: Color32) -> TextFormat {

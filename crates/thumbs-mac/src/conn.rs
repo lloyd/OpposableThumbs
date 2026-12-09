@@ -23,6 +23,10 @@ pub enum Incoming {
         reason: String,
     },
     Msg(ServerMsg),
+    /// How long the node took to answer, in milliseconds.
+    Answered {
+        ms: u64,
+    },
 }
 
 /// What the window tells the thread.
@@ -146,10 +150,19 @@ fn serve(
     )?;
     send(&mut ws, &ClientMsg::Sessions)?;
     let mut asked_sessions = Instant::now();
+    // When the question still waiting on an answer went out.  The first one
+    // waits behind a replay, so it doesn't time the link.
+    let mut asked: Option<Instant> = None;
     loop {
         match ws.read() {
             Ok(Message::Text(text)) => match parse(text.as_str()) {
                 Ok(msg) => {
+                    if matches!(msg, ServerMsg::Sessions { .. })
+                        && let Some(at) = asked.take()
+                    {
+                        let ms = at.elapsed().as_millis() as u64;
+                        let _ = out.send(Incoming::Answered { ms });
+                    }
                     if out.send(Incoming::Msg(msg)).is_err() {
                         return Ok(());
                     }
@@ -193,6 +206,7 @@ fn serve(
         if asked_sessions.elapsed() >= SESSIONS_EVERY {
             send(&mut ws, &ClientMsg::Sessions)?;
             asked_sessions = Instant::now();
+            asked = Some(asked_sessions);
         }
     }
 }

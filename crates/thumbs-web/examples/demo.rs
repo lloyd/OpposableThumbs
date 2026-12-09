@@ -131,6 +131,7 @@ fn info(s: &Shared) -> SessionInfo {
         name: None,
         created_at: String::new(),
         last_seq: s.events.len() as u64,
+        work: Default::default(),
     }
 }
 
