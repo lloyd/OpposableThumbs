@@ -136,7 +136,8 @@ impl Scratch {
         c.arg("--config")
             .arg(self.root.join("config.toml"))
             .arg("--trace-dir")
-            .arg(self.traces());
+            .arg(self.traces())
+            .env("THUMBS_VAULT", self.root.join("vault.json"));
         let mut model = vec![];
         if let Some(f) = fake {
             model = vec![
@@ -1233,6 +1234,7 @@ async fn a_researcher_builds_a_signed_in_tool_for_a_site_and_the_main_session_us
             "--test-site",
         ])
         .env("HOME", &home)
+        .env("THUMBS_VAULT", home.join(".thumbs/vault.json"))
         .env("NO_PROXY", "127.0.0.1")
         .stdout(Stdio::piped())
         .stderr(Stdio::inherit())

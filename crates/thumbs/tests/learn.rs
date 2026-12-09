@@ -210,6 +210,7 @@ async fn node(root: &Path, fake: &Fake) -> (Child, String) {
         .arg("--cwd")
         .arg(root.join("work"))
         .env("HOME", root)
+        .env("THUMBS_VAULT", root.join(".thumbs/vault.json"))
         .env("THUMBS_NO_BROWSER", "1")
         .stdout(Stdio::piped())
         .stderr(Stdio::inherit())
