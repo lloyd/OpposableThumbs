@@ -15,10 +15,7 @@ return {
   tools = {
     next_events = {
       description = "The signed-in account's next games and trainings",
-      input = {
-        type = "object",
-        properties = {limit = {type = "integer", description = "How many, 5 if not given"}},
-      },
+      input = {type = "object", properties = {limit = {type = "integer", description = "How many, 5 if not given"}}},
     },
   },
 }

@@ -80,7 +80,7 @@ Each rule must always hold.  Changing one is an amendment, and Lloyd rules on am
 23. **Commit messages are in Lloyd's voice.**  `[area] lowercase imperative` titles (`[SOW <id>]` counts as the area), no em dashes, no agent attribution.  Why: one voice for everything someone reads.
 24. **Numbers come with the command that made them,** in this README, SOWs and commits.  Why: a claim about a harness is a measurement.
 25. **A new dependency says in its commit why it's worth carrying.**  Why: rule 2 is easier to keep one crate at a time.
-26. **The gate runs before every commit.**  `cargo xtask check` runs format, clippy with warnings as errors, tests, the line budget (rule 2), non-Rust code outside `bench/`, except Lua in `adapters/` and JavaScript and HTML in `extension/` (rule 1), HTTP clients outside the few places that may have one (rule 34), stray docs (rule 20), TODOs (rule 21) and the commit title (rule 23).  A Claude Code hook in `.claude/settings.json` runs it, so no session can skip it.  Why: a rule an agent can break without noticing is a wish.
+26. **The gate runs before every commit.**  `cargo xtask check` runs format (Rust, and Lua in Lantern's layout, which `cargo xtask lua` applies), clippy with warnings as errors, tests, the line budget (rule 2), non-Rust code outside `bench/`, except Lua in `adapters/` and JavaScript and HTML in `extension/` (rule 1), HTTP clients outside the few places that may have one (rule 34), stray docs (rule 20), TODOs (rule 21) and the commit title (rule 23).  A Claude Code hook in `.claude/settings.json` runs it, so no session can skip it.  Why: a rule an agent can break without noticing is a wish.
 
 ### Extensions
 
@@ -468,4 +468,4 @@ print(turn.text, turn.tokens_in, turn.cached)
 
 ### The gate
 
-`cargo xtask check` runs format, clippy, every test and the tree rules, and `.claude/settings.json` runs it before commits and pushes.
+`cargo xtask check` runs format (Rust, and Lua in Lantern's layout, which `cargo xtask lua` applies), clippy, every test and the tree rules, and `.claude/settings.json` runs it before commits and pushes.

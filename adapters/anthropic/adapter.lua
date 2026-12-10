@@ -6,11 +6,7 @@ return {
   description = "The user's Anthropic API account: spend by key and model",
   hosts = {"api.anthropic.com"},
   base_url = "https://api.anthropic.com",
-  only = {
-    "GET /v1/models",
-    "GET /v1/organizations/api_keys",
-    "GET /v1/organizations/analytics/cost",
-  },
+  only = {"GET /v1/models", "GET /v1/organizations/api_keys", "GET /v1/organizations/analytics/cost"},
   auth = {
     send = {header = "x-api-key"},
     page = "https://platform.claude.com/settings/admin-keys",
@@ -21,7 +17,12 @@ return {
   },
   operations = {
     models = {path = "/v1/models", query = {"limit"}, headers = {["anthropic-version"] = "2023-06-01"}, hidden = true},
-    keys = {path = "/v1/organizations/api_keys", query = {"limit", "after_id"}, headers = {["anthropic-version"] = "2026-10-21"}, hidden = true},
+    keys = {
+      path = "/v1/organizations/api_keys",
+      query = {"limit", "after_id"},
+      headers = {["anthropic-version"] = "2026-10-21"},
+      hidden = true,
+    },
     cost = {
       path = "/v1/organizations/analytics/cost",
       query = {"starting_at", "ending_at", "group_by[]", "api_key_ids[]", "limit", "page"},
