@@ -491,6 +491,7 @@ mod tests {
                 source: "builtin".into(),
                 domains: vec![],
                 chest: None,
+                keywords: String::new(),
             }],
         };
         let b = m.body(&req);

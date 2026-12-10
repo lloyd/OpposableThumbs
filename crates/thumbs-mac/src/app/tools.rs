@@ -944,6 +944,7 @@ mod tests {
             source: source.into(),
             domains: domains.iter().map(|d| d.to_string()).collect(),
             chest: chest.map(str::to_string),
+            keywords: String::new(),
         }
     }
 

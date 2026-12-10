@@ -1,11 +1,15 @@
-//! The real network, for live runs.
+//! The real network and programs, for live runs.
+
+use std::path::Path;
+use std::process::Stdio;
 
 use async_trait::async_trait;
 
-use crate::connect::{HttpRequest, HttpResponse, Net};
+use crate::connect::{Exit, HttpRequest, HttpResponse, Net};
 
-/// reqwest with redirects off, since `Connect` checks every hop itself.
-pub struct RealNet(reqwest::Client);
+/// reqwest with redirects off, since `Connect` checks every hop itself, and
+/// the programs the node's config allows.
+pub struct RealNet(reqwest::Client, Vec<String>);
 
 impl RealNet {
     pub fn new() -> Result<RealNet, String> {
@@ -24,8 +28,16 @@ impl RealNet {
             .user_agent(concat!("opposablethumbs/", env!("CARGO_PKG_VERSION")))
             .timeout(std::time::Duration::from_secs(30))
             .build()
-            .map(RealNet)
+            .map(|c| RealNet(c, Vec::new()))
             .map_err(|e| e.to_string())
+    }
+
+    /// Allows these programs to run, each a name or a path.  A path allows
+    /// its file name too, so a manifest says `git` and the node runs the
+    /// `/usr/bin/git` its config names, whatever the PATH.
+    pub fn programs(mut self, programs: Vec<String>) -> RealNet {
+        self.1 = programs;
+        self
     }
 }
 
@@ -75,6 +87,32 @@ impl Net for RealNet {
             status,
             headers,
             body,
+        })
+    }
+
+    async fn run(&self, argv: &[String]) -> Result<Exit, String> {
+        let name = argv.first().ok_or("an empty command")?;
+        let Some(program) = self
+            .1
+            .iter()
+            .find(|p| *p == name || Path::new(p).file_name().is_some_and(|f| f == name.as_str()))
+        else {
+            return Err(format!(
+                "{name} can't run: it isn't in `programs` in the node's config"
+            ));
+        };
+        // A cancelled run drops this future, which kills the program.
+        let out = tokio::process::Command::new(program)
+            .args(&argv[1..])
+            .stdin(Stdio::null())
+            .kill_on_drop(true)
+            .output()
+            .await
+            .map_err(|e| format!("could not start {name}: {e}"))?;
+        Ok(Exit {
+            code: out.status.code().unwrap_or(-1),
+            stdout: String::from_utf8_lossy(&out.stdout).into_owned(),
+            stderr: String::from_utf8_lossy(&out.stderr).into_owned(),
         })
     }
 }

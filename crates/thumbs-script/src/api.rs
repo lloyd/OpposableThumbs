@@ -949,7 +949,7 @@ impl ApiMap {
             graphql: graphql::ASK.into(),
             ..Operation::default()
         };
-        let r = Self::send(cx, a, &a.operation_source(&op)).await?;
+        let r = Self::send(cx, a, &a.operation_source("schema", &op)).await?;
         let data = &r["body"]["data"];
         if data["__schema"].is_null() {
             let said = r["body"].to_string();
@@ -975,7 +975,7 @@ impl ApiMap {
                 && a.spec.hosts.iter().any(|h| h == host(&o.base))
         });
         for (n, op) in reads.take(TRIES) {
-            let line = match Self::send(cx, a, &a.operation_source(op)).await {
+            let line = match Self::send(cx, a, &a.operation_source(n, op)).await {
                 Ok(r) => {
                     let good = r["status"].as_u64().is_some_and(|s| s < 300)
                         && r["body"]["errors"].is_null();

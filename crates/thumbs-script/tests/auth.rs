@@ -124,6 +124,7 @@ fn setup(recipe: Recipe) -> Setup {
         Manifest {
             name: "club".into(),
             hosts: vec!["app.example.com".into()],
+            ..Default::default()
         },
         site.clone(),
     );
@@ -249,6 +250,7 @@ async fn a_cookie_session_and_a_failed_login() {
         Manifest {
             name: "club".into(),
             hosts: vec!["app.example.com".into()],
+            ..Default::default()
         },
         none.site.clone(),
     );
@@ -485,6 +487,7 @@ async fn a_sign_in_of_several_steps_passes_values_along() {
         Manifest {
             name: "club".into(),
             hosts: vec!["login.example.com".into(), "api.example.com".into()],
+            ..Default::default()
         },
         site.clone(),
     );
@@ -541,6 +544,7 @@ async fn a_step_that_finds_nothing_says_which_and_shows_no_secret() {
         Manifest {
             name: "club".into(),
             hosts: vec!["login.example.com".into(), "api.example.com".into()],
+            ..Default::default()
         },
         site.clone(),
     );
@@ -572,6 +576,7 @@ async fn a_step_answered_without_its_value_says_what_came_back() {
         Manifest {
             name: "club".into(),
             hosts: vec!["login.example.com".into(), "api.example.com".into()],
+            ..Default::default()
         },
         Arc::new(Oauth::default()),
     );

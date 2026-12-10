@@ -65,6 +65,7 @@ function deadline(ms, f)
 end
 
 http = { send = function(req) return host_call("http.send", req) end }
+cli = { run = function(command, args) return host_call("cli.run", {command = command, args = args}) end }
 kv = {
   get = function(key) return host_call("kv.get", {key = key}) end,
   set = function(key, value) return host_call("kv.set", {key = key, value = value}) end,
@@ -461,7 +462,7 @@ impl Thread {
                 if name.starts_with("__") {
                     return self.reply_err(b, &format!("no host function {name}"));
                 }
-                if name == "http.send" {
+                if name == "http.send" || name == "cli.run" {
                     self.requests += 1;
                     if self.requests > self.budget.requests {
                         return Err(ScriptError::OutOfBudget(Limit::Requests));

@@ -85,8 +85,8 @@ Each rule must always hold.  Changing one is an amendment, and Lloyd rules on am
 ### Extensions
 
 27. **Async all the way down.**  Nothing in the harness or in a script waits by holding a thread.  A script reads as straight-line code, and every host function that does I/O yields its coroutine while the harness drives the I/O, so one node runs many scripts at once.  Scripts never see a callback.  Fan-out returns results by position, and a run ends only when every branch has.  A cancel reaches a script at its next yield or fuel slice, and the script can't catch it.  Every host result is recorded in the order the script received it, so a run replays exactly.  Work that outlives a call is a job (rule 12): a poll, a subscription, a long-running export.  The harness owns its timer or connection, and the extension supplies handlers.  Each tick or delivery runs as a fresh, budgeted script, one at a time per job, and its state is saved only when it succeeds.  What it finds arrives in the session's inbox as a message.  Why: an agent's tools wait on networks, people and other agents, and a harness that blocks on any of them can't answer while it waits.
-28. **Scripts never hold a secret.**  The harness owns the network, credentials and policy.  It adds auth to a request the way the adapter's manifest says, sends requests only to hosts the manifest names, and strips credentials from everything a script, a trace or a fixture can see.  Why: a script is code an agent may have just written.
-29. **Every script runs on a budget, and its trace says what it did.**  Instructions, wall time, memory and requests are capped, and running out ends the run with a typed error.  Each request, store write and log line a script makes is an event under the call that ran it (rules 7 and 14).  Big bodies go to the blob store.  Why: a script is a loop the model wrote, and "what did it do?" should be as easy to answer as for any other tool.
+28. **Scripts never hold a secret.**  The harness owns the network, the programs it runs, credentials and policy.  It adds auth to a request the way the adapter's manifest says, sends requests only to hosts the manifest names, runs a program only as one of the manifest's commands and only when the node's config names that program, and strips credentials from everything a script, a trace or a fixture can see.  Why: a script is code an agent may have just written, and so is a manifest.
+29. **Every script runs on a budget, and its trace says what it did.**  Instructions, wall time, memory and requests are capped, and running out ends the run with a typed error.  Each request, program run, store write and log line a script makes is an event under the call that ran it (rules 7 and 14).  Big bodies go to the blob store.  Why: a script is a loop the model wrote, and "what did it do?" should be as easy to answer as for any other tool.
 
 ### Design
 
@@ -114,7 +114,7 @@ The first version is on master: a node with sessions, inboxes and a live registr
 | `thumbs-model` | Streaming clients for OpenAI-compatible servers, OpenAI's Responses API and the Anthropic Messages API |
 | `thumbs-tools` | read, write, edit, bash, grep, find, ls (Pi's set, in pure Rust), the edit designs (`edit_lines`, `edit_anchor`, `apply_patch`), the agent tools and `tool_put` |
 | `thumbs-mcp` | MCP servers as tools, over stdio or streamable HTTP |
-| `thumbs-script` | Lua extensions on Lantern: a thread per run, a scheduler that turns host yields into async host calls, `parallel` and `deadline`, JSON across the boundary, and budgets for fuel, wall time, memory and requests.  `Connect` is an adapter's host functions (`http.send`, `sleep`, `now`, `kv`, `log`) behind its manifest's hosts, with secrets redacted and every step an event.  `FakeNet` answers from fixtures, `Recorder` makes them, and `replay` delivers replies in a recorded run's order.  `capture` cleans what the teaching extension sends.  `api_map` reads a whole web app through the `web` connector and turns what `thumbs-map` finds, and any recordings, into a connector's operations |
+| `thumbs-script` | Lua extensions on Lantern: a thread per run, a scheduler that turns host yields into async host calls, `parallel` and `deadline`, JSON across the boundary, and budgets for fuel, wall time, memory and requests.  `Connect` is an adapter's host functions (`http.send`, `cli.run`, `sleep`, `now`, `kv`, `log`) behind its manifest's hosts and commands, with secrets redacted and every step an event.  `FakeNet` answers from fixtures, `Recorder` makes them, and `replay` delivers replies in a recorded run's order.  `capture` cleans what the teaching extension sends.  `api_map` reads a whole web app through the `web` connector and turns what `thumbs-map` finds, and any recordings, into a connector's operations |
 | `thumbs-map` | Finds a web app's API in its code: parses its JavaScript, follows each request back through its wrappers to the path, and pulls out GraphQL operations to the letter.  No network |
 | `thumbs-trace` | Reading, searching and analysing traces, the HTML pages and the `trace_*` tools the agent uses on itself |
 | `thumbs-web` | The node's HTTP endpoint: the WebSocket transport, a live web UI with no JavaScript, and `/capture` for the teaching extension |
@@ -147,7 +147,7 @@ open http://127.0.0.1:7878/               # the web UI
 target/release/thumbs attach --say "hi"   # a plain line client
 ```
 
-Typing while the agent works steers it, and urgent cuts off the model call in flight.  `thumbs run --cwd DIR --json "prompt"` runs one turn headless, and `--continue --session ID` picks a session back up from its trace.
+Typing while the agent works steers it, and urgent cuts off the model call in flight.  A model call whose stream breaks partway is kept as an `error` event and asked again, at most twice in a turn, since the request itself was fine; one the server refuses ends the turn.  `thumbs run --cwd DIR --json "prompt"` runs one turn headless, and `--continue --session ID` picks a session back up from its trace.
 
 ### Connecting a model
 
@@ -201,7 +201,7 @@ name = "echo"
 command = "/path/to/an/mcp/server"
 ```
 
-`--tools pi` loads exactly read, write, edit and bash (the benchmark baseline), `all` loads every tool, and `search` starts with `tool_search` and `tool_call` alone (rules 10 and 11).
+`--tools pi` loads exactly read, write, edit and bash (the benchmark baseline), `all` loads every tool, and `search` starts with `tool_search` and `tool_call` alone (rules 10 and 11).  `disabled_tools = ["bash"]` leaves tools out of the node by name, so an experiment can take one away, such as the shell from a node whose adapters should be the only way in.
 
 Every way the harness differs from Pi is a key, so one build can run as Pi does and then add back one difference at a time.  Left out, each one keeps the harness as it is.  Here they are set the way Pi works:
 
@@ -232,7 +232,7 @@ edit_whole = false          # lenient edit with one newText and no oldText repla
 text = "pi"                 # read, write, edit (strict) and bash answer in Pi's exact bytes, as do calls with bad JSON or no such tool
 ```
 
-Left out, OT sends thinking back within a turn (`reasoning = "turn"`, about what Gemma 4's chat template renders unless llama.cpp asks it to preserve thinking, which it does by default).  That keeps old turns' thinking out of the context, and costs a prompt cache miss at each new turn, back to the start of the last one.  It also nudges once when a reply is all thinking, ends a turn on the second identical failure with nothing changed between (`stuck_after_fail = 2`) or on four failures in a row with nothing changed (`streak_idle_stuck = 4`), and has the three edit switches on.  Its tools answer in its own words (`text = "thumbs"`).  A turn a guard ends says which in its reason (`stuck: streak_idle_stuck`), and each `tool.returned` says whether the call changed files or ran a command.
+Left out, OT sends thinking back within a turn (`reasoning = "turn"`, about what Gemma 4's chat template renders unless llama.cpp asks it to preserve thinking, which it does by default).  That keeps old turns' thinking out of the context, and costs a prompt cache miss at each new turn, back to the start of the last one.  It also nudges once when a reply is all thinking, ends a turn on the second identical failure with nothing changed between (`stuck_after_fail = 2`) or on four failures in a row with nothing changed (`streak_idle_stuck = 4`), and has the three edit switches on.  Its tools answer in its own words (`text = "thumbs"`).  A streak counts model steps, not calls: four lookups sent at once with the same wrong option are one mistake the model hasn't seen yet, so they count once, and any of them that worked resets it.  A turn a guard ends says which in its reason (`stuck: streak_idle_stuck`), and each `tool.returned` says whether the call changed files or ran a command.
 
 Three more switches end a turn sooner or keep its best work.  They're off unless a profile turns them on, since each trades the model's own judgement for a bench's:
 
@@ -352,6 +352,25 @@ system_prompt_file = "~/dev/anthdemo/OpposableThumbs/demo/connect.txt"
 start = ["adapter_map", "adapter_ops", "adapter_test", "tool_save", "sign_in", "adapter_research"]
 ```
 
+### Connecting a command-line program
+
+A program that already reaches a service, signed in on its own, can be an adapter too.  An operation names a `command`, the program and the words that start it, and the `options` it takes, each with a JSON schema type, a description and whether it's required:
+
+```lua
+operations = {
+  log = {command = {"git", "log", "--format=%h %s"}, description = "Recent commits",
+         options = {max_count = {type = "integer"}, author = {type = "string"}}},
+},
+```
+
+The options are the tool's input schema, and the harness builds the argv: one `--flag=value` per option given (a bare `--flag` for true, `flag` in the option when it isn't `--name` with `_` as `-`), so a value never becomes a flag or a word of its own.  An option the manifest doesn't name, or a required one left out, is refused before anything runs.  `ops.log{max_count = 5}` runs `git log --format=%h %s --max-count=5` and returns `{code, body}`, the body decoded when it's JSON, with `stderr` too when there is any, since a program that worked may still say there's more or that it ignored an option.  A script can call `cli.run(name, options)` with an operation's name, and nothing else runs: there is no way to hand the harness an argv.  Since a manifest is code an agent may have written, a program runs only when the node's config names it (rule 28):
+
+```toml
+programs = ["git", "/opt/tools/bin/club"]   # a path allows its file name too, whatever the PATH
+```
+
+Each run is a `cli` step under the call, with its output in a blob, and counts against the run's requests.  A CLI that describes its own commands can be mapped by a generator outside the tree into one adapter per command group and one operation per command, and `tool_save` keeps tools written on top of them beside the adapter they came from, wherever it was loaded.  A node with tens of thousands of operations loads them a few adapters at a time, builds each operation's spec only when the registry asks for it, and shares specs between the registry and every search.
+
 ### Researching a site
 
 A site with no API description gets a researcher.  `adapter_research {site, name, goal}` starts a subagent on a model that can search and read the web (Anthropic's server-side `web_search` and `web_fetch`, which an Anthropic model gets from `server_tools`).  It looks for a description on the site or on GitHub and hands it to `adapter_map`, else writes a manifest from the docs, else from an open source client that already calls the site's private API, and as a last resort says what to capture with the extension.  It tests its tools live, then reports to the inbox of the session that started it.  Its `note` lines, statuses and requests show in that session too, so a client watching one session sees the research go by.
@@ -384,6 +403,21 @@ Then ask for tools: `adapter_learn {capture, goal}` starts a builder subagent (r
 ### Traces
 
 Every session writes `~/.thumbs/traces/<session>.jsonl`, with payloads in `blobs/`.  `thumbs trace ls | show | why | calls | stats | search | html` reads them, and a running node serves the pages at `/traces`.  The page for a session has a timeline of every model and tool call, each turn's cost, prompt cache use per call, the tool sequence, the conversation and the causal tree.  The agent reads its own traces with `trace_list`, `trace_search`, `trace_show`, `trace_why` and `trace_stats`.
+
+### Tool search
+
+The `lexical` searcher ranks a tool by BM25 over its name, description and domains, against what a search says it's looking for, its goal and its domains, and returns the best 6.  A tool can also carry `keywords`, the words a person might use to ask for it (an operation's `keywords` in a manifest): they go in a second index whose ranking is fused with the first by reciprocal rank, so they help a search find the tool without watering down its description, and the model never sees them.  Each index also ranks `looking_for` alone, and all the lists are fused, so what the tool should do counts for more than the goal and domains around it, whose words would otherwise outvote it.  Tools with the same description are one tool under several names (a program keeps its old commands working), so a search shows the first that ranks and spends none of its 6 on the rest.  A search whose `looking_for` names a tool, every word of its name but the first (`pulls list` for `github_pulls_list`), gets it first, since agents name the commands they know, and one whose name is written out word for word goes ahead of one whose words are only scattered through the request.  `tool_search` asks the model to name the tool or command when it knows it, so naming has something to work with, and asks for one kind of tool at a time: a task that needs two different lookups makes two searches, in one turn if it likes, since one search that names both finds tools for whichever words win.  It keeps one inverted index per ranking while the registry stays the same, so a search over tens of thousands of tools touches only the tools that share a word with it.  `[tools] schemas = 3` sends the input schema with only the first three of a search's tools, the rest as name and description; searching one's exact name brings its schema.  Schemas are most of what a search costs, so on a big node that cuts a search's text about in half.  A tool whose spec is cheap to make again (an adapter's operation) is kept slim in the registry, with no schema until a session needs it.
+
+`thumbs search` is the bench for searchers, as `replay` is for edit tools: it reads `tool_search` requests on stdin, one JSON object a line, and prints how each `--variant` ranks the node's tools for each.  No model is called, so a design is scored over hundreds of requests in seconds.  `--extra FILE` adds search-only text to tools, and `--k1` and `--b` set BM25's two knobs (the searcher's own by default); `core` is exactly what the searcher does.
+
+```sh
+thumbs search --variant list
+thumbs --config big.toml search --variant core --variant looking_for --k1 1.2 --b 0.75 < requests.jsonl > ranked.jsonl
+```
+
+The searcher's settings came from that bench on a private set of 31,161 tools and 157 real searches, each labeled by hand with the tools that answer its task: k1 2 and b 1 put a right tool in the top 8 for 76% of them, against 73% at BM25's usual 1.2 and 0.75.  Two ideas that looked good on requests a model wrote from the tools' own descriptions lost on real ones, so they aren't in: adding the input schema's property names (54%) and matching adjacent words joined (59%).  On a later set of 415 real searches, keywords a model wrote for each tool from its description took a right tool in the top 3 from 59% to 70% and in the top 8 from 75% to 81%; sessions on the same node passed as many tasks with fewer model calls and tokens.  Showing a tool once under its several names moved a right tool into the top 5 for 77% of them, against 76%.  Six results instead of eight held a right tool 80% of the time against 81%, and sessions on all three model sizes passed as many tasks with 3-6% fewer tokens in; five made the smallest model search again.  On 3,292 real searches, putting a named tool first took a right tool in the top 3 from 72% to 75%, where a separate ranking over names alone took it down to 69%.  Of the tools a search names, putting the ones written out word for word ahead of the ones whose words are only scattered took the top 3 from 67% to 74% and the top 8 from 82% to 89% on 725 searches from six tasks nothing had been tuned on ("groups I am a member of" names `member list` too, which had pushed `group list` out of the first three), and changed nothing on the 3,292.  Fusing in a ranking of `looking_for` alone took a right tool in the top 3 from 75% to 78% and in the top 8 from 86% to 89% (from 69% to 72% in the top 3 for a node with no keywords).  On 725 searches from six tasks added after it was chosen, it was even at the depths a search shows (top 5 80%, top 8 82%) and lost 3 points in the top 3, and sessions on all three model sizes passed as many tasks or more.  Asking in `tool_search`'s description for the tool's name when the model knows it took the searches that name a command from 12% to 18% for the smallest model and 36% for the middle one, and the smallest model's sessions passed as many tasks writing 8% fewer tokens.  Two more ideas lost on the 3,292: folding plurals (top 8 down to 73%) and leaving the old names out of the corpus instead (top 1 down from 50% to 45%: the old names are words people search with).
+
+`thumbs attach --session NAME --say TEXT` opens the session if it isn't open, so a script can keep one node running and send each job to a fresh session; the client stays under 10 MB however many tools the node holds.
 
 ### Replay
 

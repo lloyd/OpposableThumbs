@@ -134,14 +134,14 @@ pub async fn check(a: &Adapter, token: &str) -> Result<(), String> {
 }
 
 /// Runs one operation of `a`, giving its status and body.
-async fn call(a: &Adapter, op: &str, args: Json) -> Result<(u16, Json), String> {
+async fn call(a: &Adapter, name: &str, args: Json) -> Result<(u16, Json), String> {
     let op = a
         .spec
         .operations
-        .get(op)
-        .ok_or_else(|| format!("{} has no operation {op}", a.spec.name))?;
+        .get(name)
+        .ok_or_else(|| format!("{} has no operation {name}", a.spec.name))?;
     let mut v = crate::run(
-        &a.operation_source(op),
+        &a.operation_source(name, op),
         args,
         Arc::new(a.connect.clone()),
         Budget::default(),
@@ -168,6 +168,7 @@ impl Net for Web {
             Manifest {
                 name: WEB.into(),
                 hosts: vec![],
+                commands: Default::default(),
             },
             self.0.clone(),
         );

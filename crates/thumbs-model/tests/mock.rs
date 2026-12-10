@@ -85,6 +85,7 @@ fn request() -> ChatRequest {
             source: "builtin".into(),
             domains: vec![],
             chest: None,
+            keywords: String::new(),
         }],
     }
 }

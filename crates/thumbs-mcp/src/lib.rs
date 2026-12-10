@@ -288,6 +288,7 @@ fn specs(server: &str, listed: &[Value]) -> Vec<RemoteTool> {
                     source: format!("mcp:{server}"),
                     domains: Vec::new(),
                     chest: None,
+                    keywords: String::new(),
                 },
             })
         })

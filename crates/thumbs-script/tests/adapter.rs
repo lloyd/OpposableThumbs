@@ -123,6 +123,7 @@ fn blank(name: &str) -> ToolSpec {
         source: String::new(),
         domains: vec![],
         chest: None,
+        keywords: String::new(),
     }
 }
 
@@ -165,7 +166,7 @@ async fn operations_and_saved_tools_are_registry_tools() {
     let events = find(&all, "demo_events").spec();
     assert_eq!(events.domains, ["api.example.com"]);
     assert_eq!(events.input_schema["required"], json!(["team"]));
-    let specs: Vec<ToolSpec> = all.iter().map(|t| t.spec()).collect();
+    let specs: Vec<Arc<ToolSpec>> = all.iter().map(|t| Arc::new(t.spec())).collect();
     let req = SearchRequest {
         looking_for: "a team's games and trainings".into(),
         goal: "when is the next game".into(),

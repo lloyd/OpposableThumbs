@@ -109,6 +109,7 @@ mod tests {
             source: "script".into(),
             domains: Vec::new(),
             chest: None,
+            keywords: String::new(),
         }
     }
 

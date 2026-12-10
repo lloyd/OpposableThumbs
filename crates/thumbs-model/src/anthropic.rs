@@ -710,6 +710,7 @@ mod tests {
                 source: String::new(),
                 domains: vec![],
                 chest: None,
+                keywords: String::new(),
             }],
         };
         let (b, replayed) = m.body(&req, true);

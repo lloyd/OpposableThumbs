@@ -144,6 +144,7 @@ mod tests {
             source: source.into(),
             domains: domains.iter().map(|d| d.to_string()).collect(),
             chest: None,
+            keywords: String::new(),
         }
     }
 

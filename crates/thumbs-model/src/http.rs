@@ -4,7 +4,7 @@
 use std::collections::BTreeMap;
 use std::time::Duration;
 
-use anyhow::{Context, anyhow, bail};
+use anyhow::{Context, bail};
 use reqwest::header::{CONTENT_TYPE, HeaderMap, HeaderName, HeaderValue, RETRY_AFTER};
 use reqwest::{Client, Response, StatusCode};
 use serde_json::Value;
@@ -201,10 +201,11 @@ pub(crate) async fn read_sse(
 ) -> anyhow::Result<()> {
     let mut parser = SseParser::default();
     loop {
-        let chunk = resp
-            .chunk()
-            .await
-            .map_err(|e| anyhow!("the stream from {url} broke mid-response: {e}"))?;
+        let chunk = resp.chunk().await.map_err(|e| {
+            anyhow::Error::new(thumbs_core::StreamBroke(format!(
+                "the stream from {url} broke mid-response: {e}"
+            )))
+        })?;
         let events = match &chunk {
             Some(c) => parser.push(c),
             None => parser.finish(),

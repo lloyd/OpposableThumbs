@@ -39,6 +39,7 @@ async fn local_model_calls_a_tool() {
             source: "builtin".into(),
             domains: vec![],
             chest: None,
+            keywords: String::new(),
         }],
     };
     let t = Instant::now();
@@ -113,6 +114,7 @@ async fn configured_model_calls_a_tool_and_hits_the_cache() {
         source: "builtin".into(),
         domains: vec![],
         chest: None,
+        keywords: String::new(),
     }];
 
     let t = Instant::now();

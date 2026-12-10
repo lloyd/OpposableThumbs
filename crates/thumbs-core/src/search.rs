@@ -1,7 +1,9 @@
 //! Tool search (rule 10): the `tool_search` and `tool_call` builtins' specs,
 //! the `Searcher` trait and the two searchers core ships, `all` and `lexical`.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
+use std::hash::{Hash, Hasher};
+use std::sync::{Arc, Mutex};
 
 use async_trait::async_trait;
 use serde::Deserialize;
@@ -12,8 +14,10 @@ pub const TOOL_SEARCH: &str = "tool_search";
 pub const TOOL_CALL: &str = "tool_call";
 
 const TOOL_SEARCH_DESC: &str = "Find tools you don't have yet. Say what you're looking for, the goal \
-behind it, and any domains it touches (such as github.com). Found tools come back with their \
-input schemas; call them with tool_call.";
+behind it, and any domains it touches (such as github.com). Search for one kind of tool at a \
+time: a task that needs two different lookups needs two searches, which can go in one turn. \
+If you know the name of the tool or command you want, put it in looking_for. \
+Found tools come back with their input schemas; call them with tool_call.";
 
 const TOOL_CALL_DESC: &str = "Call a tool that tool_search found, by name, with its input as a JSON \
 object matching the schema tool_search returned.";
@@ -24,8 +28,23 @@ pub struct SearchRequest {
     pub looking_for: String,
     #[serde(default)]
     pub goal: String,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "one_or_many")]
     pub domains: Vec<String>,
+}
+
+/// A list, or one string as a list of one: models often send a lone domain
+/// bare, and refusing it costs a model call.
+fn one_or_many<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Vec<String>, D::Error> {
+    #[derive(Deserialize)]
+    #[serde(untagged)]
+    enum Domains {
+        One(String),
+        Many(Vec<String>),
+    }
+    Ok(match Domains::deserialize(d)? {
+        Domains::One(s) => vec![s],
+        Domains::Many(v) => v,
+    })
 }
 
 #[derive(Clone, Debug, Default)]
@@ -41,7 +60,7 @@ pub struct SearchResult {
 #[async_trait]
 pub trait Searcher: Send + Sync {
     fn name(&self) -> String;
-    async fn search(&self, req: &SearchRequest, candidates: &[ToolSpec]) -> SearchResult;
+    async fn search(&self, req: &SearchRequest, candidates: &[Arc<ToolSpec>]) -> SearchResult;
 }
 
 /// Returns every candidate.  The far end of rule 10's range.
@@ -52,7 +71,7 @@ impl Searcher for AllSearcher {
     fn name(&self) -> String {
         "all".into()
     }
-    async fn search(&self, _req: &SearchRequest, candidates: &[ToolSpec]) -> SearchResult {
+    async fn search(&self, _req: &SearchRequest, candidates: &[Arc<ToolSpec>]) -> SearchResult {
         SearchResult {
             found: candidates.iter().map(|t| t.name.clone()).collect(),
             note: None,
@@ -60,23 +79,183 @@ impl Searcher for AllSearcher {
     }
 }
 
-/// BM25 over each tool's name, description and domains, top 8.
+/// BM25 over each tool's name, description and domains, top 6, with k1 2
+/// and b 1: on 157 real searches over 31,161 tools, labeled by hand, a right
+/// tool made the top 8 76% of the time, against 73% at 1.2 and 0.75.
+/// Adding input names helped on generated requests and hurt on real ones
+/// (54%), so it doesn't (`thumbs search`).
 pub struct LexicalSearcher;
 
-const TOP_K: usize = 8;
+/// Six, not eight: on 415 real searches the top 6 held a right tool 80% of
+/// the time against 81% for the top 8, and sessions passed as many tasks with
+/// 3-6% fewer tokens in.  Five made a weak model search again.
+const TOP_K: usize = 6;
+
+/// How many tools a search that names them puts first.
+const NAMED_FIRST: usize = 3;
+
+/// BM25's settings for tool text: k1 2 and b 1 put a right tool in the top
+/// 8 for 76% of 157 real searches, against 73% at the usual 1.2 and 0.75.
+pub const K1: f64 = 2.0;
+pub const B: f64 = 1.0;
+
+/// The last index built and the candidates it was built from, since
+/// building one over tens of thousands of tools costs more than a search.
+static INDEX: Mutex<Option<(u64, Arc<Lexical>)>> = Mutex::new(None);
+
+/// The text a tool is found by.
+pub fn search_text(t: &ToolSpec) -> String {
+    format!("{} {} {}", t.name, t.description, t.domains.join(" "))
+}
+
+/// What the lexical searcher ranks with: BM25 over each tool's text, and
+/// when tools carry keywords, BM25 over text and keywords too, the two
+/// fused by reciprocal rank.  Keywords alone pull in tools a request words
+/// differently but push down the exact match; fused, on 415 real searches
+/// over 31,161 tools, a right tool came first 50% of the time (49% without
+/// keywords) and made the top 3 70% of the time (59%).
+///
+/// Each index also ranks `looking_for` alone, and all four lists are fused:
+/// what the tool should do then counts for more than the goal and domains
+/// around it, whose words would otherwise outvote it.  On 3,292 real
+/// searches a right tool made the top 3 78% of the time, against 75%
+/// (72% against 69% without keywords), and on searches from tasks added
+/// after it was chosen it was even at the depths a search shows.
+///
+/// Tools with the same description are one tool under several names (a
+/// program keeps its old commands working), so a search shows only the first
+/// that ranks and spends no more of its 6 on the others.
+///
+/// A search whose `looking_for` names a tool, every word of its name but the
+/// first (`pulls list` for `github_pulls_list`), gets it first, up to three of
+/// them, since agents name the commands they know.  On 3,292 real searches that put a
+/// right tool in the top 3 75% of the time, against 72%.  Those whose name
+/// is written out word for word go ahead of those whose words are scattered
+/// through the request ("groups I am a member of" names `members list` too):
+/// on searches from tasks nothing was tuned on, the top 3 went from 67% to 74%.
+pub struct Lexical {
+    plain: Bm25,
+    with_keywords: Option<Bm25>,
+    /// Each tool's first tool with the same description.
+    same: Vec<u32>,
+    /// Each tool's name words but the first, when there are two or more.
+    names: Vec<Vec<String>>,
+}
+
+impl Lexical {
+    pub fn new(tools: &[Arc<ToolSpec>], k1: f64, b: f64) -> Lexical {
+        let bm25 = |docs: Vec<String>| {
+            let mut idx = Bm25::new(&docs);
+            (idx.k1, idx.b) = (k1, b);
+            idx
+        };
+        let plain = bm25(tools.iter().map(|t| search_text(t)).collect());
+        let with_keywords = tools.iter().any(|t| !t.keywords.is_empty()).then(|| {
+            bm25(
+                tools
+                    .iter()
+                    .map(|t| format!("{} {}", search_text(t), t.keywords))
+                    .collect(),
+            )
+        });
+        let mut first: HashMap<&str, u32> = HashMap::new();
+        let same = tools
+            .iter()
+            .enumerate()
+            .map(|(i, t)| match t.description.as_str() {
+                "" => i as u32,
+                d => *first.entry(d).or_insert(i as u32),
+            })
+            .collect();
+        let names = tools
+            .iter()
+            .map(|t| tokens(&t.name).into_iter().skip(1).collect::<Vec<_>>())
+            .map(|n| if n.len() >= 2 { n } else { vec![] })
+            .collect();
+        Lexical {
+            plain,
+            with_keywords,
+            same,
+            names,
+        }
+    }
+
+    /// Indices of the tools that match `query`, best first, the first few
+    /// that `naming` names ahead of the rest.
+    pub fn rank(&self, query: &str, naming: &str) -> Vec<usize> {
+        let said = tokens(naming);
+        let words: HashSet<&str> = said.iter().map(String::as_str).collect();
+        let mut ranked = self.ranked(query, naming);
+        let mut named: Vec<usize> = ranked
+            .iter()
+            .copied()
+            .filter(|&i| {
+                let n = &self.names[i];
+                !n.is_empty() && n.iter().all(|w| words.contains(w.as_str()))
+            })
+            .collect();
+        // A name written out word for word beats one whose words are scattered.
+        named.sort_by_key(|&i| {
+            !said
+                .windows(self.names[i].len())
+                .any(|w| w == self.names[i])
+        });
+        named.truncate(NAMED_FIRST);
+        ranked.retain(|i| !named.contains(i));
+        ranked.splice(0..0, named);
+        let mut shown = HashSet::new();
+        ranked
+            .into_iter()
+            .filter(|&i| shown.insert(self.same[i]))
+            .collect()
+    }
+
+    /// Each index ranks the whole query and `naming` alone, and the lists
+    /// are fused, so what the tool should do counts for more than the task
+    /// around it without the task's words going unheard.
+    fn ranked(&self, query: &str, naming: &str) -> Vec<usize> {
+        let mut lists = vec![self.plain.rank(query), self.plain.rank(naming)];
+        if let Some(kw) = &self.with_keywords {
+            lists.extend([kw.rank(query), kw.rank(naming)]);
+        }
+        let mut score: HashMap<usize, f64> = HashMap::new();
+        for ranked in lists {
+            for (r, i) in ranked.into_iter().enumerate() {
+                *score.entry(i).or_default() += 1.0 / (r as f64 + 1.0);
+            }
+        }
+        let mut fused: Vec<(usize, f64)> = score.into_iter().collect();
+        fused.sort_by(|a, b| b.1.total_cmp(&a.1).then(a.0.cmp(&b.0)));
+        fused.into_iter().map(|(i, _)| i).collect()
+    }
+}
+
+fn index(candidates: &[Arc<ToolSpec>]) -> Arc<Lexical> {
+    let mut h = std::collections::hash_map::DefaultHasher::new();
+    for t in candidates {
+        (&t.name, t.version).hash(&mut h);
+    }
+    let key = h.finish();
+    let mut cache = INDEX.lock().unwrap();
+    if let Some((k, idx)) = cache.as_ref()
+        && *k == key
+    {
+        return idx.clone();
+    }
+    let idx = Arc::new(Lexical::new(candidates, K1, B));
+    *cache = Some((key, idx.clone()));
+    idx
+}
 
 #[async_trait]
 impl Searcher for LexicalSearcher {
     fn name(&self) -> String {
         "lexical".into()
     }
-    async fn search(&self, req: &SearchRequest, candidates: &[ToolSpec]) -> SearchResult {
+    async fn search(&self, req: &SearchRequest, candidates: &[Arc<ToolSpec>]) -> SearchResult {
         let query = format!("{} {} {}", req.looking_for, req.goal, req.domains.join(" "));
-        let docs: Vec<String> = candidates
-            .iter()
-            .map(|t| format!("{} {} {}", t.name, t.description, t.domains.join(" ")))
-            .collect();
-        let found: Vec<String> = bm25(&query, &docs)
+        let found: Vec<String> = index(candidates)
+            .rank(&query, &req.looking_for)
             .into_iter()
             .take(TOP_K)
             .map(|i| candidates[i].name.clone())
@@ -90,7 +269,8 @@ impl Searcher for LexicalSearcher {
 
 /// Words, with camelCase split (`listAccounts` is list and accounts), so a
 /// name matches the words of a query.  Folding plurals as well helped on 286
-/// tools and hurt on 54,667, so it doesn't.
+/// tools and hurt on 54,667, and on 415 real searches over 31,161 tools it
+/// took the top 8 from 81% to 73%, so it doesn't.
 fn tokens(s: &str) -> Vec<String> {
     let mut out = Vec::new();
     for w in s
@@ -113,43 +293,87 @@ fn tokens(s: &str) -> Vec<String> {
 
 /// Indices of `docs` with a positive score for `query`, best first.
 pub fn bm25(query: &str, docs: &[String]) -> Vec<usize> {
-    const K1: f64 = 1.2;
-    const B: f64 = 0.75;
-    let docs: Vec<Vec<String>> = docs.iter().map(|d| tokens(d)).collect();
-    let n = docs.len() as f64;
-    let avg = docs.iter().map(Vec::len).sum::<usize>() as f64 / n.max(1.0);
-    let mut df: HashMap<&str, f64> = HashMap::new();
-    for d in &docs {
-        let mut seen: Vec<&str> = d.iter().map(String::as_str).collect();
-        seen.sort_unstable();
-        seen.dedup();
-        for t in seen {
-            *df.entry(t).or_default() += 1.0;
+    Bm25::new(docs).rank(query)
+}
+
+/// A BM25 index over documents, built once and ranked against many queries,
+/// since tokenizing tens of thousands of tools costs more than a search.  It
+/// is inverted, each term listing the documents it's in, so a query only
+/// touches the documents that share a word with it.
+pub struct Bm25 {
+    /// Term-frequency saturation and length normalization, 1.2 and 0.75
+    /// unless a bench sets them.
+    pub k1: f64,
+    pub b: f64,
+    terms: HashMap<String, u32>,
+    /// Each term's documents, with how often it's in each.
+    postings: Vec<Vec<(u32, u32)>>,
+    lens: Vec<f32>,
+    avg: f64,
+}
+
+impl Bm25 {
+    pub fn new(docs: &[String]) -> Bm25 {
+        let mut terms: HashMap<String, u32> = HashMap::new();
+        let mut postings: Vec<Vec<(u32, u32)>> = Vec::new();
+        let mut lens = Vec::with_capacity(docs.len());
+        for (i, d) in docs.iter().enumerate() {
+            let words = tokens(d);
+            lens.push(words.len() as f32);
+            let mut tf: HashMap<String, u32> = HashMap::new();
+            for w in words {
+                *tf.entry(w).or_default() += 1;
+            }
+            for (t, n) in tf {
+                let next = terms.len() as u32;
+                let id = *terms.entry(t).or_insert(next);
+                if id as usize == postings.len() {
+                    postings.push(Vec::new());
+                }
+                postings[id as usize].push((i as u32, n));
+            }
+        }
+        let avg = lens.iter().map(|&l| l as f64).sum::<f64>() / (docs.len() as f64).max(1.0);
+        Bm25 {
+            k1: 1.2,
+            b: 0.75,
+            terms,
+            postings,
+            lens,
+            avg,
         }
     }
-    let mut q = tokens(query);
-    q.sort_unstable();
-    q.dedup();
-    let mut scored: Vec<(usize, f64)> = docs
-        .iter()
-        .enumerate()
-        .map(|(i, d)| {
-            let len = d.len() as f64;
-            let score = q
-                .iter()
-                .filter_map(|t| {
-                    let tf = d.iter().filter(|w| *w == t).count() as f64;
-                    let df = *df.get(t.as_str())?;
-                    let idf = ((n - df + 0.5) / (df + 0.5) + 1.0).ln();
-                    Some(idf * tf * (K1 + 1.0) / (tf + K1 * (1.0 - B + B * len / avg.max(1.0))))
-                })
-                .sum::<f64>();
-            (i, score)
-        })
-        .filter(|(_, s)| *s > 0.0)
-        .collect();
-    scored.sort_by(|a, b| b.1.total_cmp(&a.1).then(a.0.cmp(&b.0)));
-    scored.into_iter().map(|(i, _)| i).collect()
+
+    /// Indices of the documents with a positive score, best first.
+    pub fn rank(&self, query: &str) -> Vec<usize> {
+        let (k1, b) = (self.k1, self.b);
+        let n = self.lens.len() as f64;
+        let mut q = tokens(query);
+        q.sort_unstable();
+        q.dedup();
+        let mut scores: HashMap<u32, f64> = HashMap::new();
+        for t in &q {
+            let Some(&id) = self.terms.get(t) else {
+                continue;
+            };
+            let docs = &self.postings[id as usize];
+            let df = docs.len() as f64;
+            let idf = ((n - df + 0.5) / (df + 0.5) + 1.0).ln();
+            for &(d, tf) in docs {
+                let len = self.lens[d as usize] as f64;
+                let tf = tf as f64;
+                let norm = k1 * (1.0 - b + b * len / self.avg.max(1.0));
+                *scores.entry(d).or_default() += idf * tf * (k1 + 1.0) / (tf + norm);
+            }
+        }
+        let mut scored: Vec<(usize, f64)> = scores
+            .into_iter()
+            .filter(|(_, s)| *s > 0.0)
+            .map(|(d, s)| (d as usize, s))
+            .collect();
+        scored.sort_by(|a, b| b.1.total_cmp(&a.1).then(a.0.cmp(&b.0)));
+        scored.into_iter().map(|(i, _)| i).collect()
+    }
 }
 
 pub fn tool_search_spec() -> ToolSpec {
@@ -159,7 +383,7 @@ pub fn tool_search_spec() -> ToolSpec {
         input_schema: json!({
             "type": "object",
             "properties": {
-                "looking_for": {"type": "string", "description": "What the tool should do"},
+                "looking_for": {"type": "string", "description": "The one thing the tool should do"},
                 "goal": {"type": "string", "description": "Why you need it: the task behind the search"},
                 "domains": {"type": "array", "items": {"type": "string"},
                             "description": "Services or sites it touches, such as github.com"}
@@ -170,6 +394,7 @@ pub fn tool_search_spec() -> ToolSpec {
         source: "builtin".into(),
         domains: vec![],
         chest: None,
+        keywords: String::new(),
     }
 }
 
@@ -189,6 +414,7 @@ pub fn tool_call_spec() -> ToolSpec {
         source: "builtin".into(),
         domains: vec![],
         chest: None,
+        keywords: String::new(),
     }
 }
 
@@ -198,10 +424,13 @@ pub fn is_builtin(name: &str) -> bool {
 
 /// The text a search hands the model.  Inline loading carries each schema,
 /// because the schema never enters the tool list (rule 11).
-pub fn render(found: &[ToolSpec], note: Option<&str>, inline: bool) -> String {
+/// A search's answer.  The first `schemas` tools carry their input schema
+/// and are called with `tool_call`; with none, the tools joined the tool
+/// list (`loading = "list"`).
+pub fn render(found: &[ToolSpec], note: Option<&str>, schemas: usize) -> String {
     let mut out = if found.is_empty() {
         "Found no tools.".to_string()
-    } else if inline {
+    } else if schemas > 0 {
         format!(
             "Found {} tool(s). Call one with tool_call {{\"name\": \"<name>\", \"input\": {{...}}}}.",
             found.len()
@@ -212,14 +441,19 @@ pub fn render(found: &[ToolSpec], note: Option<&str>, inline: bool) -> String {
             found.len()
         )
     };
-    for t in found {
+    for (i, t) in found.iter().enumerate() {
         out.push_str(&format!("\n\n## {}\n{}", t.name, t.description));
         if !t.domains.is_empty() {
             out.push_str(&format!("\ndomains: {}", t.domains.join(", ")));
         }
-        if inline {
+        if i < schemas {
             out.push_str(&format!("\ninput schema: {}", t.input_schema));
         }
+    }
+    if schemas > 0 && found.len() > schemas {
+        out.push_str(&format!(
+            "\n\nOnly the first {schemas} show their input schema; search for another's exact name to see its own."
+        ));
     }
     if let Some(n) = note {
         out.push_str(&format!("\n\n{n}"));
@@ -240,7 +474,17 @@ mod tests {
             source: "builtin".into(),
             domains: vec![],
             chest: None,
+            keywords: String::new(),
         }
+    }
+
+    #[test]
+    fn a_lone_domain_is_a_list_of_one() {
+        let r: SearchRequest =
+            serde_json::from_value(json!({"looking_for": "x", "domains": "github.com"})).unwrap();
+        assert_eq!(r.domains, ["github.com"]);
+        let r: SearchRequest = serde_json::from_value(json!({"looking_for": "x"})).unwrap();
+        assert!(r.domains.is_empty());
     }
 
     #[tokio::test]
@@ -252,7 +496,10 @@ mod tests {
                 "List recent rides with distance and elevation",
             ),
             spec("bash", "Run a shell command"),
-        ];
+        ]
+        .into_iter()
+        .map(Arc::new)
+        .collect::<Vec<_>>();
         let req = SearchRequest {
             looking_for: "recent rides with elevation".into(),
             goal: "summarize training".into(),
@@ -273,6 +520,106 @@ mod tests {
     }
 
     #[test]
+    fn a_search_that_names_a_tool_gets_it_first() {
+        let tools: Vec<Arc<ToolSpec>> = [
+            spec("hub_members_list", "List members of a group, with roles"),
+            spec("hub_group_list", "Groups"),
+            spec("rides", "List rides"),
+        ]
+        .into_iter()
+        .map(Arc::new)
+        .collect();
+        let idx = Lexical::new(&tools, K1, B);
+        assert_eq!(idx.rank("list members of my group", "")[0], 0);
+        let q = "hub.group list of my groups, members";
+        assert_eq!(idx.rank(q, q)[0], 1);
+        assert_eq!(
+            idx.rank(q, "members list")[0],
+            0,
+            "what looking_for names, not the rest of the query"
+        );
+        assert_eq!(
+            idx.rank("rides list", "rides list")[0],
+            2,
+            "a one-word name is never named"
+        );
+    }
+
+    #[test]
+    fn a_name_written_out_beats_one_whose_words_are_scattered() {
+        let tools: Vec<Arc<ToolSpec>> = [
+            spec(
+                "hub_member_list",
+                "List my groups' members, a member at a time",
+            ),
+            spec(
+                "hub_group_member_list",
+                "List a group's members: am I a member of my groups",
+            ),
+            spec("hub_group_member", "Is a member in my groups"),
+            spec("hub_group_list", "Groups"),
+        ]
+        .into_iter()
+        .map(Arc::new)
+        .collect();
+        let idx = Lexical::new(&tools, K1, B);
+        let ask = "hub.group list my groups (groups I am a member of)";
+        assert_eq!(
+            idx.ranked(ask, ask).iter().position(|&i| i == 3),
+            Some(3),
+            "on words alone it comes last, behind three tools the request also names"
+        );
+        assert_eq!(idx.rank(ask, ask)[0], 3);
+    }
+
+    #[test]
+    fn what_the_tool_should_do_outweighs_the_task_around_it() {
+        let tools: Vec<Arc<ToolSpec>> = [
+            spec(
+                "chat_post",
+                "Post a chat message to a team channel about deploys",
+            ),
+            spec("pulls_list", "List open pull requests"),
+        ]
+        .into_iter()
+        .map(Arc::new)
+        .collect();
+        let idx = Lexical::new(&tools, K1, B);
+        let (looking_for, goal) = (
+            "list open pull requests",
+            "post a chat message to the team about deploys",
+        );
+        let query = format!("{looking_for} {goal}");
+        assert_eq!(
+            idx.plain.rank(&query)[0],
+            0,
+            "the task's words alone pick the chat tool"
+        );
+        assert_eq!(idx.rank(&query, looking_for)[0], 1);
+    }
+
+    #[test]
+    fn one_tool_under_several_names_is_shown_once() {
+        let tools: Vec<Arc<ToolSpec>> = [
+            spec("rides_get", "List recent rides with distance"),
+            spec("rides_view", "List recent rides with distance"),
+            spec("runs", "List recent runs"),
+            spec("a", ""),
+            spec("b", ""),
+        ]
+        .into_iter()
+        .map(Arc::new)
+        .collect();
+        let idx = Lexical::new(&tools, K1, B);
+        assert_eq!(idx.rank("recent rides view", ""), [1, 2]);
+        assert_eq!(
+            idx.rank("a b", ""),
+            [3, 4],
+            "no description is no one's twin"
+        );
+    }
+
+    #[test]
     fn camel_case_names_match_a_query_words() {
         assert_eq!(
             tokens("crm__listOpportunities"),
@@ -288,8 +635,21 @@ mod tests {
 
     #[test]
     fn render_inline_has_schema() {
-        let s = render(&[spec("x", "does x")], None, true);
+        let s = render(&[spec("x", "does x")], None, usize::MAX);
         assert!(s.contains("tool_call") && s.contains("input schema"));
-        assert!(!render(&[spec("x", "does x")], None, false).contains("input schema"));
+        assert!(!render(&[spec("x", "does x")], None, 0).contains("input schema"));
+    }
+
+    #[test]
+    fn only_the_first_few_carry_a_schema() {
+        let found = [
+            spec("a", "does a"),
+            spec("b", "does b"),
+            spec("c", "does c"),
+        ];
+        let s = render(&found, None, 1);
+        assert_eq!(s.matches("\ninput schema: ").count(), 1);
+        assert!(s.contains("## b\ndoes b") && s.contains("search for another's exact name"));
+        assert!(!render(&found, None, 3).contains("exact name"));
     }
 }
