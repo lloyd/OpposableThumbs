@@ -45,6 +45,21 @@ pub(crate) fn hover_id() -> egui::Id {
 impl App {
     pub(super) fn sessions_view(&mut self, ui: &mut egui::Ui) {
         let full = ui.available_rect_before_wrap();
+        if full.width() - 248.0 < super::DETAIL_MIN {
+            let pane = full.shrink2(egui::vec2(20.0, 16.0));
+            ui.scope_builder(egui::UiBuilder::new().max_rect(pane), |ui| {
+                if self.pane_detail {
+                    if super::back_link(ui, "All sessions") {
+                        self.pane_detail = false;
+                    }
+                    self.session_detail(ui);
+                } else {
+                    self.session_list(ui);
+                }
+            });
+            ui.allocate_rect(full, Sense::hover());
+            return;
+        }
         let list = egui::Rect::from_min_size(full.min, egui::vec2(248.0, full.height()));
         ui.painter()
             .rect_filled(list, CornerRadius::ZERO, PARCHMENT);
@@ -82,6 +97,9 @@ impl App {
             MUTED,
         );
         let mut picked = None;
+        let mut clicked = false;
+        let mut goal_picked: Option<(String, (usize, usize))> = None;
+        let now = now_ms();
         let today = day_of(now_ms(), self.chat.offset);
         ScrollArea::vertical()
             .id_salt("session_list")
@@ -102,17 +120,56 @@ impl App {
                             last_heading = Some(heading.to_string());
                         }
                     }
+                    // A session the node named goals for lists each goal,
+                    // newest first: what was wanted, when, and what it took.
+                    if !s.work.goals.is_empty() {
+                        let goals = &s.work.goals;
+                        for (i, g) in goals.iter().enumerate().rev() {
+                            let a = g.first_turn as usize;
+                            let b = goals
+                                .get(i + 1)
+                                .map_or(usize::MAX, |n| n.first_turn as usize);
+                            let on = s.id == self.chat.session && self.goal_pick == Some((a, b));
+                            let ago = crate::timeline::epoch_ms(&g.at)
+                                .map(|t| ago(now - t))
+                                .unwrap_or_default();
+                            let sub = format!(
+                                "{ago} · {} · {}",
+                                plural(g.turns as usize, "turn"),
+                                clock_len(g.ms)
+                            );
+                            if session_row(ui, s, Some(&g.title), &sub, on) {
+                                goal_picked = Some((s.id.clone(), (a, b)));
+                            }
+                        }
+                        continue;
+                    }
                     let on = s.id == self.chat.session;
                     let sub = self.session_sub(s, on);
-                    if session_row(ui, s, &sub, on) && !on {
-                        picked = Some(s.id.clone());
+                    if session_row(ui, s, None, &sub, on) {
+                        clicked = true;
+                        if !on {
+                            picked = Some(s.id.clone());
+                        }
                     }
                 }
             });
+        if clicked {
+            self.pane_detail = true;
+        }
         if let Some(id) = picked {
             self.chat.reset(&id);
             self.conn.switch(id);
             self.turn_pick = None;
+        }
+        if let Some((id, goal)) = goal_picked {
+            if id != self.chat.session {
+                self.chat.reset(&id);
+                self.conn.switch(id.clone());
+            }
+            self.turn_pick = None;
+            self.goal_pick = Some(goal);
+            self.pane_detail = true;
         }
     }
 
@@ -195,7 +252,13 @@ impl App {
         let tl = &self.chat.timeline;
         let turns = tl.turns();
         let turn = self.turn_pick.filter(|t| *t < turns);
-        let r = tl.rollup(turn);
+        // A picked turn wins; else the goal picked from the list; else all.
+        let goal = self.goal_pick.filter(|_| turn.is_none());
+        let scope = match goal {
+            Some((a, b)) => crate::timeline::Scope::Turns(a, b),
+            None => turn.into(),
+        };
+        let r = tl.rollup(scope);
         let agents = tl
             .spans
             .iter()
@@ -218,7 +281,12 @@ impl App {
                 // Header: what it is on the left, the turns on the right.
                 ui.horizontal(|ui| {
                     ui.spacing_mut().item_spacing = egui::vec2(4.0, 2.0);
-                    let right_w = turn_buttons_width(ui, &turn_ms);
+                    // The goal's turns, or every turn; as buttons when they
+                    // fit beside the title, else one menu.
+                    let (lo, hi) = goal.map_or((0, turns), |(a, b)| (a.min(turns), b.min(turns)));
+                    let full_w = turn_buttons_width(ui, &turn_ms[lo..hi]);
+                    let fits = full_w + 420.0 <= ui.available_width();
+                    let right_w = if fits { full_w } else { 190.0 };
                     let left_w = (ui.available_width() - right_w - 16.0).max(200.0);
                     ui.allocate_ui_with_layout(
                         egui::vec2(left_w, 52.0),
@@ -229,7 +297,13 @@ impl App {
                             } else {
                                 format!("Where {} went", spoken_len(r.wall_ms))
                             };
-                            ui.label(RichText::new(title).font(serif(ui, 26.0)).color(TEXT));
+                            // One line: a wrapped title climbs out of the header.
+                            ui.add(
+                                egui::Label::new(
+                                    RichText::new(title).font(serif(ui, 26.0)).color(TEXT),
+                                )
+                                .truncate(),
+                            );
                             ui.horizontal(|ui| {
                                 ui.spacing_mut().item_spacing.x = 0.0;
                                 ui.label(
@@ -256,17 +330,42 @@ impl App {
                         egui::vec2(ui.available_width(), 52.0),
                         egui::Layout::right_to_left(egui::Align::Max),
                         |ui| {
-                            for t in (0..turns).rev() {
-                                let label = match turn_ms[t] {
-                                    Some(ms) => format!("Turn {} · {}", t + 1, seconds(ms)),
-                                    None => format!("Turn {} · running", t + 1),
-                                };
-                                if turn_button(ui, &label, turn == Some(t)) {
-                                    pick = Some(Some(t));
+                            let label = |t: usize| match turn_ms[t] {
+                                Some(ms) => format!("Turn {} · {}", t + 1, seconds(ms)),
+                                None => format!("Turn {} · running", t + 1),
+                            };
+                            let whole = if goal.is_some() {
+                                "Whole goal"
+                            } else {
+                                "Whole session"
+                            };
+                            if fits {
+                                for t in (lo..hi).rev() {
+                                    if turn_button(ui, &label(t), turn == Some(t)) {
+                                        pick = Some(Some(t));
+                                    }
                                 }
-                            }
-                            if turn_button(ui, "Whole session", turn.is_none()) {
-                                pick = Some(None);
+                                if turn_button(ui, whole, turn.is_none()) {
+                                    pick = Some(None);
+                                }
+                            } else {
+                                let shown = turn.map_or(whole.to_string(), label);
+                                egui::ComboBox::from_id_salt("turn_pick")
+                                    .selected_text(shown)
+                                    .width(180.0)
+                                    .show_ui(ui, |ui| {
+                                        if ui.selectable_label(turn.is_none(), whole).clicked() {
+                                            pick = Some(None);
+                                        }
+                                        for t in (lo..hi).rev() {
+                                            if ui
+                                                .selectable_label(turn == Some(t), label(t))
+                                                .clicked()
+                                            {
+                                                pick = Some(Some(t));
+                                            }
+                                        }
+                                    });
                             }
                         },
                     );
@@ -301,10 +400,19 @@ impl App {
                 tile_row(ui, &tiles);
 
                 // The waterfall.
-                let spans = tl.of_turn(turn);
-                let heading = match turn {
-                    Some(t) => (format!("Turn {} waterfall", t + 1), self.question(t)),
-                    None => ("Session waterfall".to_string(), None),
+                let spans = tl.of_turn(scope);
+                let goal_title = goal.and_then(|(a, _)| {
+                    self.chat
+                        .goals
+                        .iter()
+                        .rev()
+                        .find(|g| g.turn <= a)
+                        .map(|g| g.title.clone())
+                });
+                let heading = match (turn, goal) {
+                    (Some(t), _) => (format!("Turn {} waterfall", t + 1), self.question(t)),
+                    (None, Some(_)) => ("Goal waterfall".to_string(), goal_title),
+                    (None, None) => ("Session waterfall".to_string(), None),
                 };
                 card(
                     ui,
@@ -331,7 +439,7 @@ impl App {
                 );
 
                 // Each tool, added up.
-                let stats = tl.tool_stats(turn);
+                let stats = tl.tool_stats(scope);
                 if !stats.is_empty() {
                     let scope = match turn {
                         Some(t) => format!("Tool · turn {}", t + 1),
@@ -350,7 +458,24 @@ impl App {
 
 /// One session in the list: its name in mono and the line under it, the
 /// open one on a white card, a helper hung off its parent with an elbow.
-fn session_row(ui: &mut egui::Ui, s: &SessionInfo, sub: &str, on: bool) -> bool {
+/// "14m ago" for a span of milliseconds.
+fn ago(ms: i64) -> String {
+    let m = ms.max(0) / 60_000;
+    match m {
+        0 => "just now".into(),
+        1..=59 => format!("{m}m ago"),
+        60..=1439 => format!("{}h ago", m / 60),
+        _ => format!("{}d ago", m / 1440),
+    }
+}
+
+fn session_row(
+    ui: &mut egui::Ui,
+    s: &SessionInfo,
+    title: Option<&str>,
+    sub: &str,
+    on: bool,
+) -> bool {
     let w = ui.available_width();
     let (r, resp) = ui.allocate_exact_size(egui::vec2(w, 49.0), Sense::click());
     let p = ui.painter();
@@ -386,13 +511,20 @@ fn session_row(ui: &mut egui::Ui, s: &SessionInfo, sub: &str, on: bool) -> bool 
         );
         p.add(curve);
     }
-    let name = s.name.clone().unwrap_or_else(|| s.id.clone());
-    let name = fit(ui, &name, &FontId::monospace(12.0), r.right() - 10.0 - x);
+    // A goal reads as words; a session without one by its id.
+    let (name, font) = match title {
+        Some(t) => (t.to_string(), FontId::proportional(13.5)),
+        None => (
+            s.name.clone().unwrap_or_else(|| s.id.clone()),
+            FontId::monospace(12.0),
+        ),
+    };
+    let name = fit(ui, &name, &font, r.right() - 10.0 - x);
     p.text(
         egui::pos2(x, r.top() + 7.0),
         Align2::LEFT_TOP,
         name,
-        FontId::monospace(12.0),
+        font,
         TEXT,
     );
     let sub = fit(ui, sub, &FontId::proportional(12.0), r.right() - 10.0 - x);
@@ -601,7 +733,7 @@ fn row_label(s: &Span) -> String {
 /// Spans as bars on one axis: in seconds from the turn's start when one
 /// turn is shown, from the session's first event otherwise.  The span
 /// under the pointer gets its row lit and a card with what it did.
-fn waterfall(
+pub(super) fn waterfall(
     ui: &mut egui::Ui,
     spans: &[&Span],
     last: i64,
@@ -760,9 +892,12 @@ fn waterfall(
         .filter(|i| *i < rows.len());
     let on_card = pointer.zip(hover.card).is_some_and(|(p, c)| c.contains(p));
     let forced = hover.pin;
-    if on_row.is_some() {
+    // On its way to the card the pointer crosses other rows; the card
+    // holds until the pointer leaves it, or it could never be reached.
+    if on_card || forced {
+    } else if on_row.is_some() {
         hover.row = on_row;
-    } else if !on_card && !forced {
+    } else {
         hover.row = None;
     }
     let hovered = hover.row.filter(|i| *i < rows.len());
@@ -999,7 +1134,7 @@ fn span_card(
                         other => (other, false),
                     };
                     let v = if mono {
-                        super::one_line(v, 40)
+                        super::one_line(v, 120)
                     } else {
                         v.clone()
                     };
@@ -1008,6 +1143,18 @@ fn span_card(
                 ui.vertical(|ui| {
                     ui.spacing_mut().item_spacing.y = 3.0;
                     for (k, v, mono) in facts {
+                        // A long value, like a tool's input, gets its own
+                        // lines under its name rather than running over it.
+                        if mono && v.chars().count() > 28 {
+                            ui.label(RichText::new(k).size(12.0).color(FAINT));
+                            ui.add(
+                                egui::Label::new(
+                                    RichText::new(v).font(FontId::monospace(11.0)).color(BONE),
+                                )
+                                .wrap(),
+                            );
+                            continue;
+                        }
                         ui.horizontal(|ui| {
                             ui.label(RichText::new(k).size(12.0).color(FAINT));
                             ui.with_layout(
@@ -1050,7 +1197,13 @@ fn span_card(
                     ui.horizontal(|ui| {
                         ui.spacing_mut().item_spacing.x = 8.0;
                         for (n, (label, text)) in actions.into_iter().enumerate() {
-                            if pill_button(ui, label, n == 0) {
+                            let shown = if copied_lately(ui.ctx(), label) {
+                                "Copied ✓"
+                            } else {
+                                label
+                            };
+                            if pill_button(ui, shown, n == 0) {
+                                mark_copied(ui.ctx(), label);
                                 copy = Some(text);
                             }
                         }
@@ -1125,10 +1278,29 @@ fn status_pill(s: &Span) -> (String, Color32) {
 }
 
 /// A pill on the dark card: copper for the first, outlined for the rest.
+/// Says a copy happened, for a moment, where it was asked for.
+pub(crate) fn mark_copied(ctx: &egui::Context, what: &str) {
+    let now = ctx.input(|i| i.time);
+    ctx.data_mut(|d| d.insert_temp(egui::Id::new(("copied", what)), now));
+}
+
+pub(crate) fn copied_lately(ctx: &egui::Context, what: &str) -> bool {
+    let at: Option<f64> = ctx.data(|d| d.get_temp(egui::Id::new(("copied", what))));
+    let now = ctx.input(|i| i.time);
+    match at {
+        Some(t) if now - t < 1.5 => {
+            ctx.request_repaint_after(std::time::Duration::from_millis(100));
+            true
+        }
+        _ => false,
+    }
+}
+
 fn pill_button(ui: &mut egui::Ui, label: &str, first: bool) -> bool {
     let font = FontId::proportional(12.0);
     let w = text_w(ui, label, &font) + 24.0;
     let (r, resp) = ui.allocate_exact_size(egui::vec2(w, 30.0), Sense::click());
+    resp.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Button, true, label));
     let p = ui.painter();
     if first {
         let fill = if resp.hovered() {

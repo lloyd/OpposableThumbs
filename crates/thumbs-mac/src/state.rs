@@ -69,6 +69,21 @@ pub enum Item {
     },
 }
 
+/// A site's icon as the node fetched it, to decode where it's drawn.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Icon {
+    pub mime: String,
+    pub bytes: Vec<u8>,
+}
+
+/// A goal the node named: from which turn, and whether that turn began it.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Goal {
+    pub turn: usize,
+    pub title: String,
+    pub new: bool,
+}
+
 #[derive(Clone, Debug, PartialEq)]
 pub struct ToolRow {
     pub call_id: String,
@@ -113,12 +128,18 @@ pub struct Chat {
     pub tools: Vec<ToolSpec>,
     /// What tools run, by name, as the node last sent it: (language, text).
     pub sources: std::collections::BTreeMap<String, (String, Option<String>)>,
+    /// Sites' icons by host, as the node sent them; none for a site without.
+    pub icons: std::collections::BTreeMap<String, Option<Icon>>,
     /// Each tool's calls in every session's trace, as the node last sent them.
     pub runs: std::collections::BTreeMap<String, Vec<thumbs_proto::ToolRun>>,
     /// The node's model accounts, once it has said.
     pub accounts: Option<thumbs_proto::Accounts>,
     /// This session's events as timed spans, for waterfalls and roll-ups.
     pub timeline: Timeline,
+    /// The goals its turns worked toward, as the node named them.
+    pub goals: Vec<Goal>,
+    /// Where this session runs and how, so a new chat can start the same way.
+    pub opened: Option<(String, serde_json::Value)>,
 }
 
 /// What the sheet for a `secret.asked` shows.
@@ -169,6 +190,7 @@ impl Chat {
         let offset = self.offset;
         let tools = std::mem::take(&mut self.tools);
         let sources = std::mem::take(&mut self.sources);
+        let icons = std::mem::take(&mut self.icons);
         let accounts = self.accounts.take();
         *self = Chat {
             sessions,
@@ -176,6 +198,7 @@ impl Chat {
             offset,
             tools,
             sources,
+            icons,
             accounts,
             ..Chat::new(session)
         };
@@ -276,6 +299,14 @@ impl Chat {
                 self.last_seq = self.last_seq.max(seq);
             }
             ServerMsg::Tools { tools } => self.tools = tools,
+            ServerMsg::Icon { host, mime, data } => {
+                use base64::Engine;
+                let bytes = base64::engine::general_purpose::STANDARD
+                    .decode(data)
+                    .unwrap_or_default();
+                let icon = (!bytes.is_empty()).then_some(Icon { mime, bytes });
+                self.icons.insert(host, icon);
+            }
             ServerMsg::ToolSource {
                 name,
                 language,
@@ -319,11 +350,18 @@ impl Chat {
 
     fn apply_kind(&mut self, kind: EventKind, at: Option<String>) {
         match kind {
-            EventKind::SessionOpened { model, config, .. } => {
+            EventKind::SessionOpened {
+                model, config, cwd, ..
+            } => {
                 self.model = model;
                 self.endpoint = endpoint(&config);
+                self.opened = Some((cwd, config));
             }
             EventKind::TurnStarted {} => self.working = true,
+            EventKind::Goal { title, new } => {
+                let turn = self.timeline.turns().saturating_sub(1);
+                self.goals.push(Goal { turn, title, new });
+            }
             EventKind::SecretAsked {
                 ask,
                 connection,

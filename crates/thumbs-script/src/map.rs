@@ -427,6 +427,8 @@ impl ToolSave {
         let err = |e: std::io::Error| format!("{}: {e}", tools.display());
         std::fs::create_dir_all(&tools).map_err(err)?;
         std::fs::write(tools.join(format!("{name}.lua")), crate::tidy(source)).map_err(err)?;
+        // Saved again after a delete, it's back.
+        let _ = std::fs::remove_file(tools.join(format!("{name}.deleted")));
         std::fs::write(
             tools.join(format!("{name}.json")),
             serde_json::to_string_pretty(&meta).map_err(|e| e.to_string())?,

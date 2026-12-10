@@ -722,6 +722,56 @@ async fn trace_lines_chain_back_to_the_inbox() {
     assert!(blob.messages[0].content.contains("coding agent"));
 }
 
+/// A hidden tool is a subagent's: a session that doesn't start with it
+/// can't list, find or call it, and one that does can.
+#[tokio::test]
+async fn a_hidden_tool_is_only_for_a_session_that_starts_with_it() {
+    let search = json!({"looking_for": "map a site's API", "goal": "connect a site"});
+    let call = json!({"name": "site_map", "input": {}}).to_string();
+    let model = FakeModel::new(
+        "fake",
+        vec![
+            Reply::Calls(vec![("tool_search", search.to_string())]),
+            Reply::Calls(vec![("tool_call", call)]),
+            Reply::Text("handed over"),
+            Reply::Calls(vec![("site_map", "{}".into())]),
+            Reply::Text("mapped"),
+        ],
+    );
+    let tools: Vec<Arc<dyn Tool>> = vec![
+        echo("read", "Read a file"),
+        echo("site_map", "Map a site's API from its code"),
+    ];
+    let (node, _) = node_configured("hide", vec![model.clone()], tools, |c| {
+        c.tools.hide = Some(vec!["site_map".into()]);
+    });
+    let s = node
+        .open_session(None, None, Some(json!({"tools": {"start": "search"}})))
+        .unwrap();
+    node.run_turn(&s, "connect a site").await.unwrap();
+    let reqs = model.requests();
+    assert!(
+        !reqs[0].tools.iter().any(|t| t.name == "site_map"),
+        "a hidden tool is listed"
+    );
+    let results = tool_messages(&reqs[2]);
+    assert!(!results[0].contains("site_map"), "found: {}", results[0]);
+    assert!(
+        results[1].contains("is for a subagent"),
+        "called: {}",
+        results[1]
+    );
+
+    let sub = node
+        .open_session(None, None, Some(json!({"tools": {"start": ["site_map"]}})))
+        .unwrap();
+    let summary = node.run_turn(&sub, "map it").await.unwrap();
+    assert_eq!(summary.text, "mapped");
+    let reqs = model.requests();
+    assert!(reqs[3].tools.iter().any(|t| t.name == "site_map"));
+    assert_eq!(tool_messages(&reqs[4])[0], "echo {}");
+}
+
 #[tokio::test]
 async fn search_only_finds_and_calls_without_changing_the_tool_list() {
     let search = json!({"looking_for": "recent rides with elevation", "goal": "weekly summary", "domains": ["strava.com"]});

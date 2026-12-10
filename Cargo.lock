@@ -4848,8 +4848,10 @@ dependencies = [
 name = "thumbs-mac"
 version = "0.1.0"
 dependencies = [
+ "base64 0.22.1",
  "eframe",
  "egui_kittest",
+ "image",
  "resvg",
  "serde_json",
  "thumbs-proto",
@@ -4914,6 +4916,7 @@ version = "0.1.0"
 dependencies = [
  "anyhow",
  "async-trait",
+ "base64 0.22.1",
  "getrandom 0.3.4",
  "lantern",
  "reqwest",

@@ -150,14 +150,95 @@ pub fn inline(s: &str) -> Vec<Inline<'_>> {
     out
 }
 
+/// Splits a run into text and `[text](url)` links: each piece with the URL
+/// it points at, if any.  A half-streamed link reads as typed.
+pub fn links(s: &str) -> Vec<(&str, Option<&str>)> {
+    let mut out = Vec::new();
+    let mut rest = s;
+    let mut from = 0;
+    while let Some(open) = rest[from..].find('[').map(|i| i + from) {
+        let found = rest[open..].find("](").map(|i| i + open).and_then(|mid| {
+            let end = rest[mid..].find(')')? + mid;
+            let (text, url) = (&rest[open + 1..mid], &rest[mid + 2..end]);
+            let ok = !text.is_empty()
+                && !text.contains('[')
+                && (url.starts_with("http://") || url.starts_with("https://"))
+                && !url.contains(char::is_whitespace);
+            ok.then_some((text, url, end))
+        });
+        match found {
+            Some((text, url, end)) => {
+                if open > 0 {
+                    out.push((&rest[..open], None));
+                }
+                out.push((text, Some(url)));
+                rest = &rest[end + 1..];
+                from = 0;
+            }
+            None => from = open + 1,
+        }
+    }
+    if !rest.is_empty() {
+        out.push((rest, None));
+    }
+    out
+}
+
+/// The cells of a table row, `| a | b |`, or `None` for any other line.
+pub fn row(l: &str) -> Option<Vec<&str>> {
+    let t = l.trim();
+    let inner = t.strip_prefix('|')?.strip_suffix('|')?;
+    Some(inner.split('|').map(str::trim).collect())
+}
+
+/// Whether a row is the rule under a table's head: `|---|:--:|`.
+pub fn rule(cells: &[&str]) -> bool {
+    !cells.is_empty()
+        && cells
+            .iter()
+            .all(|c| c.contains('-') && c.chars().all(|ch| matches!(ch, '-' | ':' | ' ')))
+}
+
 /// Whether rendering would change how `s` reads, so plain text can skip it.
 pub fn has_markup(s: &str) -> bool {
-    s.contains('`') || s.contains("**") || s.lines().any(|l| !matches!(line(l), Line::Plain(_)))
+    s.contains('`')
+        || s.contains("**")
+        || s.contains("](http")
+        || s.contains("|--")
+        || s.contains("| --")
+        || s.contains("|:-")
+        || s.lines().any(|l| !matches!(line(l), Line::Plain(_)))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn table_rows_split_into_cells() {
+        assert_eq!(row("| Jan | 119.6 |"), Some(vec!["Jan", "119.6"]));
+        assert_eq!(row("a | b"), None);
+        assert!(rule(&row("|---|:--:|").unwrap()));
+        assert!(!rule(&row("| - a | b |").unwrap()));
+    }
+
+    #[test]
+    fn links_split_from_the_text_around_them() {
+        assert_eq!(
+            links("see [the plan](https://a.b/c) and [x] (y)"),
+            vec![
+                ("see ", None),
+                ("the plan", Some("https://a.b/c")),
+                (" and [x] (y)", None)
+            ]
+        );
+        assert_eq!(
+            links("[half](https://a.b"),
+            vec![("[half](https://a.b", None)]
+        );
+        assert_eq!(links("[a](b)"), vec![("[a](b)", None)]);
+        assert!(has_markup("[a](https://b.c)"));
+    }
 
     #[test]
     fn fences_split_prose_from_code() {

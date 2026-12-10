@@ -39,6 +39,7 @@ impl App {
             self.chat.reset(id);
             self.conn.switch(id.to_string());
             self.turn_pick = None;
+            self.goal_pick = None;
         }
         self.home = false;
         self.view = super::View::Ask;

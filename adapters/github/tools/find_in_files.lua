@@ -20,7 +20,8 @@ local function enc(s, keep)
   end))
 end
 local ref = args.ref or "HEAD"
-local r = http.send({url = "https://api.github.com/repos/" .. args.repo .. "/git/trees/" .. enc(ref) .. "?recursive=1"})
+local owner, repo = string.match(args.repo, "^(.-)/(.*)$")
+local r = ops.get_tree({owner = owner, repo = repo, ref = ref, recursive = 1})
 if r.status == 403 or r.status == 429 then
   error("GitHub's signed-out limit is used up for now. github_read_file still works; don't sign in for this")
 end
@@ -30,7 +31,7 @@ end
 
 local want = args.match and string.lower(args.match)
 local all = {}
-for i, e in ipairs(json.decode(r.body).tree) do
+for i, e in ipairs(r.body.tree) do
   local p = string.lower(e.path)
   local ext = string.match(p, "%.(%a+)$")
   if e.type == "blob" and (e.size or 0) < BIG and ext and CODE[ext] and (not want or string.find(p, want, 1, true)) then

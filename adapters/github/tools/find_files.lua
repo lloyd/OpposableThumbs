@@ -2,21 +2,15 @@ local SHOW = 200
 if not string.match(args.repo, "^[%w%-%._]+/[%w%-%._]+$") then
   error("repo is owner/name")
 end
-local function enc(s)
-  return (string.gsub(s, "[^%w%-%._~]", function(c)
-    return string.format("%%%02X", string.byte(c))
-  end))
-end
-local r = http.send({
-  url = "https://api.github.com/repos/" .. args.repo .. "/git/trees/" .. enc(args.ref or "HEAD") .. "?recursive=1",
-})
+local owner, repo = string.match(args.repo, "^(.-)/(.*)$")
+local r = ops.get_tree({owner = owner, repo = repo, ref = args.ref or "HEAD", recursive = 1})
 if r.status == 403 or r.status == 429 then
   error("GitHub's signed-out limit is used up for now. github_read_file still works; don't sign in for this")
 end
 if r.status ~= 200 then
   error("GitHub answered " .. r.status .. " for " .. args.repo)
 end
-local tree = json.decode(r.body)
+local tree = r.body
 local want = args.match and string.lower(args.match)
 local paths, total = {}, 0
 for _, e in ipairs(tree.tree) do

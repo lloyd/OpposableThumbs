@@ -71,6 +71,11 @@ pub enum ClientMsg {
     ToolSource {
         name: String,
     },
+    /// A site's icon, so a client can show which sites its tools reach.  The
+    /// node fetches it, through its own connectors, and answers `icon`.
+    Icon {
+        host: String,
+    },
     /// The user's answer to a `secret.asked`: the value, or none when they
     /// declined.  It goes to the vault, never into an event (rule 28).
     Secret {
@@ -234,6 +239,15 @@ pub enum ServerMsg {
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
         runs: Vec<ToolRun>,
     },
+    /// The answer to `icon`: the image base64-encoded with its MIME type,
+    /// or both empty when the site has none the node could read.
+    Icon {
+        host: String,
+        #[serde(default)]
+        mime: String,
+        #[serde(default)]
+        data: String,
+    },
     Error {
         message: String,
     },
@@ -283,6 +297,21 @@ pub struct Work {
     /// When something last happened: RFC 3339, UTC.
     #[serde(default)]
     pub at: String,
+    /// The goals its turns worked toward, oldest first, each with its own
+    /// turns and time, so work reads goal by goal and not chat by chat.
+    #[serde(default)]
+    pub goals: Vec<GoalWork>,
+}
+
+#[derive(Serialize, Deserialize, Clone, Debug, Default, PartialEq)]
+pub struct GoalWork {
+    pub title: String,
+    /// The turn it began with, counted from 0.
+    pub first_turn: u32,
+    pub turns: u32,
+    pub ms: u64,
+    /// When its last turn ended, or it began: RFC 3339, UTC.
+    pub at: String,
 }
 
 impl Work {
@@ -291,16 +320,43 @@ impl Work {
             at: events.last().map(|e| e.at.clone()).unwrap_or_default(),
             ..Work::default()
         };
+        let mut started = 0u32;
+        let mut ended: Vec<(u64, String)> = Vec::new();
         for e in events {
             match &e.kind {
                 EventKind::InboxReceived { from, text, .. } if from == "user" => {
                     work.asked = Some(text.chars().take(200).collect());
                 }
+                EventKind::TurnStarted {} => started += 1,
                 EventKind::TurnEnded { ms, .. } => {
                     work.turns += 1;
                     work.ms += ms;
+                    ended.push((*ms, e.at.clone()));
+                }
+                // A goal is named beside its turn, so it may land after the
+                // turn ends; it belongs to the turn that started before it.
+                EventKind::Goal { title, new } => {
+                    let turn = started.saturating_sub(1);
+                    match work.goals.last_mut() {
+                        Some(g) if !new => g.title = title.clone(),
+                        _ => work.goals.push(GoalWork {
+                            title: title.clone(),
+                            first_turn: turn,
+                            at: e.at.clone(),
+                            ..GoalWork::default()
+                        }),
+                    }
                 }
                 _ => {}
+            }
+        }
+        let starts: Vec<u32> = work.goals.iter().map(|g| g.first_turn).collect();
+        for (i, g) in work.goals.iter_mut().enumerate() {
+            let to = starts.get(i + 1).copied().unwrap_or(u32::MAX) as usize;
+            for (ms, at) in ended.iter().take(to).skip(g.first_turn as usize) {
+                g.turns += 1;
+                g.ms += ms;
+                g.at = at.clone();
             }
         }
         work
@@ -347,6 +403,11 @@ pub enum EventKind {
     },
     #[serde(rename = "turn.started")]
     TurnStarted {},
+    /// What the person is after, in a few words, and whether this turn
+    /// starts a goal of its own or carries on the one before.  Sessions are
+    /// read goal by goal, so each has a name to find it by.
+    #[serde(rename = "goal")]
+    Goal { title: String, new: bool },
     #[serde(rename = "turn.ended")]
     TurnEnded {
         reason: String,
@@ -508,6 +569,7 @@ impl EventKind {
         match self {
             EventKind::SessionOpened { .. } => "session.opened",
             EventKind::TurnStarted {} => "turn.started",
+            EventKind::Goal { .. } => "goal",
             EventKind::TurnEnded { .. } => "turn.ended",
             EventKind::ModelCalled { .. } => "model.called",
             EventKind::TextDelta { .. } => "text.delta",
@@ -585,6 +647,54 @@ pub fn to_line<T: Serialize>(msg: &T) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Turns add up under the goal they served, even when a goal's name
+    /// lands after its turn has ended.
+    #[test]
+    fn work_adds_up_goal_by_goal() {
+        let ev = |seq, kind| Event {
+            seq,
+            parent: None,
+            session: "m".into(),
+            at: format!("2026-12-10T10:00:{seq:02}.000Z"),
+            kind,
+        };
+        let ended = |ms| EventKind::TurnEnded {
+            reason: "done".into(),
+            ms,
+            steps: 1,
+            tokens_in: 0,
+            tokens_out: 0,
+            cached: 0,
+        };
+        let goal = |t: &str, new| EventKind::Goal {
+            title: t.into(),
+            new,
+        };
+        let w = Work::of(&[
+            ev(1, EventKind::TurnStarted {}),
+            ev(2, goal("Fastest Strava runs", true)),
+            ev(3, ended(100)),
+            ev(4, EventKind::TurnStarted {}),
+            ev(5, ended(50)),
+            ev(6, goal("Fastest Strava runs", false)),
+            ev(7, EventKind::TurnStarted {}),
+            ev(8, ended(30)),
+            ev(9, goal("Check the mail", true)),
+        ]);
+        let got: Vec<_> = w
+            .goals
+            .iter()
+            .map(|g| (g.title.as_str(), g.first_turn, g.turns, g.ms))
+            .collect();
+        assert_eq!(
+            got,
+            [
+                ("Fastest Strava runs", 0, 2, 150),
+                ("Check the mail", 2, 1, 30)
+            ]
+        );
+    }
 
     #[test]
     fn event_flattens_to_one_trace_line() {

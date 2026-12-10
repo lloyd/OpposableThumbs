@@ -1,14 +1,25 @@
 use thumbs_mac::{app::App, launch, parse_args};
 
 fn main() -> eframe::Result {
-    let (url, session) =
-        match parse_args(std::env::args().skip(1), std::env::var("THUMBS_URL").ok()) {
-            Ok(v) => v,
-            Err(msg) => {
-                eprintln!("{msg}");
-                std::process::exit(2);
-            }
-        };
+    // `--view tools|sessions|models` and `--tool NAME` open the window
+    // there, for a walkthrough or a bug report that starts where it matters.
+    let mut rest = Vec::new();
+    let (mut view, mut tool) = (None, None);
+    let mut args = std::env::args().skip(1);
+    while let Some(a) = args.next() {
+        match a.as_str() {
+            "--view" => view = args.next(),
+            "--tool" => tool = args.next(),
+            _ => rest.push(a),
+        }
+    }
+    let (url, session) = match parse_args(rest, std::env::var("THUMBS_URL").ok()) {
+        Ok(v) => v,
+        Err(msg) => {
+            eprintln!("{msg}");
+            std::process::exit(2);
+        }
+    };
     // Starts the shared node if none answers; it outlives the window.
     let node = launch::ensure_node(&url);
     let note = node.describe();
@@ -31,6 +42,12 @@ fn main() -> eframe::Result {
     eframe::run_native(
         "thumbs",
         options,
-        Box::new(move |cc| Ok(Box::new(App::new(cc, url, session, note)))),
+        Box::new(move |cc| {
+            let mut app = App::new(cc, url, session, note);
+            if view.is_some() || tool.is_some() {
+                app.open(view.as_deref().unwrap_or("tools"), tool);
+            }
+            Ok(Box::new(app))
+        }),
     )
 }

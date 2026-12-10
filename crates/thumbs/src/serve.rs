@@ -34,10 +34,31 @@ pub struct NodeArgs {
     /// Serve a made-up club schedule site at /site/, to teach and test the builder on
     #[arg(long)]
     pub test_site: bool,
+    /// Work as an assistant for the user's sites that keeps the tools it
+    /// makes, unless the config has a system prompt of its own
+    #[arg(long)]
+    pub assistant: bool,
 }
 
 pub async fn node(cf: &ConfigFlags, a: NodeArgs) -> anyhow::Result<()> {
-    let settings = config::load(cf, &a.model)?;
+    let mut settings = config::load(cf, &a.model)?;
+    // Someone works here turn after turn, so name the goals unless the
+    // config says not to.
+    settings.session.goals.get_or_insert(true);
+    if a.assistant {
+        settings
+            .session
+            .system_prompt
+            .get_or_insert_with(|| thumbs_core::prompt::ASSISTANT_PROMPT.to_string());
+    }
+    // Mapping a site is the researcher's work, done in a session of its own
+    // that starts with these; the person's sessions hand it over.
+    settings.session.tools.hide.get_or_insert_with(|| {
+        thumbs_script::research::MAPPING
+            .iter()
+            .map(|s| s.to_string())
+            .collect()
+    });
     let cwd = match &a.cwd {
         Some(d) => config::expand(d)
             .canonicalize()

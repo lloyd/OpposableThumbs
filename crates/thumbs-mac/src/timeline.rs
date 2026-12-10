@@ -215,17 +215,21 @@ impl Timeline {
         self.turns
     }
 
-    /// The spans of one turn, or of the whole session with `None`.
-    pub fn of_turn(&self, turn: Option<usize>) -> Vec<&Span> {
+    /// The spans of one turn, a run of turns, or the whole session.
+    pub fn of_turn(&self, scope: impl Into<Scope>) -> Vec<&Span> {
+        let scope = scope.into();
         self.spans
             .iter()
-            .filter(|s| turn.is_none_or(|t| s.turn == t))
+            .filter(|s| match scope {
+                Scope::All => true,
+                Scope::Turns(a, b) => (a..b).contains(&s.turn),
+            })
             .collect()
     }
 
     /// Adds up spans: wall time from the first start to the last end, a
     /// running span counting up to the newest event.
-    pub fn rollup(&self, turn: Option<usize>) -> Rollup {
+    pub fn rollup(&self, turn: impl Into<Scope>) -> Rollup {
         let spans = self.of_turn(turn);
         let mut r = Rollup::default();
         let (mut first, mut end) = (i64::MAX, i64::MIN);
@@ -260,7 +264,7 @@ impl Timeline {
     }
 
     /// Each tool's calls, slowest total first.
-    pub fn tool_stats(&self, turn: Option<usize>) -> Vec<ToolStat> {
+    pub fn tool_stats(&self, turn: impl Into<Scope>) -> Vec<ToolStat> {
         let mut by: std::collections::BTreeMap<&str, Vec<&Span>> = Default::default();
         for s in self.of_turn(turn) {
             if s.kind == SpanKind::Tool && s.ms.is_some() {
@@ -283,6 +287,23 @@ impl Timeline {
             .collect();
         out.sort_by(|a, b| b.total_ms.cmp(&a.total_ms).then(a.name.cmp(&b.name)));
         out
+    }
+}
+
+/// Which turns a waterfall or a roll-up covers: all of them, or turns
+/// `a..b`, one turn or the turns of one goal.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Scope {
+    All,
+    Turns(usize, usize),
+}
+
+impl From<Option<usize>> for Scope {
+    fn from(turn: Option<usize>) -> Scope {
+        match turn {
+            Some(t) => Scope::Turns(t, t + 1),
+            None => Scope::All,
+        }
     }
 }
 

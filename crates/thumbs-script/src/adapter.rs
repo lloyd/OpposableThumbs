@@ -276,11 +276,27 @@ impl Adapter {
             }
         }
         let mut sources = BTreeMap::new();
+        let mut deleted = Vec::new();
         for name in spec.tools.keys() {
             let path = dir.join("tools").join(format!("{name}.lua"));
-            let src =
-                std::fs::read_to_string(&path).map_err(|e| format!("{}: {e}", path.display()))?;
-            sources.insert(name.clone(), src);
+            match std::fs::read_to_string(&path) {
+                Ok(src) => {
+                    sources.insert(name.clone(), src);
+                }
+                // A tool deleted from a manifest leaves its entry and a
+                // marker, and the rest of the adapter still loads.  Without
+                // the marker a missing file is a mistake in the manifest.
+                Err(e)
+                    if e.kind() == std::io::ErrorKind::NotFound
+                        && dir.join("tools").join(format!("{name}.deleted")).is_file() =>
+                {
+                    deleted.push(name.clone());
+                }
+                Err(e) => return Err(format!("{}: {e}", path.display())),
+            }
+        }
+        for name in deleted {
+            spec.tools.remove(&name);
         }
         let mut a = match base {
             None => Adapter::build(spec, sources, net, vault),

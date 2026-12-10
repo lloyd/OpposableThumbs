@@ -36,12 +36,21 @@ use crate::trace::{Blobs, TraceFile, now_rfc3339, sha256_hex};
 /// model crate.
 pub type ModelFactory = Arc<dyn Fn(&ModelConfig) -> anyhow::Result<Arc<dyn Model>> + Send + Sync>;
 
+/// What a session hears when it calls a tool `tools.hide` keeps from it.
+fn hidden(name: &str) -> String {
+    format!("{name} is for a subagent, not this session: hand the work to the subagent that has it")
+}
+
 /// Turns a client's `tools.put` into a tool.
 pub type PutHook = Arc<dyn Fn(ToolSpec, ToolSource) -> anyhow::Result<Arc<dyn Tool>> + Send + Sync>;
 
 /// Answers a client's `account`, now or as things happen.  A hook, because
 /// keys and sign-ins are no business of core's.
 pub type AccountHook = Arc<dyn Fn(AccountAsk, UnboundedSender<ServerMsg>) + Send + Sync>;
+
+/// Answers a client's `icon` with the host's icon.  A hook, because core
+/// reaches no site itself (rule 34).
+pub type IconHook = Arc<dyn Fn(String, UnboundedSender<ServerMsg>) + Send + Sync>;
 
 pub struct NodeOptions {
     pub trace_dir: PathBuf,
@@ -86,6 +95,7 @@ pub struct Node {
     searchers: RwLock<HashMap<String, Arc<dyn Searcher>>>,
     put_hook: RwLock<Option<PutHook>>,
     account_hook: RwLock<Option<AccountHook>>,
+    icon_hook: RwLock<Option<IconHook>>,
     next_conn: AtomicU64,
     next_id: AtomicU64,
     /// Secrets asked of a client and not yet answered, by ask id.
@@ -126,6 +136,7 @@ impl Node {
             searchers: RwLock::new(searchers),
             put_hook: RwLock::new(None),
             account_hook: RwLock::new(None),
+            icon_hook: RwLock::new(None),
             next_conn: AtomicU64::new(1),
             next_id: AtomicU64::new(1),
             secrets: Mutex::new(HashMap::new()),
@@ -218,6 +229,11 @@ impl Node {
         *self.put_hook.write().unwrap() = Some(hook);
     }
 
+    /// Lets clients show sites' icons.
+    pub fn set_icon_hook(&self, hook: IconHook) {
+        *self.icon_hook.write().unwrap() = Some(hook);
+    }
+
     /// Lets clients connect model accounts.
     pub fn set_account_hook(&self, hook: AccountHook) {
         *self.account_hook.write().unwrap() = Some(hook);
@@ -303,7 +319,13 @@ impl Node {
         if strict && let Err(e) = &model {
             bail!("could not build the model: {e}");
         }
-        let loaded = shape_tools(self.initial_tools(&config.tools.start)?, &config);
+        let loaded = shape_tools(
+            self.initial_tools(
+                &config.tools.start,
+                config.tools.hide.as_deref().unwrap_or_default(),
+            )?,
+            &config,
+        );
         let cwd = cwd.unwrap_or_else(|| self.opts.cwd.clone());
         let template = prompt::template(
             config.system_prompt.as_deref(),
@@ -349,14 +371,14 @@ impl Node {
     /// The session's tool list, fixed here for its whole life (rule 11).
     /// `start = "all"` leaves the search builtins out so E1 runs Pi's tools
     /// and nothing else.
-    fn initial_tools(&self, start: &ToolStart) -> anyhow::Result<Vec<ToolSpec>> {
+    fn initial_tools(&self, start: &ToolStart, hide: &[String]) -> anyhow::Result<Vec<ToolSpec>> {
         let builtins = || vec![search::tool_search_spec(), search::tool_call_spec()];
         Ok(match start {
             ToolStart::Mode(StartMode::All) => self
                 .registry
                 .full_specs()
                 .into_iter()
-                .filter(|t| !is_builtin(&t.name))
+                .filter(|t| !is_builtin(&t.name) && !hide.contains(&t.name))
                 .collect(),
             ToolStart::Mode(StartMode::Search) => builtins(),
             ToolStart::List(names) => {
@@ -651,6 +673,17 @@ impl Node {
                 let hook = hook.ok_or_else(|| anyhow!("this node keeps no model accounts"))?;
                 hook(ask, conn.tx.clone());
             }
+            ClientMsg::Icon { host } => {
+                let hook = self.icon_hook.read().unwrap().clone();
+                match hook {
+                    Some(hook) => hook(host, conn.tx.clone()),
+                    None => reply(ServerMsg::Icon {
+                        host,
+                        mime: String::new(),
+                        data: String::new(),
+                    }),
+                }
+            }
             ClientMsg::ToolSource { name } => {
                 let entry = self
                     .registry
@@ -669,6 +702,14 @@ impl Node {
                 });
             }
             ClientMsg::ToolsDrop { name } => {
+                let entry = self
+                    .registry
+                    .get(&name)
+                    .ok_or_else(|| anyhow::anyhow!("no tool named {name:?}"))?;
+                entry
+                    .tool
+                    .forget()
+                    .map_err(|e| anyhow::anyhow!("{name} stays: {e}"))?;
                 if !self.unregister(&name) {
                     bail!("no tool named {name:?}");
                 }
@@ -773,6 +814,9 @@ impl Node {
                 }
             }
         };
+        if s.hides(name) {
+            return ToolResult::err(hidden(name));
+        }
         if check == Check::Loaded && !s.can_call_directly(name) {
             return ToolResult::err(not_loaded(s, name));
         }
@@ -825,7 +869,7 @@ impl Node {
             .registry
             .specs()
             .into_iter()
-            .filter(|t| !is_builtin(&t.name) && !s.is_loaded(&t.name))
+            .filter(|t| !is_builtin(&t.name) && !s.is_loaded(&t.name) && !s.hides(&t.name))
             .collect();
         let res = searcher.search(&req, &candidates).await;
         let offered: HashSet<&str> = candidates.iter().map(|t| t.name.as_str()).collect();
@@ -866,6 +910,9 @@ impl Node {
         };
         if is_builtin(name) {
             return ToolResult::err(format!("call {name} directly, not through tool_call"));
+        }
+        if s.hides(name) {
+            return ToolResult::err(hidden(name));
         }
         if !s.has_found(name) && !s.is_loaded(name) {
             let when = if s.config.tools.scope == Scope::Turn {

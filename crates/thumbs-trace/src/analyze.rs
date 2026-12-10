@@ -17,6 +17,9 @@ pub fn describe(kind: &EventKind) -> String {
             format!("session opened  model={model} cwd={cwd}")
         }
         EventKind::TurnStarted {} => "turn started".into(),
+        EventKind::Goal { title, new } => {
+            format!("goal  {}{title}", if *new { "new: " } else { "" })
+        }
         EventKind::TurnEnded {
             reason,
             ms,

@@ -7,6 +7,23 @@ use async_trait::async_trait;
 
 use crate::connect::{Exit, HttpRequest, HttpResponse, Net};
 
+/// The header a response gets when its body is base64 of bytes that
+/// weren't text.
+pub const BINARY: (&str, &str) = ("x-thumbs-body", "base64");
+
+/// Whether a body of this content type is bytes, not text.
+fn is_binary(ct: &str) -> bool {
+    let t = ct.split(';').next().unwrap_or("").trim();
+    (["image/", "audio/", "video/", "font/"]
+        .iter()
+        .any(|p| t.starts_with(p))
+        && !t.contains("svg"))
+        || matches!(
+            t,
+            "application/octet-stream" | "application/pdf" | "application/zip"
+        )
+}
+
 /// reqwest with redirects off, since `Connect` checks every hop itself, and
 /// the programs the node's config allows.
 pub struct RealNet(reqwest::Client, Vec<String>);
@@ -72,7 +89,7 @@ impl Net for RealNet {
             msg
         })?;
         let status = resp.status().as_u16();
-        let headers = resp
+        let mut headers: Vec<(String, String)> = resp
             .headers()
             .iter()
             .map(|(k, v)| {
@@ -82,7 +99,24 @@ impl Net for RealNet {
                 )
             })
             .collect();
-        let body = resp.text().await.map_err(|e| e.without_url().to_string())?;
+        // Text decodes by its charset as ever; an image, a font or a file
+        // would be mangled as a string, so it comes base64 and says so.
+        let ct = headers
+            .iter()
+            .find(|(k, _)| k == "content-type")
+            .map(|(_, v)| v.to_ascii_lowercase())
+            .unwrap_or_default();
+        let body = if is_binary(&ct) {
+            use base64::Engine;
+            let bytes = resp
+                .bytes()
+                .await
+                .map_err(|e| e.without_url().to_string())?;
+            headers.push((BINARY.0.into(), BINARY.1.into()));
+            base64::engine::general_purpose::STANDARD.encode(&bytes)
+        } else {
+            resp.text().await.map_err(|e| e.without_url().to_string())?
+        };
         Ok(HttpResponse {
             status,
             headers,

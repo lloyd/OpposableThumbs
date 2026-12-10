@@ -83,6 +83,19 @@ fn budget() -> Json {
     json!({"turns": 3, "steps": 200, "tokens": 8_000_000, "minutes": 45})
 }
 
+/// The researcher's own tools, which a person's sessions don't see: they
+/// call `adapter_research` and it maps the site.
+pub const MAPPING: &[&str] = &[
+    "api_map",
+    "adapter_map",
+    "adapter_ops",
+    "adapter_write",
+    "adapter_test",
+    "site_scan",
+    "capture_read",
+    "credential_ask",
+];
+
 /// The tools a researcher starts with.  Search and fetch are the model's
 /// own, from its config.
 const TOOLS: &[&str] = &[

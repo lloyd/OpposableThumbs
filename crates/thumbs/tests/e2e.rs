@@ -412,7 +412,8 @@ async fn node_stdio_speaks_the_protocol_and_exits_when_stdin_closes() {
         Reply::Text("hello there"),
     ])
     .await;
-    let s = Scratch::new("stdio", "");
+    // The fake model answers in order, so no goal call may take a reply.
+    let s = Scratch::new("stdio", "goals = false\n");
     let mut child = s
         .cmd(Some(&fake), &["node", "--stdio"])
         .stdin(Stdio::piped())
@@ -500,9 +501,16 @@ async fn node_stdio_speaks_the_protocol_and_exits_when_stdin_closes() {
     // five for an API: adapter_map, api_map, adapter_ops, tool_save, sign_in,
     // code mode's code_run and code_save, the researcher's five:
     // adapter_research, credential_ask, note, fetch, site_scan,
-    // browser_teach, and the packed connectors' eight: six for GitHub and
-    // what Anthropic and OpenAI have cost.
-    assert_eq!(tool_names(&fake.requests()[0]).len(), 43);
+    // browser_teach, and the packed connectors' eleven: six tools and three
+    // building blocks for GitHub, and what Anthropic and OpenAI have cost.
+    // Eight of those, the tools that map a site, are the researcher's
+    // alone: a person's session doesn't list them.
+    let names = tool_names(&fake.requests()[0]);
+    assert_eq!(names.len(), 38);
+    for hidden in ["api_map", "adapter_map", "adapter_ops", "adapter_test"] {
+        assert!(!names.iter().any(|n| n == hidden), "{hidden} is listed");
+    }
+    assert!(names.iter().any(|n| n == "adapter_research"));
     drop(stdin);
     let status = timeout(WAIT, child.wait()).await.unwrap().unwrap();
     assert!(status.success());
@@ -1161,7 +1169,7 @@ async fn a_researcher_builds_a_signed_in_tool_for_a_site_and_the_main_session_us
     let s = Scratch::new(
         "research",
         &format!(
-            "[profiles.connect]\nsystem_prompt_file = {:?}\n[profiles.connect.tools]\n\
+            "goals = false\n[profiles.connect]\nsystem_prompt_file = {:?}\n[profiles.connect.tools]\n\
              start = [\"adapter_map\", \"adapter_ops\", \"adapter_test\", \"tool_save\", \
              \"sign_in\", \"adapter_research\"]\n",
             prompt.display().to_string()
