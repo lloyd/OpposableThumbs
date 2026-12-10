@@ -8,6 +8,9 @@
 //!   --secs N       how long to stay attached before the last shot (default 3)
 //!   --every N      also write OUT-1.png, OUT-2.png, ... every N seconds
 //!   --say TEXT     type TEXT into the composer and press Enter once live
+//!   --view NAME    open ask, tools, sessions or models
+//!   --tool NAME    in tools, pick this one
+//!   --size WxH     the window in points (default 860x920)
 
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
@@ -25,6 +28,9 @@ struct Args {
     secs: f32,
     every: Option<f32>,
     say: Option<String>,
+    view: Option<String>,
+    tool: Option<String>,
+    size: (f32, f32),
 }
 
 fn parse() -> Args {
@@ -35,6 +41,9 @@ fn parse() -> Args {
         secs: 3.0,
         every: None,
         say: None,
+        view: None,
+        tool: None,
+        size: (860.0, 920.0),
     };
     let mut it = std::env::args().skip(1);
     while let Some(flag) = it.next() {
@@ -46,6 +55,12 @@ fn parse() -> Args {
             "--secs" => a.secs = value.parse().expect("--secs takes seconds"),
             "--every" => a.every = Some(value.parse().expect("--every takes seconds")),
             "--say" => a.say = Some(value),
+            "--view" => a.view = Some(value),
+            "--tool" => a.tool = Some(value),
+            "--size" => {
+                let (w, h) = value.split_once('x').expect("--size takes WxH");
+                a.size = (w.parse().expect("width"), h.parse().expect("height"));
+            }
             other => panic!("unknown flag {other}"),
         }
     }
@@ -76,8 +91,11 @@ fn main() {
     });
     let mut app = App::with_conn(conn, args.url.clone(), args.session.clone());
     app.set_offset(thumbs_mac::clock::local_offset());
+    if let Some(v) = &args.view {
+        app.open(v, args.tool.clone());
+    }
     let mut h = Harness::builder()
-        .with_size(egui::vec2(860.0, 920.0))
+        .with_size(egui::vec2(args.size.0, args.size.1))
         .with_pixels_per_point(2.0)
         .wgpu()
         .build_ui_state(
