@@ -1,0 +1,61 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover, user-scalable=no">
+<title>Too Many Tools</title>
+<style>
+  html, body { margin: 0; height: 100%; background: #141414; overflow: hidden; }
+  body { display: grid; place-items: center; }
+  /* 16:9, as large as the window allows; the game's pixels stay pixels */
+  #game {
+    width: min(100vw, calc(100dvh * 16 / 9));
+    aspect-ratio: 16 / 9;
+    display: block;
+    touch-action: none;
+    -webkit-user-select: none; user-select: none;
+    -webkit-tap-highlight-color: transparent;
+    outline: none;
+  }
+  #msg { position: fixed; inset: 0; display: grid; place-items: center;
+         color: #9a9a9a; font: 16px/1.4 ui-monospace, Menlo, monospace;
+         text-align: center; padding: 24px; pointer-events: none; }
+</style>
+</head>
+<body>
+<canvas id="game"></canvas>
+<div id="msg">loading…</div>
+<script type="module">
+const msg = document.getElementById('msg');
+try {
+  if (typeof WebAssembly !== 'object') throw new Error('this browser has no WebAssembly');
+  if (!document.createElement('canvas').getContext('webgl2')) throw new Error('this browser has no WebGL2');
+
+  // Everything is relative to this page: the directory is the whole game.
+  const eng = await import('./engine/lib/index.js');
+  await eng.init(new URL('./engine/wasm/gargantua_web_bg.wasm', import.meta.url).href);
+
+  const canvas = document.getElementById('game');
+  const game = await eng.createGameFromUrl(canvas, new URL('./game.gg', import.meta.url).href, {
+    keyboard: false,      // the engine's default maps Space to "tap the middle
+    wheel: false,         // of the screen", which here is a button; we send keys
+  });
+
+  // Keys go to the game verbatim — it decides what they mean
+  // (space = jump, b = bridge, j = jetpack, a = axe).
+  addEventListener('keydown', (e) => {
+    if (e.repeat || e.metaKey || e.ctrlKey || e.altKey) return;
+    if (e.key === ' ') e.preventDefault();
+    game.sendMessage('key', { key: e.key });
+  });
+
+  game.start();
+  msg.remove();
+  window.game = game;   // for poking at it from the console
+} catch (e) {
+  msg.textContent = 'could not start: ' + (e?.message ?? e);
+  console.error(e);
+}
+</script>
+</body>
+</html>
