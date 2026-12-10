@@ -22,7 +22,7 @@ pub use config::{
     VerifyScore,
 };
 pub use model::{ChatMessage, ChatRequest, ChatResponse, Model, Role, ToolCall, Usage};
-pub use node::{ModelFactory, Node, NodeOptions, PutHook, TurnSummary};
+pub use node::{AccountHook, ModelFactory, Node, NodeOptions, PutHook, TurnSummary};
 pub use search::{SearchRequest, SearchResult, Searcher};
 pub use session::{preview, truncate};
 pub use sources::text_tool;

@@ -124,6 +124,13 @@ pub struct Connect {
     pub secrets: Vec<String>,
     /// Logging in and carrying the token, when the manifest says how.
     pub auth: Option<Arc<Auth>>,
+    /// Never carry the token, for a tool that must not act as the user.
+    pub signed_out: bool,
+    /// The only requests allowed, as `METHOD /path`, where a path that ends
+    /// in `*` allows what it begins.  Empty allows any to the hosts.
+    pub only: Vec<String>,
+    /// Reaches any host: the harness's own `web` connector, and no other.
+    pub any_host: bool,
 }
 
 impl Connect {
@@ -140,6 +147,9 @@ impl Connect {
             sink: Arc::new(|_| {}),
             secrets: Vec::new(),
             auth: None,
+            signed_out: false,
+            only: Vec::new(),
+            any_host: false,
         }
     }
 
@@ -255,20 +265,42 @@ impl Connect {
                 if loopback
                     && host_port
                         .as_ref()
-                        .is_some_and(|hp| self.manifest.hosts.contains(hp)) => {}
+                        .is_some_and(|hp| self.any_host || self.manifest.hosts.contains(hp)) => {}
             other => {
                 return Err(format!(
                     "only https is allowed, not {other}, except to a loopback host:port the manifest names"
                 ));
             }
         }
-        if !self.manifest.hosts.iter().any(named) {
+        if !self.any_host && !self.manifest.hosts.iter().any(named) {
             return Err(format!(
                 "host {host} is not in the {} adapter's manifest",
                 self.manifest.name
             ));
         }
         Ok(u)
+    }
+
+    /// Whether the manifest's `only` lets a script make this request.
+    fn may(&self, method: &str, url: &Url) -> Result<(), String> {
+        let ok = self.only.is_empty()
+            || self.only.iter().any(|o| {
+                let (m, path) = o.split_once(' ').unwrap_or(("GET", o));
+                m == method
+                    && match path.strip_suffix('*') {
+                        Some(start) => url.path().starts_with(start),
+                        None => url.path() == path,
+                    }
+            });
+        if ok {
+            Ok(())
+        } else {
+            Err(format!(
+                "the {} connector doesn't make {method} {} requests",
+                self.manifest.name,
+                url.path()
+            ))
+        }
     }
 
     async fn http(&self, args: Json) -> Result<Json, String> {
@@ -294,7 +326,10 @@ impl Connect {
             if hops > MAX_REDIRECTS {
                 return Err(format!("http.send: more than {MAX_REDIRECTS} redirects"));
             }
-            let url = match self.allowed(&req.url) {
+            let checked = self
+                .allowed(&req.url)
+                .and_then(|u| self.may(&req.method, &u).map(|()| u));
+            let url = match checked {
                 Ok(u) => u,
                 Err(why) => {
                     (self.sink)(Event::Denied {
@@ -308,7 +343,8 @@ impl Connect {
             // The token goes on the wire, never into `req`, which the script built.
             let mut wire = req.clone();
             let mut token = None;
-            if let Some(a) = &self.auth {
+            let auth = self.auth.as_ref().filter(|_| !self.signed_out);
+            if let Some(a) = auth {
                 let t = match a.token() {
                     Some(t) => Some(t),
                     // Signed out of a site with no login to replay: public
@@ -331,7 +367,7 @@ impl Connect {
                 .send(&wire)
                 .await
                 .map_err(|e| format!("http.send: {}", self.redact(&e)))?;
-            if let Some(a) = &self.auth
+            if let Some(a) = auth
                 && !renewed
                 && a.recipe.replays()
                 && a.recipe.renew.contains(&resp.status)
@@ -362,7 +398,8 @@ impl Connect {
                 .iter()
                 .find(|(k, _)| k.eq_ignore_ascii_case("location"))
                 .map(|(_, v)| v.clone());
-            if let (300..=399, Some(loc)) = (resp.status, location) {
+            let follow = args["follow"] != false;
+            if let (300..=399, Some(loc), true) = (resp.status, location, follow) {
                 let next = url
                     .join(&loc)
                     .map_err(|e| format!("http.send: bad redirect {loc}: {e}"))?;
@@ -454,7 +491,10 @@ fn headers_of(v: &Json) -> Vec<(String, String)> {
 
 pub fn redact(text: &str, secrets: &[String]) -> String {
     let mut out = text.to_string();
-    for s in secrets.iter().filter(|s| !s.is_empty()) {
+    // A vault can hold a flag (a cookie's `1`, an old capture's `true`);
+    // blanking each would break the JSON around it and hide nothing.
+    let flag = |s: &str| s.len() < 4 || matches!(s, "true" | "false" | "null");
+    for s in secrets.iter().filter(|s| !flag(s)) {
         if out.contains(s.as_str()) {
             out = out.replace(s.as_str(), REDACTED);
         }

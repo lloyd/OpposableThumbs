@@ -1,7 +1,7 @@
 {
   "manifest_version": 3,
   "name": "thumbs",
-  "version": "0.2.0",
+  "version": "0.3.0",
   "description": "Lets thumbs learn a site from your own browser: it records what the site's web app calls while you click through, so thumbs can build a tool for it.",
   "permissions": [
     "debugger",

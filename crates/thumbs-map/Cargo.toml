@@ -1,0 +1,17 @@
+[package]
+name = "thumbs-map"
+description = "Finds a web app's API in its code and its traffic"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+oxc_allocator = "0.162.0"
+oxc_ast = "0.162.0"
+oxc_ast_visit = "0.162.0"
+oxc_parser = "0.162.0"
+oxc_semantic = "0.162.0"
+oxc_span = "0.162.0"
+oxc_syntax = "0.162.0"
+serde.workspace = true
+serde_json.workspace = true

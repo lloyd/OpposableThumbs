@@ -4,8 +4,7 @@
 
 use std::path::{Path, PathBuf};
 
-const USAGE: &str =
-    "usage: thumbs-mac-bundle [--binary PATH] [--thumbs PATH | --no-node] [--out DIR]";
+const USAGE: &str = "usage: thumbs-mac-bundle [--binary PATH] [--thumbs PATH | --no-node] [--out DIR] [--sign IDENTITY]";
 
 fn main() {
     let mut args = std::env::args().skip(1);
@@ -13,12 +12,20 @@ fn main() {
     let mut thumbs = None;
     let mut with_node = true;
     let mut out = None;
+    let mut identity = None;
     while let Some(arg) = args.next() {
         match arg.as_str() {
             "--binary" => binary = args.next().map(PathBuf::from),
             "--thumbs" => thumbs = args.next().map(PathBuf::from),
             "--no-node" => with_node = false,
             "--out" => out = args.next().map(PathBuf::from),
+            "--sign" if identity.is_none() => {
+                identity = args.next();
+                if identity.is_none() {
+                    eprintln!("{USAGE}");
+                    std::process::exit(2);
+                }
+            }
             _ => {
                 eprintln!("{USAGE}");
                 std::process::exit(2);
@@ -66,7 +73,7 @@ fn main() {
                 eprintln!("thumbs-mac-bundle: no Fraunces: {e}");
             }
         })
-        .and_then(|app| thumbs_mac::bundle::sign(&app).map(|()| app));
+        .and_then(|app| thumbs_mac::bundle::sign(&app, &extras, identity.as_deref()).map(|()| app));
     match made {
         Ok(app) => println!("{}", app.canonicalize().unwrap_or(app).display()),
         Err(e) => {

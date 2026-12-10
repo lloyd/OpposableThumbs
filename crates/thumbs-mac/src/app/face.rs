@@ -261,7 +261,7 @@ impl Face {
         let (ascent, descent) = self.extents();
         // At these sizes a browser rounds SF half a point higher.
         let nudge = match self.kind {
-            Kind::Sans if self.size == 11.0 || self.size == 15.0 => 0.5,
+            Kind::Sans if self.size == 11.0 || self.size == 14.0 || self.size == 15.0 => 0.5,
             _ => 0.0,
         };
         let base = at.y + (height - ascent - descent) / 2.0 + ascent - nudge;
@@ -471,6 +471,10 @@ pub(crate) const ASK: &str = r#"<path d="M4 5h16v11H9l-5 4z" fill="none" stroke=
 pub(crate) const WRENCH: &str = r#"<path d="M14.7 6.3a4 4 0 0 0-5 5L4 17l3 3 5.7-5.7a4 4 0 0 0 5-5l-2.4 2.4-2.6-.4-.4-2.6z" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"/>"#;
 pub(crate) const LINES: &str = r#"<path d="M4 6h10M4 12h16M4 18h7" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"/>"#;
 pub(crate) const TICK: &str = r#"<path d="M5 12.5l4.5 4.5L19 7.5" fill="none" stroke="currentColor" stroke-width="3" stroke-linecap="round" stroke-linejoin="round"/>"#;
+pub(crate) const KEY: &str = r#"<g fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><circle cx="8" cy="15" r="4"/><path d="M11 12l8-8M16 7l3 3M14 9l2 2"/></g>"#;
+pub(crate) const LOCK: &str = r#"<g fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><rect x="5" y="11" width="14" height="10" rx="2"/><path d="M8 11V8a4 4 0 0 1 8 0v3"/></g>"#;
+pub(crate) const OUT: &str = r#"<path d="M14 4h6v6M20 4l-9 9M18 14v5a1 1 0 0 1-1 1H5a1 1 0 0 1-1-1V7a1 1 0 0 1 1-1h5" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round"/>"#;
+pub(crate) const CHECK: &str = r#"<path d="M5 12.5l4.5 4.5L19 7.5" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round"/>"#;
 pub(crate) const UP: &str = r#"<path d="M12 19V5M6 11l6-6 6 6" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round"/>"#;
 
 #[cfg(test)]

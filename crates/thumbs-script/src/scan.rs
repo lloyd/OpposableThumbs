@@ -425,7 +425,7 @@ fn read(code: &str, found: &mut Found) {
 }
 
 /// The scripts a page loads: `<script src>`, module preloads, absolute.
-fn scripts(page: &str, base: &str) -> Vec<String> {
+pub(crate) fn scripts(page: &str, base: &str) -> Vec<String> {
     let mut out = Vec::new();
     let lower = page.to_ascii_lowercase();
     for tag in ["<script", "<link"] {
@@ -448,7 +448,13 @@ fn scripts(page: &str, base: &str) -> Vec<String> {
             } else {
                 v.split([' ', '>']).next().unwrap_or("")
             };
-            let Some(url) = resolve(src, base, base) else {
+            // Attributes may be written with entities.
+            let src = src
+                .replace("&#47;", "/")
+                .replace("&#x2F;", "/")
+                .replace("&#x2f;", "/")
+                .replace("&amp;", "&");
+            let Some(url) = resolve(&src, base, base) else {
                 continue;
             };
             if !third_party(host_of(&url)) && !out.contains(&url) {
@@ -618,7 +624,7 @@ impl Tool for SiteScan {
             .map(String::from)
             .collect();
         crate::map::status(&cx, &format!("Reading {}'s web app", host_of(&url)));
-        match scan(self.0.net.clone(), &url, more).await {
+        match scan(self.0.web(), &url, more).await {
             Ok((text, n)) => {
                 crate::map::status(
                     &cx,
@@ -635,7 +641,7 @@ impl Tool for SiteScan {
     }
 }
 
-async fn get(
+pub(crate) async fn get(
     net: Arc<dyn Net>,
     u: String,
 ) -> (String, Result<crate::connect::HttpResponse, String>) {
@@ -660,7 +666,7 @@ async fn get(
 }
 
 /// GETs `url`, following up to five redirects; returns where it landed.
-async fn page(net: &Arc<dyn Net>, url: &str) -> Result<(String, String), String> {
+pub(crate) async fn page(net: &Arc<dyn Net>, url: &str) -> Result<(String, String), String> {
     let mut at = url.to_string();
     for _ in 0..6 {
         let (_, r) = get(net.clone(), at.clone()).await;
@@ -685,7 +691,7 @@ async fn page(net: &Arc<dyn Net>, url: &str) -> Result<(String, String), String>
 
 /// `href` made absolute: against the page for `/x` and `x/y`, against the
 /// script that names it for `./x`.
-fn resolve(href: &str, page: &str, script: &str) -> Option<String> {
+pub(crate) fn resolve(href: &str, page: &str, script: &str) -> Option<String> {
     let origin = |u: &str| {
         let scheme = u.split("://").next().unwrap_or("https");
         format!("{scheme}://{}", host_of(u))
@@ -706,6 +712,8 @@ fn resolve(href: &str, page: &str, script: &str) -> Option<String> {
         Some(format!("https://{s}"))
     } else if href.starts_with('/') {
         Some(format!("{}{href}", origin(page)))
+    } else if href.starts_with("../") {
+        Some(format!("{}{href}", dir(script)))
     } else if let Some(s) = href.strip_prefix("./") {
         Some(format!("{}{s}", dir(script)))
     } else if !href.is_empty() && !href.contains(' ') {
@@ -725,10 +733,10 @@ fn resolve(href: &str, page: &str, script: &str) -> Option<String> {
 }
 
 /// The scripts `code` loads later: bundler chunks named as `.js` literals.
-fn chunks(code: &str, page: &str, script: &str) -> Vec<String> {
+pub(crate) fn chunks(code: &str, page: &str, script: &str) -> Vec<String> {
     literals(code)
         .filter(|l| {
-            l.ends_with(".js")
+            (l.ends_with(".js") || l.ends_with(".mjs"))
                 && l.len() < 200
                 && !l.contains(['$', '{', ' ', '*'])
                 && l.chars().any(|c| c.is_ascii_alphabetic())
@@ -786,7 +794,7 @@ fn webpack_chunks(code: &str, page: &str, script: &str) -> Vec<(String, String)>
 }
 
 /// [`webpack_chunks`] with each chunk's id: (id, name, URL).
-fn chunk_map(code: &str, page: &str, script: &str) -> Vec<(String, String, String)> {
+pub(crate) fn chunk_map(code: &str, page: &str, script: &str) -> Vec<(String, String, String)> {
     let public = ["\".p=\"", ".p=\"", ".p='"]
         .iter()
         .filter_map(|pat| code.find(pat).map(|i| i + pat.len()))
@@ -911,7 +919,7 @@ fn chunk_map(code: &str, page: &str, script: &str) -> Vec<(String, String, Strin
 /// The modules a Module Federation manifest (`mf-manifest.json`) exposes,
 /// as (name, URL): each exposed module's scripts under its public path,
 /// sync ones first.  Its shared libraries are left out.
-fn federated(body: &str, url: &str) -> Option<Vec<(String, String)>> {
+pub(crate) fn federated(body: &str, url: &str) -> Option<Vec<(String, String)>> {
     let m: Json = serde_json::from_str(body).ok()?;
     let exposes = m.get("exposes")?.as_array()?;
     let public = m["metaData"]["publicPath"]
@@ -1030,7 +1038,7 @@ fn split_commas(s: &str) -> Vec<&str> {
 }
 
 /// The chunk ids `code` loads on demand: webpack's `x.e("12")` or `x.e(12)`.
-fn chunk_refs(code: &str) -> Vec<String> {
+pub(crate) fn chunk_refs(code: &str) -> Vec<String> {
     let mut out = Vec::new();
     let mut from = 0;
     while let Some(i) = code[from..].find(".e(") {

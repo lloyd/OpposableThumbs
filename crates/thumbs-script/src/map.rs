@@ -38,7 +38,7 @@ pub(crate) fn status(cx: &ToolCx, text: &str) {
 }
 
 /// Registers every tool of `a` with the node, returning their names.
-async fn register(
+pub(crate) async fn register(
     cx: &ToolCx,
     a: &Arc<Adapter>,
     only: Option<&str>,
@@ -108,7 +108,7 @@ impl AdapterMap {
     async fn fetch(&self, url: &str) -> Result<Json, String> {
         let resp = self
             .0
-            .net
+            .web()
             .send(&HttpRequest {
                 method: "GET".into(),
                 url: url.into(),
@@ -207,6 +207,14 @@ impl AdapterMap {
             ));
         }
         let (base_url, host) = openapi::base(&doc).ok_or("the description names no server url")?;
+        if let Some(p) = self.0.adapters.get(name)
+            && crate::packed::reserved(name)
+            && (!p.spec.only.is_empty() || !p.spec.hosts.contains(&host))
+        {
+            return Err(format!(
+                "{name} is a connector that ships with thumbs, and {host} isn't part of it: pick another name"
+            ));
+        }
         let ops = openapi::operations(&doc, name.len());
         if ops.is_empty() {
             return Err("the description has no operations".into());
@@ -232,13 +240,16 @@ impl AdapterMap {
         let _ = std::fs::remove_dir_all(&tmp);
         std::fs::create_dir_all(tmp.join("tools")).map_err(err)?;
         std::fs::write(tmp.join("adapter.lua"), manifest).map_err(err)?;
+        let _ = std::fs::copy(dir.join(crate::api::FILE), tmp.join(crate::api::FILE));
         // Tools saved on top of an earlier mapping stay.
         if let Ok(entries) = std::fs::read_dir(dir.join("tools")) {
             for e in entries.flatten() {
                 let _ = std::fs::copy(e.path(), tmp.join("tools").join(e.file_name()));
             }
         }
-        let adapter = Adapter::load(&tmp, self.0.net.clone(), self.0.vault.clone())
+        let adapter = self
+            .0
+            .load(&tmp)
             .await
             .map_err(|e| e.replace(&tmp.display().to_string(), name))?;
         let _ = std::fs::remove_dir_all(&dir);
@@ -334,6 +345,11 @@ impl Tool for AdapterOps {
                 } else {
                     format!(" ?{}", op.query.join("&"))
                 };
+                if !op.graphql.is_empty() {
+                    let vars: Vec<String> =
+                        op.vars.iter().map(|(k, t)| format!("{k}: {t}")).collect();
+                    return format!("{n}({})\n  {}", vars.join(", "), op.description);
+                }
                 format!("{n}: {} {}{q}\n  {}", op.method, op.path, op.description)
             })
             .collect();
@@ -388,12 +404,18 @@ impl ToolSave {
                 self.0.adapters.names()
             ));
         }
+        if crate::packed::find(adapter).is_some_and(|p| p.tools.iter().any(|(t, _)| *t == name)) {
+            return Err(format!(
+                "{adapter}_{name} ships with thumbs: pick another name"
+            ));
+        }
         let meta = ToolMeta {
             description: input["description"].as_str().unwrap_or("").to_string(),
             input: input
                 .get("input")
                 .cloned()
                 .unwrap_or(json!({"type": "object"})),
+            public: false,
         };
         let dir = self.0.dir.join(adapter);
         let tools = dir.join("tools");
@@ -405,7 +427,7 @@ impl ToolSave {
             serde_json::to_string_pretty(&meta).map_err(|e| e.to_string())?,
         )
         .map_err(err)?;
-        let loaded = Adapter::load(&dir, self.0.net.clone(), self.0.vault.clone()).await?;
+        let loaded = self.0.load(&dir).await?;
         let a = self.0.adapters.insert(loaded);
         let full = format!("{adapter}_{name}");
         register(cx, &a, Some(&full)).await?;
@@ -426,7 +448,8 @@ impl Tool for SignIn {
             "sign_in",
             "Sign the user in to a connection. The harness shows the user a code to approve on \
              the site, in their own browser, waits for them, and keeps the token; you never see \
-             it. Call it when a connection says it is not signed in.",
+             it. Call it only when the user asked for something from their own account there, \
+             never to look something up or to research another site.",
             json!({
                 "type": "object",
                 "properties": {"connection": {"type": "string"}},
@@ -494,6 +517,11 @@ impl SignIn {
                 self.0.adapters.names()
             )
         })?;
+        if crate::packed::signed_out(&cx.session, name) {
+            return Err(format!(
+                "research stays signed out of {name}: carry on without signing in"
+            ));
+        }
         let auth = a
             .connect
             .auth
@@ -505,7 +533,7 @@ impl SignIn {
                     "{name} signs in with a login the harness replays, not a code"
                 ));
             }
-            return self.paste_token(cx, name, &auth).await;
+            return self.paste_token(cx, &a, &auth).await;
         };
         let code = self
             .post(
@@ -598,19 +626,24 @@ impl SignIn {
     async fn paste_token(
         &self,
         cx: &ToolCx,
-        name: &str,
+        a: &Adapter,
         auth: &crate::auth::Auth,
     ) -> Result<String, String> {
+        let name = a.spec.name.as_str();
+        let what = auth.recipe.asks.as_deref().unwrap_or("token");
         let page = auth.recipe.page.clone().unwrap_or_default();
-        if page.starts_with("https://") {
-            open_browser(&page);
+        if let Some(e) = auth.vault.locked() {
+            return Err(format!("{}: {e}", crate::research::LOCKED));
         }
-        status(cx, &format!("Asking you for a {name} token"));
-        let why = if page.is_empty() {
-            format!("A {name} token, so its tools act as you.")
-        } else {
-            format!("A {name} token, so its tools act as you. Make one at {page}")
-        };
+        status(cx, &format!("Asking you for your {name} {what}"));
+        let mut why = auth
+            .recipe
+            .why
+            .clone()
+            .unwrap_or_else(|| format!("A {name} {what}, so its tools act as you."));
+        if !page.is_empty() {
+            why.push_str(&format!(" Make one at {page}"));
+        }
         let asked = cx
             .host
             .ask_secret(
@@ -626,7 +659,7 @@ impl SignIn {
         let answer = match (asked, self.0.ask.clone()) {
             (Ok(v), _) => v,
             (Err(_), Some(ask)) => {
-                let prompt = format!("{name} token\n\n{why}");
+                let prompt = format!("{name} {what}\n\n{why}");
                 tokio::task::spawn_blocking(move || ask(&prompt, true))
                     .await
                     .ok()
@@ -643,6 +676,7 @@ impl SignIn {
             .map(|t| t.trim().to_string())
             .filter(|t| !t.is_empty())
             .ok_or("the user didn't give a token")?;
+        crate::packed::check(a, &token).await?;
         auth.keep(token)?;
         status(cx, &format!("Signed in to {name}"));
         Ok(format!(
@@ -656,6 +690,26 @@ pub(crate) fn open_browser(url: &str) {
     if cfg!(target_os = "macos") && std::env::var_os("THUMBS_NO_BROWSER").is_none() {
         let _ = std::process::Command::new("open").arg(url).spawn();
     }
+}
+
+/// Opens `url` where the thumbs extension is, whatever the default browser.
+/// False when there's no such browser.
+pub(crate) fn open_chrome(url: &str) -> bool {
+    const HOMES: [&str; 3] = [
+        "com.google.Chrome",
+        "com.brave.Browser",
+        "com.microsoft.edgemac",
+    ];
+    if !cfg!(target_os = "macos") || std::env::var_os("THUMBS_NO_BROWSER").is_some() {
+        return true;
+    }
+    HOMES.iter().any(|id| {
+        std::process::Command::new("open")
+            .args(["-b", id, url])
+            .stderr(std::process::Stdio::null())
+            .status()
+            .is_ok_and(|s| s.success())
+    })
 }
 
 /// `site` as a bare lowercase domain: no scheme, path, port or www.

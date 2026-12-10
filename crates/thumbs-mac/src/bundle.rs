@@ -153,13 +153,30 @@ fn sha256(file: &Path) -> io::Result<String> {
     Ok(text.split_whitespace().next().unwrap_or("").to_string())
 }
 
-/// Signs the bundle ad hoc.  The linker signs the bare binary, but that
+/// Signs the bundle: as `identity`, a Developer ID Application certificate,
+/// for release, or ad hoc.  The linker signs the bare binary, but that
 /// signature doesn't cover a bundle, and an app whose seal doesn't verify can
 /// be refused at launch on Apple silicon.
-pub fn sign(app: &Path) -> io::Result<()> {
+pub fn sign(app: &Path, extras: &[PathBuf], identity: Option<&str>) -> io::Result<()> {
+    let Some(identity) = identity else {
+        return codesign(&["--sign", "-"], app);
+    };
+    let release = ["--options", "runtime", "--timestamp", "--sign", identity];
+    // The node first, since the app's seal covers it.  It's what opens the
+    // keychain, which knows it by this identifier and the certificate's team.
+    for extra in extras.iter().filter_map(|e| e.file_name()) {
+        let id = format!("{BUNDLE_ID}.{}", extra.to_string_lossy());
+        let args = [&["--identifier", id.as_str()], &release[..]].concat();
+        codesign(&args, &app.join("Contents/MacOS").join(extra))?;
+    }
+    codesign(&release, app)
+}
+
+fn codesign(args: &[&str], path: &Path) -> io::Result<()> {
     let status = std::process::Command::new("codesign")
-        .args(["--force", "--sign", "-"])
-        .arg(app)
+        .arg("--force")
+        .args(args)
+        .arg(path)
         .status()?;
     if status.success() {
         Ok(())

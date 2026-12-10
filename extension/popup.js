@@ -7,6 +7,8 @@ function show(res) {
   $("learning").hidden = !(s && s.lesson);
   $("recording").hidden = !(s && !s.lesson);
   $("idle").hidden = !!s;
+  $("state").classList.toggle("busy", !!s);
+  $("word").textContent = s ? "Recording" : "Ready";
   if (s && s.lesson) {
     $("site").textContent = `Learning ${s.lesson.site}`;
     $("goal").textContent = s.lesson.goal || "";

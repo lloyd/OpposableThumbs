@@ -20,6 +20,7 @@ use tokio_util::sync::CancellationToken;
 
 use crate::auth::{Auth, Recipe, Vault};
 use crate::connect::{Connect, Manifest, Net};
+use crate::packed;
 use crate::{Budget, HostFns};
 
 /// A manifest is data: it gets no host functions.
@@ -39,6 +40,10 @@ pub struct Spec {
     pub description: String,
     #[serde(deserialize_with = "list")]
     pub hosts: Vec<String>,
+    /// The only requests its scripts may make, as `METHOD /path`; any, when
+    /// it's left out.
+    #[serde(default, deserialize_with = "list")]
+    pub only: Vec<String>,
     #[serde(default)]
     pub base_url: String,
     #[serde(default)]
@@ -52,15 +57,36 @@ pub struct Spec {
 
 /// One HTTP call.  `{name}` in the path takes the input of that name, and
 /// each name in `query` goes in the query string when given.
-#[derive(Clone, Debug, Default, Deserialize)]
+#[derive(Clone, Debug, Default, Deserialize, serde::Serialize)]
 pub struct Operation {
     #[serde(default = "get")]
     pub method: String,
+    #[serde(default)]
     pub path: String,
+    /// Where `path` starts, when it isn't the manifest's `base_url`.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub base: String,
+    /// A GraphQL document to post there, its input the document's variables:
+    /// exactly as given, since a server may take only those it knows.
+    /// `#persisted HASH` is one the server has the text of.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub graphql: String,
+    /// Its variables, by GraphQL type.
+    #[serde(
+        default,
+        deserialize_with = "map",
+        skip_serializing_if = "BTreeMap::is_empty"
+    )]
+    pub vars: BTreeMap<String, String>,
     #[serde(default)]
     pub description: String,
     #[serde(default, deserialize_with = "list")]
     pub query: Vec<String>,
+    #[serde(default, deserialize_with = "map")]
+    pub headers: BTreeMap<String, String>,
+    /// For scripts to call as `ops.name`, and not a tool of its own.
+    #[serde(default)]
+    pub hidden: bool,
 }
 
 /// A list, where Lua's empty table `{}` counts as an empty one.
@@ -98,6 +124,36 @@ pub struct ToolMeta {
     /// A JSON schema for the tool's input.
     #[serde(default)]
     pub input: Json,
+    /// Runs signed out, whatever the vault holds.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub public: bool,
+}
+
+/// What a manifest's Lua returns, run with no host functions.
+async fn evaluate(lua: &str, label: &str) -> Result<Json, String> {
+    let run = crate::run(
+        lua,
+        Json::Null,
+        Arc::new(NoHost),
+        Budget::default(),
+        CancellationToken::new(),
+    )
+    .await
+    .map_err(|e| format!("{label}: {e}"))?;
+    Ok(run.value)
+}
+
+async fn manifest(lua: &str, label: &str) -> Result<Spec, String> {
+    let value = evaluate(lua, label).await?;
+    let spec: Spec =
+        serde_json::from_value(value).map_err(|e| format!("{label}: bad manifest: {e}"))?;
+    let word = |c: char| c.is_ascii_alphanumeric() || c == '_';
+    if spec.name.is_empty() || !spec.name.chars().all(word) {
+        return Err(format!(
+            "{label}: an adapter's name is letters, digits and _"
+        ));
+    }
+    Ok(spec)
 }
 
 /// A loaded adapter: its spec, its saved tools' sources and its host functions.
@@ -114,32 +170,33 @@ impl Adapter {
         net: Arc<dyn Net>,
         vault: Arc<dyn Vault>,
     ) -> Result<Adapter, String> {
-        let manifest = std::fs::read_to_string(dir.join("adapter.lua"))
-            .map_err(|e| format!("{}: {e}", dir.join("adapter.lua").display()))?;
-        let value = crate::run(
-            &manifest,
-            Json::Null,
-            Arc::new(NoHost),
-            Budget::default(),
-            CancellationToken::new(),
-        )
-        .await
-        .map_err(|e| format!("{}: {e}", dir.display()))?
-        .value;
-        let spec: Spec = serde_json::from_value(value)
-            .map_err(|e| format!("{}: bad manifest: {e}", dir.display()))?;
-        if spec.name.is_empty()
-            || !spec
-                .name
-                .chars()
-                .all(|c| c.is_ascii_alphanumeric() || c == '_')
-        {
-            return Err(format!(
-                "{}: an adapter's name is letters, digits and _",
-                dir.display()
-            ));
+        Adapter::load_with(dir, net, vault, &BTreeMap::new()).await
+    }
+
+    /// `load`, where `sign_in` is the user's own sign-ins by host, which a
+    /// packed connector uses in place of the one it came with.
+    pub async fn load_with(
+        dir: &Path,
+        net: Arc<dyn Net>,
+        vault: Arc<dyn Vault>,
+        sign_in: &BTreeMap<String, String>,
+    ) -> Result<Adapter, String> {
+        let label = dir.display().to_string();
+        let folder = dir.file_name().and_then(|n| n.to_str()).unwrap_or("");
+        let mut spec = match std::fs::read_to_string(dir.join("adapter.lua")) {
+            Ok(text) => manifest(&text, &label).await?,
+            // Tools saved on a packed connector have no manifest of their own.
+            Err(_) if packed::find(folder).is_some() => Spec {
+                name: folder.into(),
+                ..Spec::default()
+            },
+            Err(e) => return Err(format!("{}: {e}", dir.join("adapter.lua").display())),
+        };
+        // What api_map found; the manifest's own come first.
+        for (name, op) in crate::api::load(dir)? {
+            spec.operations.entry(name).or_insert(op);
         }
-        let mut spec = spec;
+        let base = packed::find(&spec.name);
         // A tool saved on its own (tool_save) sits beside its Lua as
         // tools/<name>.json, so a mapped manifest never has to be rewritten.
         if let Ok(entries) = std::fs::read_dir(dir.join("tools")) {
@@ -164,6 +221,53 @@ impl Adapter {
                 std::fs::read_to_string(&path).map_err(|e| format!("{}: {e}", path.display()))?;
             sources.insert(name.clone(), src);
         }
+        match base {
+            None => Ok(Adapter::build(spec, sources, net, vault)),
+            Some(_) => {
+                let mut a = Adapter::packed(&spec.name, net, vault, sign_in).await?;
+                for (name, op) in spec.operations {
+                    a.spec.operations.entry(name).or_insert(op);
+                }
+                for (name, meta) in spec.tools {
+                    if !a.spec.tools.contains_key(&name) {
+                        a.sources.insert(name.clone(), sources[&name].clone());
+                        a.spec.tools.insert(name, meta);
+                    }
+                }
+                Ok(a)
+            }
+        }
+    }
+
+    /// A connector from the binary.
+    pub async fn packed(
+        name: &str,
+        net: Arc<dyn Net>,
+        vault: Arc<dyn Vault>,
+        sign_in: &BTreeMap<String, String>,
+    ) -> Result<Adapter, String> {
+        let p = packed::find(name).ok_or_else(|| format!("thumbs ships no {name} connector"))?;
+        let mut spec = manifest(p.manifest, name).await?;
+        if let Some(lua) = spec.hosts.iter().find_map(|h| sign_in.get(h)) {
+            let v = evaluate(&format!("return {lua}"), name).await?;
+            let recipe = serde_json::from_value(v)
+                .map_err(|e| format!("{name}: bad sign_in in the config: {e}"))?;
+            spec.auth = Some(recipe);
+        }
+        let sources = p
+            .tools
+            .iter()
+            .map(|(n, src)| (n.to_string(), src.to_string()))
+            .collect();
+        Ok(Adapter::build(spec, sources, net, vault))
+    }
+
+    fn build(
+        spec: Spec,
+        sources: BTreeMap<String, String>,
+        net: Arc<dyn Net>,
+        vault: Arc<dyn Vault>,
+    ) -> Adapter {
         let mut connect = Connect::new(
             Manifest {
                 name: spec.name.clone(),
@@ -171,14 +275,43 @@ impl Adapter {
             },
             net,
         );
+        connect.only = spec.only.clone();
         if let Some(recipe) = &spec.auth {
             connect.auth = Some(Arc::new(Auth::new(&spec.name, recipe.clone(), vault)));
         }
-        Ok(Adapter {
+        Adapter {
             spec,
             sources,
             connect,
-        })
+        }
+    }
+
+    /// The same adapter signed in from another vault.
+    pub fn with_vault(&self, vault: Arc<dyn Vault>) -> Adapter {
+        let mut connect = self.connect.clone();
+        if let Some(a) = &self.connect.auth {
+            let auth = Auth::new(&self.spec.name, a.recipe.clone(), vault);
+            connect.auth = Some(Arc::new(auth));
+        }
+        Adapter {
+            spec: self.spec.clone(),
+            sources: self.sources.clone(),
+            connect,
+        }
+    }
+
+    /// Whether the tool of this registry name always runs signed out.
+    pub fn public(&self, tool: &str) -> bool {
+        tool.strip_prefix(&format!("{}_", self.spec.name))
+            .and_then(|t| self.spec.tools.get(t))
+            .is_some_and(|m| m.public)
+    }
+
+    /// The host functions for a run in `session`, signed out where it must be.
+    pub fn connect_for(&self, session: &str) -> Connect {
+        let mut c = self.connect.clone();
+        c.signed_out |= packed::signed_out(session, &self.spec.name);
+        c
     }
 
     /// The Lua that makes operation `op`'s call, as a tool's whole source.
@@ -189,17 +322,31 @@ impl Adapter {
     /// Operation `op` as a Lua function of its input, on one line, so a
     /// script that calls it as `ops.name{...}` keeps its own line numbers.
     pub fn operation_fn(&self, op: &Operation) -> String {
+        let base = if op.base.is_empty() {
+            &self.spec.base_url
+        } else {
+            &op.base
+        };
+        if !op.graphql.is_empty() {
+            return graphql_fn(&format!("{base}{}", op.path), op);
+        }
         let query = op
             .query
             .iter()
             .map(|q| lua_str(q))
             .collect::<Vec<_>>()
             .join(", ");
+        let headers = op
+            .headers
+            .iter()
+            .map(|(k, v)| format!("[{}] = {}", lua_str(k), lua_str(v)))
+            .collect::<Vec<_>>()
+            .join(", ");
         format!(
-            r#"function(args) args = args or {{}} local function enc(s) return (string.gsub(tostring(s), "[^%w%-%._~]", function(c) return string.format("%%%02X", string.byte(c)) end)) end local path = string.gsub({path}, "{{([%w_]+)}}", function(k) return enc(args[k]) end) local q = "" for _, k in ipairs({{{query}}}) do if args[k] ~= nil then q = q .. (q == "" and "?" or "&") .. k .. "=" .. enc(args[k]) end end local req = {{method = {method}, url = {base} .. path .. q}} if args.body ~= nil then req.body = json.encode(args.body) req.headers = {{["Content-Type"] = "application/json"}} end local r = http.send(req) local ok, data = pcall(json.decode, r.body) return {{status = r.status, body = ok and data or r.body}} end"#,
+            r#"function(args) args = args or {{}} local function enc(s) return (string.gsub(tostring(s), "[^%w%-%._~]", function(c) return string.format("%%%02X", string.byte(c)) end)) end local path = string.gsub({path}, "{{([%w_]+)}}", function(k) return enc(args[k]) end) local q = "" for _, k in ipairs({{{query}}}) do if args[k] ~= nil then q = q .. (q == "" and "?" or "&") .. k .. "=" .. enc(args[k]) end end local req = {{method = {method}, url = {base} .. path .. q, headers = {{{headers}}}}} if args.body ~= nil then req.body = json.encode(args.body) req.headers["Content-Type"] = "application/json" end local r = http.send(req) local ok, data = pcall(json.decode, r.body) return {{status = r.status, body = ok and data or r.body}} end"#,
             path = lua_str(&op.path),
             method = lua_str(&op.method),
-            base = lua_str(&self.spec.base_url),
+            base = lua_str(base),
         )
     }
 
@@ -245,6 +392,15 @@ impl Adapter {
     pub fn operation_schema(&self, op: &Operation) -> Json {
         let mut props = serde_json::Map::new();
         let mut required = Vec::new();
+        if !op.graphql.is_empty() {
+            for (name, ty) in &op.vars {
+                props.insert(name.clone(), graphql_type(ty));
+                if ty.ends_with('!') {
+                    required.push(json!(name));
+                }
+            }
+            return json!({"type": "object", "properties": props, "required": required});
+        }
         let mut rest = op.path.as_str();
         while let Some(i) = rest.find('{') {
             let Some(j) = rest[i..].find('}') else { break };
@@ -263,6 +419,56 @@ impl Adapter {
             );
         }
         json!({"type": "object", "properties": props, "required": required})
+    }
+}
+
+/// Posts a GraphQL operation, its input as the variables.
+fn graphql_fn(url: &str, op: &Operation) -> String {
+    let head = op.graphql.split(['(', '{', '@']).next().unwrap_or("");
+    let name = head.split_whitespace().nth(1).unwrap_or("");
+    let ask = match op.graphql.strip_prefix("#persisted ") {
+        Some(hash) => {
+            json!({"extensions": {"persistedQuery": {"version": 1, "sha256Hash": hash.trim()}}})
+        }
+        None if name.is_empty() => json!({"query": op.graphql}),
+        None => json!({"operationName": name, "query": op.graphql}),
+    };
+    // All but the variables, which close it: {..., "variables":
+    let ask = ask.to_string();
+    let ask = format!(
+        "{},\"variables\":",
+        ask.trim_end_matches('}').to_string() + &"}".repeat(closers(&ask))
+    );
+    let headers: String = op
+        .headers
+        .iter()
+        .map(|(k, v)| format!(", [{}] = {}", lua_str(k), lua_str(v)))
+        .collect();
+    format!(
+        r#"function(args) local vars = "{{}}" for _ in pairs(args or {{}}) do vars = json.encode(args) break end local r = http.send({{method = "POST", url = {url}, headers = {{["Content-Type"] = "application/json"{headers}}}, body = {ask} .. vars .. "}}"}}) local ok, data = pcall(json.decode, r.body) return {{status = r.status, body = ok and data or r.body}} end"#,
+        url = lua_str(url),
+        ask = lua_str(&ask),
+    )
+}
+
+/// How many braces at the end of a JSON object aren't its own last one.
+fn closers(s: &str) -> usize {
+    (s.len() - s.trim_end_matches('}').len()).saturating_sub(1)
+}
+
+/// The JSON schema of a GraphQL type.  What an input or an enum holds isn't
+/// in the query, so one of those takes anything.
+fn graphql_type(ty: &str) -> Json {
+    let t = ty.trim_end_matches('!');
+    if t.starts_with('[') {
+        return json!({"type": "array", "description": ty});
+    }
+    match t {
+        "Int" => json!({"type": "integer"}),
+        "Float" => json!({"type": "number"}),
+        "Boolean" => json!({"type": "boolean"}),
+        "String" | "ID" => json!({"type": "string"}),
+        _ => json!({"description": ty}),
     }
 }
 

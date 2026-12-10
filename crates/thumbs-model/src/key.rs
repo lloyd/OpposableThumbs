@@ -30,6 +30,9 @@ fn cache() -> &'static Mutex<HashMap<String, String>> {
 /// command to fall back on.  Failing here, at startup, beats a 401 on the
 /// first turn.
 pub(crate) fn api_key(s: &ModelSettings) -> anyhow::Result<Option<String>> {
+    if let Some(key) = &s.api_key {
+        return Ok(Some(key.0.clone()));
+    }
     let var = s.api_key_env.as_deref().filter(|v| !v.is_empty());
     let cmd = s.api_key_cmd.as_deref().filter(|c| !c.trim().is_empty());
     if let Some(var) = var {

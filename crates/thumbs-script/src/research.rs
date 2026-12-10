@@ -87,9 +87,13 @@ fn budget() -> Json {
 /// own, from its config.
 const TOOLS: &[&str] = &[
     "note",
-    "github_search",
+    "github_find_repos",
+    "github_find_files",
+    "github_find_in_files",
+    "github_read_file",
     "fetch",
     "site_scan",
+    "api_map",
     "adapter_map",
     "adapter_ops",
     "adapter_write",
@@ -101,6 +105,11 @@ const TOOLS: &[&str] = &[
     "tool_save",
 ];
 
+/// What a tool says when the vault can't be read, so the model doesn't take
+/// it for empty and ask the user for everything again.
+pub(crate) const LOCKED: &str =
+    "the vault is locked, so don't ask the user for any secret; tell them this";
+
 /// What the researcher is told.  The site and the goal go at the end.
 /// Names the vault may already hold for a connection, told to the researcher.
 const SAVED: &[&str] = crate::auth::COMMON;
@@ -110,11 +119,11 @@ const LOGIN_NAMES: &[&str] = &["email", "username", "user", "login"];
 
 const TASK: &str = r#"You connect a website so an assistant can answer questions from the user's account on it. You build an adapter: a Lua manifest the harness loads, whose operations become tools, plus saved Lua tools that answer questions in one run. The harness signs in and holds every token and password; you never see one and never ask for one in words.
 
-Research first. web_search finds docs and pages; github_search finds code across public GitHub, which is where unofficial clients of a private API live (search for the API's host, its paths, or the site's name with words like client, api, scraper); fetch reads any public https URL, such as a raw source file, a README or an OpenAPI file. In order of preference:
+Research first. web_search finds docs and pages; on GitHub, where unofficial clients of a private API live, github_find_repos finds repositories (search for the site's name with words like client, api, scraper), github_find_in_files finds lines in one (the API's host, its paths, login), and github_find_files and github_read_file list and read it. GitHub is only for finding APIs here, always signed out: never sign in to it or ask for a GitHub token. fetch reads any other public https URL, such as docs or an OpenAPI file. In order of preference:
 1. An OpenAPI or Swagger description: on the site's developer pages, in the public API directory, or in a GitHub repository (the site's own, or an SDK's; fetch it from raw.githubusercontent.com). Give its URL to adapter_map as spec_url and the harness maps every operation for you.
 2. Documented REST endpoints with no description: write the manifest yourself from the docs with adapter_write, one operation per endpoint you need.
 3. No public API: the site's own web app calls a private JSON API. Look on GitHub for open source clients, scrapers, Home Assistant integrations, browser extensions or scripts that call it; their code shows the base URL, the login and the endpoints. Write the manifest from that.
-4. Nothing on GitHub: read the web app itself. Call site_scan on the app's page (where signing in leads, often app. or a path like /app or /login; fetch the home page to find it). It lists the hosts the app's JavaScript calls, its sign-in request and the endpoint paths. If a host is behind sign-in, the endpoints still show. Pick the sign-in and the calls the goal needs, write the manifest, and test live; adapter_test with live = true and http.send lets you probe an endpoint to see its shape. Scan again with scripts = [...] for chunks the first scan names, picking the ones named for your goal (Calendar, Schedule, Events), or a micro-frontend's mf-manifest.json to read its modules. When signing in is its own app (an auth URL in Config, a login. or auth. host, or where the app's Sign in leads), site_scan that app too: its code holds the OAuth client config (issuer, client id, redirect URI, scopes) and shows how each sign-in request is made, which is what the steps need.
+4. The web app itself, which beats a stale client on GitHub. Call api_map on the app's page: in one call, signed out, it finds every REST and GraphQL call in all of the app's code, with the exact query text, and makes each an operation. Find the goal's with adapter_ops and call them as ops.<operation>{...}; never make up a GraphQL query, since many servers refuse any the app doesn't send. Once signed in works, call it again with ask and check = true: it asks a GraphQL server for its whole schema and tries some reads. Use one connection name per site, so every map and recording adds to it. For the sign-in, or if the map comes back thin, call site_scan on the app's page (where signing in leads, often app. or a path like /app or /login; fetch the home page to find it). It lists the hosts the app's JavaScript calls, its sign-in request and the endpoint paths. If a host is behind sign-in, the endpoints still show. Pick the sign-in and the calls the goal needs, write the manifest, and test live; adapter_test with live = true and http.send lets you probe an endpoint to see its shape. Scan again with scripts = [...] for chunks the first scan names, picking the ones named for your goal (Calendar, Schedule, Events), or a micro-frontend's mf-manifest.json to read its modules. When signing in is its own app (an auth URL in Config, a login. or auth. host, or where the app's Sign in leads), site_scan that app too: its code holds the OAuth client config (issuer, client id, redirect URI, scopes) and shows how each sign-in request is made, which is what the steps need.
    Then sign in before hunting further: write the manifest with the sign-in and one simple call the code names (the user's profile or account, often /me, /user or /profile) and test it with adapter_test live. Signed in, probe the endpoints the code names for the goal with adapter_test live and a source of http.send calls: a path near the goal's words (events, calendar, schedule), on the API base the scan's Config gives, with date parameters if it takes them. A wrong guess costs one call; read the status and body and adjust.
 5. Only if the app's code gives nothing to go on, a sign-in you wrote and tested reports a second factor or a bot check, or you signed in and probing found no endpoint for the goal, learn it from the user's browser: call browser_teach with the page to start on, the goal, and three to five short steps saying what to click so the site calls the API the goal needs ("Open Calendar", "Go forward two weeks", "Open one game"). thumbs opens Chrome on the site, the user clicks through while it records, and a builder writes and tests the adapter; the user stays signed in as themselves. Don't ask them to install or record anything in words: the page it opens tells them.
 
@@ -147,14 +156,12 @@ A tool script reads the global `args` and returns its answer. Call operations as
 Test with adapter_test with live = true and fix until the goal's tool gives the right answer. Then reply with: the tools you made and what each answers, the live answer to the goal, and anything the user still has to do. Then stop.
 "#;
 
-/// `adapter_research`, `credential_ask`, `note`, `github_search`, `fetch`
-/// and `site_scan`.
+/// `adapter_research`, `credential_ask`, `note`, `fetch` and `site_scan`.
 pub fn tools(learn: Arc<Learn>) -> Vec<Arc<dyn Tool>> {
     vec![
         Arc::new(Research(learn.clone())),
         Arc::new(CredentialAsk(learn.clone())),
         Arc::new(Note),
-        Arc::new(GithubSearch(learn.clone())),
         Arc::new(Fetch(learn.clone())),
         Arc::new(crate::scan::SiteScan(learn)),
     ]
@@ -163,8 +170,6 @@ pub fn tools(learn: Arc<Learn>) -> Vec<Arc<dyn Tool>> {
 /// What `fetch` reads of a page at most, and shows of it.
 const FETCH_MAX: usize = 4 * 1024 * 1024;
 const FETCH_SHOW: usize = 40_000;
-/// Code search results shown.
-const HITS: usize = 15;
 
 /// Whether `url` is one `fetch` may read: public https, or loopback for tests.
 pub(crate) fn fetchable(url: &str) -> bool {
@@ -233,7 +238,7 @@ impl Tool for Fetch {
         }
         let resp = match self
             .0
-            .net
+            .web()
             .send(&HttpRequest {
                 method: "GET".into(),
                 url: url.into(),
@@ -269,120 +274,6 @@ impl Tool for Fetch {
             String::new()
         };
         ToolResult::ok(format!("{cut}{more}"))
-    }
-}
-
-struct GithubSearch(Arc<Learn>);
-
-#[async_trait]
-impl Tool for GithubSearch {
-    fn spec(&self) -> ToolSpec {
-        spec(
-            "github_search",
-            "Search code across public GitHub, with the user's GitHub sign-in. Finds the files \
-             that call a site's API: give a host such as api.example.com, a path, or words like \
-             \"example client\". Returns repositories, paths, matching lines and a raw URL for \
-             fetch.",
-            json!({
-                "type": "object",
-                "properties": {
-                    "query": {"type": "string", "description": "GitHub code search syntax, such as \"app.example.com/api\" language:python"}
-                },
-                "required": ["query"]
-            }),
-        )
-    }
-
-    async fn call(&self, cx: ToolCx, input: Json) -> ToolResult {
-        let q = input["query"].as_str().unwrap_or("").trim();
-        if q.is_empty() {
-            return ToolResult::err("github_search needs a query");
-        }
-        // Code search wants a signed-in user; the GitHub connection's token
-        // serves, and the model never sees it.
-        let Some(token) = self.0.vault.get("github", "token") else {
-            return ToolResult::err(
-                "GitHub code search needs the user's GitHub token: call credential_ask with \
-                 connection github and name token, url https://github.com/settings/tokens",
-            );
-        };
-        let url = format!(
-            "https://api.github.com/search/code?per_page={HITS}&q={}",
-            crate::map::encode(q)
-        );
-        let resp = self
-            .0
-            .net
-            .send(&HttpRequest {
-                method: "GET".into(),
-                url,
-                headers: vec![
-                    (
-                        "Accept".into(),
-                        "application/vnd.github.text-match+json".into(),
-                    ),
-                    ("Authorization".into(), format!("Bearer {token}")),
-                    ("User-Agent".into(), "thumbs-researcher".into()),
-                ],
-                body: None,
-            })
-            .await;
-        let resp = match resp {
-            Ok(r) => r,
-            Err(e) => {
-                return ToolResult::err(format!("GitHub search: {}", e.replace(&token, "***")));
-            }
-        };
-        forward(
-            &cx,
-            "http",
-            &format!("GET api.github.com/search/code -> {}", resp.status),
-        );
-        let body: Json = serde_json::from_str(&resp.body).unwrap_or_default();
-        if resp.status >= 400 {
-            return ToolResult::err(format!(
-                "GitHub search answered {}: {}",
-                resp.status,
-                body["message"].as_str().unwrap_or("")
-            ));
-        }
-        let items = body["items"].as_array().cloned().unwrap_or_default();
-        crate::map::status(
-            &cx,
-            &format!("Searched GitHub for {q}: {} files", body["total_count"]),
-        );
-        let mut out = format!(
-            "{} files match; the first {}:\n",
-            body["total_count"],
-            items.len()
-        );
-        for it in &items {
-            let repo = it["repository"]["full_name"].as_str().unwrap_or("");
-            let path = it["path"].as_str().unwrap_or("");
-            let raw = it["html_url"]
-                .as_str()
-                .unwrap_or("")
-                .replacen(
-                    "https://github.com/",
-                    "https://raw.githubusercontent.com/",
-                    1,
-                )
-                .replacen("/blob/", "/", 1);
-            out.push_str(&format!("\n{repo}  {path}\n  raw: {raw}\n"));
-            for m in it["text_matches"].as_array().into_iter().flatten().take(2) {
-                let frag: String = m["fragment"]
-                    .as_str()
-                    .unwrap_or("")
-                    .split_whitespace()
-                    .collect::<Vec<_>>()
-                    .join(" ")
-                    .chars()
-                    .take(200)
-                    .collect();
-                out.push_str(&format!("  | {frag}\n"));
-            }
-        }
-        ToolResult::ok(out)
     }
 }
 
@@ -506,7 +397,7 @@ impl Tool for CredentialAsk {
                     "connection": {"type": "string"},
                     "name": {"type": "string", "description": "token, or cred:email, cred:password ..."},
                     "why": {"type": "string", "description": "One line for the user: what it is and where to find it"},
-                    "url": {"type": "string", "description": "The https page where the user gets it, opened for them"},
+                    "url": {"type": "string", "description": "The https page where the user gets it, linked in the prompt"},
                     "again": {"type": "boolean", "description": "Ask even though the vault holds one, because signing in with it failed"}
                 },
                 "required": ["connection", "name", "why"]
@@ -527,7 +418,16 @@ impl Tool for CredentialAsk {
                 "credential_ask needs a connection and a name: token or cred:<field>",
             );
         }
+        if crate::packed::reserved(connection) {
+            return ToolResult::err(format!(
+                "{connection} ships with thumbs and has its own sign-in: call sign_in, and only if the \
+                 user asked for something from their account there"
+            ));
+        }
         let field = name.strip_prefix("cred:").unwrap_or("token");
+        if let Some(e) = self.0.vault.locked() {
+            return ToolResult::err(format!("{LOCKED}: {e}"));
+        }
         // Kept from before, or stored by the user themselves: don't ask twice.
         let again = input["again"].as_bool().unwrap_or(false);
         if !again && self.0.vault.get(connection, name).is_some() {
@@ -551,9 +451,12 @@ impl Tool for CredentialAsk {
                 ));
             }
         }
-        if let Some(url) = input["url"].as_str().filter(|u| u.starts_with("https://")) {
-            crate::map::open_browser(url);
-        }
+        // The prompt links to the page; a window nobody asked for is not
+        // opened over what the user is doing.
+        let why = &match input["url"].as_str().filter(|u| u.starts_with("https://")) {
+            Some(url) if !why.contains(url) => format!("{why} {url}"),
+            _ => why.to_string(),
+        };
         let hidden = !matches!(field, "email" | "username" | "user" | "login");
         let what = field.replace('_', " ");
         crate::map::status(&cx, &format!("Asking you for your {connection} {what}"));
@@ -566,7 +469,7 @@ impl Tool for CredentialAsk {
                 thumbs_core::SecretAsk {
                     connection: connection.into(),
                     name: name.into(),
-                    why: why.into(),
+                    why: why.clone(),
                     hidden,
                 },
             )
@@ -582,7 +485,7 @@ impl Tool for CredentialAsk {
             }
             (Err(_), None) => {
                 let hint = if cfg!(target_os = "macos") {
-                    format!("security add-generic-password -s thumbs:{connection} -a {name} -w")
+                    "open the thumbs app, which asks for it".to_string()
                 } else {
                     format!("~/.thumbs/vault.json, under {connection} / {name}")
                 };

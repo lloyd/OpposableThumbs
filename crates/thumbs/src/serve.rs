@@ -78,12 +78,22 @@ pub async fn node(cf: &ConfigFlags, a: NodeArgs) -> anyhow::Result<()> {
             let put: thumbs_script::capture::Put =
                 serde_json::from_value(msg).map_err(|e| format!("bad capture.put: {e}"))?;
             let name = put.capture.clone();
+            let script = put.exchange.is_script();
             let line = format!("{} {}", put.exchange.method, put.exchange.url);
+            let lesson = desk.get(&name);
+            let site = lesson.as_ref().map(|l| l.url.as_str());
             // The signed-in session, before cleaning takes it out.
-            let session =
-                thumbs_script::teach::keep_session(&store, vault.as_ref(), &name, &put.exchange)?;
+            let session = thumbs_script::teach::keep_session(
+                &store,
+                vault.as_ref(),
+                &name,
+                site,
+                &put.exchange,
+            )?;
             let moved = store.put_into(put, vault.as_ref())?;
-            desk.saw(&name);
+            if !script {
+                desk.saw(&name);
+            }
             Ok(format!(
                 "kept {line}, {moved} secrets moved to the vault{}",
                 if session { ", session kept" } else { "" }

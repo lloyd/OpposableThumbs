@@ -1,0 +1,842 @@
+//! The model accounts a user connects: an Anthropic or OpenAI API key, or a
+//! ChatGPT plan.  Keys and tokens live in the vault (rule 28); which account
+//! answers, and with which model, is in `~/.thumbs/accounts.json`.  A config
+//! that names a model wins, and then none of this is used.
+
+mod chatgpt;
+#[cfg(test)]
+mod tests;
+
+use std::collections::HashMap;
+use std::path::PathBuf;
+use std::sync::{Arc, Mutex, RwLock};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+
+use anyhow::{Context, anyhow, bail};
+use async_trait::async_trait;
+use serde::{Deserialize, Serialize};
+use serde_json::Value;
+use thumbs_core::{ChatMessage, ChatRequest, ChatResponse, Model, ModelConfig, Role};
+use thumbs_model::{ModelSettings, Responses, Token};
+use thumbs_proto::{Account, AccountAsk, Attempt, FoundKey, Hidden, ModelChoice, ServerMsg};
+use thumbs_script::auth::Vault;
+use thumbs_script::connect::Net;
+use thumbs_script::net::RealNet;
+use tokio::sync::mpsc::UnboundedSender;
+
+pub const ANTHROPIC: &str = "anthropic";
+pub const OPENAI: &str = "openai";
+pub const CHATGPT: &str = "chatgpt";
+
+/// Marks a model config nobody chose, which a connected account answers for.
+const MARK: &str = "account";
+/// The vault's shelf for these.  No adapter can have this name, so no script
+/// can spend a key.
+const SHELF: &str = "@model";
+/// How an API key's label starts; its last characters follow.
+const KEY_ENDS: &str = "key ends ";
+/// The Claude models to answer with, best first.  Others follow as listed.
+const CLAUDE: &[&str] = &["claude-opus-5-5", "claude-sonnet-5-5", "claude-haiku-5-5"];
+
+/// Leaves the model to the connected account.
+pub fn mark(cfg: &mut ModelConfig) {
+    cfg.extra.insert(MARK.into(), true.into());
+}
+
+/// Whether the account answers for `cfg`: a session that names its own model
+/// keeps it.
+pub fn marked(cfg: &ModelConfig) -> bool {
+    let d = ModelConfig::default();
+    cfg.extra.get(MARK) == Some(&Value::Bool(true))
+        && (&cfg.kind, &cfg.base_url, &cfg.model) == (&d.kind, &d.base_url, &d.model)
+}
+
+/// Where each service is, so a test can stand in for it.
+#[derive(Clone)]
+struct Urls {
+    anthropic: String,
+    openai: String,
+    auth: String,
+    local: String,
+}
+
+impl Default for Urls {
+    fn default() -> Urls {
+        Urls {
+            anthropic: "https://api.anthropic.com".into(),
+            openai: "https://api.openai.com/v1".into(),
+            auth: "https://auth.openai.com".into(),
+            local: ModelConfig::default().base_url,
+        }
+    }
+}
+
+#[derive(Serialize, Deserialize, Clone, Default)]
+#[serde(default)]
+struct Saved {
+    active: String,
+    accounts: Vec<Account>,
+    /// Keys in the shell the user doesn't want offered, by provider.
+    ignored: Vec<String>,
+    /// This machine, to OpenAI.
+    host_id: String,
+    chatgpt: Option<chatgpt::Registration>,
+}
+
+#[derive(Default)]
+struct State {
+    saved: Saved,
+    /// Counts up as what answers changes, so sessions rebuild their model.
+    turn: u64,
+    /// Keys read from the vault, which may put up a dialog.
+    keys: HashMap<String, Hidden>,
+    attempt: Option<Attempt>,
+    attempts: u64,
+    task: Option<tokio::task::AbortHandle>,
+    clients: Vec<UnboundedSender<ServerMsg>>,
+    found: Option<Vec<(FoundKey, Hidden)>>,
+    local: bool,
+}
+
+/// Takes a provider and how its key ends, if it has one.
+type KeysHook = Box<dyn Fn(&str, Option<String>) + Send + Sync>;
+
+pub struct Accounts {
+    managed: bool,
+    file: PathBuf,
+    vault: Arc<dyn Vault>,
+    http: reqwest::Client,
+    /// What the connectors that check keys go out on.
+    net: Arc<dyn Net>,
+    /// Told each API key's last characters, so a question about spend knows
+    /// which key is meant.
+    keys_hook: Mutex<Option<KeysHook>>,
+    urls: Urls,
+    state: Mutex<State>,
+    /// The plan's access token, which is renewed under whoever uses it.
+    plan: Token,
+    expires: Mutex<u64>,
+    renewing: tokio::sync::Mutex<()>,
+}
+
+impl Accounts {
+    pub fn new(
+        dir: PathBuf,
+        vault: Arc<dyn Vault>,
+        managed: bool,
+    ) -> anyhow::Result<Arc<Accounts>> {
+        Accounts::at(dir, vault, managed, Urls::default())
+    }
+
+    fn at(
+        dir: PathBuf,
+        vault: Arc<dyn Vault>,
+        managed: bool,
+        urls: Urls,
+    ) -> anyhow::Result<Arc<Accounts>> {
+        let file = dir.join("accounts.json");
+        let saved = match std::fs::read_to_string(&file) {
+            Ok(t) => serde_json::from_str(&t)
+                .with_context(|| format!("can't parse {}", file.display()))?,
+            Err(_) => Saved::default(),
+        };
+        Ok(Arc::new(Accounts {
+            managed,
+            file,
+            vault,
+            http: reqwest::Client::builder()
+                .connect_timeout(Duration::from_secs(10))
+                .timeout(Duration::from_secs(60))
+                .redirect(reqwest::redirect::Policy::none())
+                .build()?,
+            net: Arc::new(RealNet::new().map_err(|e| anyhow!(e))?),
+            keys_hook: Mutex::new(None),
+            urls,
+            state: Mutex::new(State {
+                saved,
+                ..State::default()
+            }),
+            plan: Arc::new(RwLock::new(Hidden(String::new()))),
+            expires: Mutex::new(0),
+            renewing: tokio::sync::Mutex::new(()),
+        }))
+    }
+
+    fn state(&self) -> std::sync::MutexGuard<'_, State> {
+        self.state.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// Answers a client's ask.  Needs a tokio runtime.
+    pub fn ask(self: &Arc<Self>, ask: AccountAsk, client: UnboundedSender<ServerMsg>) {
+        {
+            let mut s = self.state();
+            if !s.clients.iter().any(|c| c.same_channel(&client)) {
+                s.clients.push(client.clone());
+            }
+        }
+        let me = self.clone();
+        match ask {
+            AccountAsk::Status => {
+                tokio::spawn(async move { me.look().await });
+            }
+            AccountAsk::Key { provider, key } => self.start(provider.clone(), async move {
+                me.connect_key(&provider, key).await
+            }),
+            AccountAsk::Found { provider } => {
+                let key = self
+                    .state()
+                    .found
+                    .iter()
+                    .flatten()
+                    .find(|(f, _)| f.provider == provider)
+                    .map(|(_, k)| k.clone());
+                self.start(provider.clone(), async move {
+                    let key =
+                        key.ok_or_else(|| anyhow!("that key isn't in your shell any more"))?;
+                    me.connect_key(&provider, key).await
+                });
+            }
+            AccountAsk::SignIn => {
+                self.start(CHATGPT.into(), async move { me.connect_chatgpt().await })
+            }
+            AccountAsk::Stop => {
+                {
+                    let mut s = self.state();
+                    if let Some(t) = s.task.take() {
+                        t.abort();
+                    }
+                    s.attempt = None;
+                }
+                self.tell();
+            }
+            AccountAsk::Ignore { provider } => {
+                self.change(client, |s| {
+                    if !s.ignored.contains(&provider) {
+                        s.ignored.push(provider);
+                    }
+                });
+            }
+            AccountAsk::Use { provider, model } => {
+                self.change(client, |s| {
+                    let Some(a) = s.accounts.iter_mut().find(|a| a.provider == provider) else {
+                        return;
+                    };
+                    if a.models.iter().any(|m| m.id == model) {
+                        a.model = model;
+                    }
+                    s.active = provider;
+                });
+            }
+            AccountAsk::Remove { provider } => {
+                tokio::spawn(async move {
+                    if let Err(e) = me.remove(&provider).await {
+                        let _ = client.send(ServerMsg::Error {
+                            message: format!("{e:#}"),
+                        });
+                    }
+                    me.tell();
+                });
+            }
+        }
+    }
+
+    /// Makes a change, keeps it and tells everyone.
+    fn change(&self, client: UnboundedSender<ServerMsg>, f: impl FnOnce(&mut Saved)) {
+        if let Err(e) = self.save(f) {
+            let _ = client.send(ServerMsg::Error {
+                message: format!("{e:#}"),
+            });
+        }
+        self.tell();
+    }
+
+    fn save(&self, f: impl FnOnce(&mut Saved)) -> anyhow::Result<()> {
+        let mut s = self.state();
+        let mut next = s.saved.clone();
+        f(&mut next);
+        if let Some(dir) = self.file.parent() {
+            std::fs::create_dir_all(dir)?;
+        }
+        let tmp = self.file.with_extension("tmp");
+        let mut opts = std::fs::OpenOptions::new();
+        opts.write(true).create(true).truncate(true);
+        #[cfg(unix)]
+        std::os::unix::fs::OpenOptionsExt::mode(&mut opts, 0o600);
+        let text = serde_json::to_string_pretty(&next)?;
+        std::io::Write::write_all(&mut opts.open(&tmp)?, text.as_bytes())?;
+        std::fs::rename(&tmp, &self.file)
+            .with_context(|| format!("can't write {}", self.file.display()))?;
+        s.saved = next;
+        s.turn += 1;
+        drop(s);
+        self.tell_keys();
+        Ok(())
+    }
+
+    pub fn on_keys(&self, hook: KeysHook) {
+        *self.keys_hook.lock().unwrap_or_else(|e| e.into_inner()) = Some(hook);
+        self.tell_keys();
+    }
+
+    fn tell_keys(&self) {
+        let accounts = self.state().saved.accounts.clone();
+        let hook = self.keys_hook.lock().unwrap_or_else(|e| e.into_inner());
+        let Some(hook) = hook.as_ref() else { return };
+        for provider in [ANTHROPIC, OPENAI] {
+            let a = accounts.iter().find(|a| a.provider == provider);
+            hook(
+                provider,
+                a.and_then(|a| a.label.strip_prefix(KEY_ENDS))
+                    .map(str::to_string),
+            );
+        }
+    }
+
+    /// What a client may know: everything but the keys.
+    fn status(&self) -> thumbs_proto::Accounts {
+        let s = self.state();
+        let has = |p: &str| s.saved.accounts.iter().any(|a| a.provider == p);
+        thumbs_proto::Accounts {
+            managed: self.managed,
+            local: s.local,
+            active: s.saved.active.clone(),
+            connected: s.saved.accounts.clone(),
+            found: s
+                .found
+                .iter()
+                .flatten()
+                .map(|(f, _)| f.clone())
+                .filter(|f| !has(&f.provider) && !s.saved.ignored.contains(&f.provider))
+                .collect(),
+            attempt: s.attempt.clone(),
+        }
+    }
+
+    fn tell(&self) {
+        let msg = ServerMsg::Accounts(Box::new(self.status()));
+        self.state().clients.retain(|c| c.send(msg.clone()).is_ok());
+    }
+
+    /// Looks for a local model and for keys in the shell, then says what
+    /// there is.
+    async fn look(&self) {
+        if !self.managed {
+            return self.tell();
+        }
+        let probe = self
+            .http
+            .get(format!("{}/models", self.urls.local))
+            .timeout(Duration::from_millis(500))
+            .send()
+            .await;
+        let local = match probe {
+            Ok(r) => r.text().await.is_ok_and(|t| t.contains("\"data\"")),
+            Err(_) => false,
+        };
+        let looked = {
+            let mut s = self.state();
+            s.local = local;
+            s.found.is_some()
+        };
+        self.tell();
+        if !looked {
+            let found = shell_keys().await;
+            self.state().found = Some(found);
+            self.tell();
+        }
+    }
+
+    /// Runs an attempt to connect, in place of any other under way.
+    fn start(
+        self: &Arc<Self>,
+        provider: String,
+        work: impl Future<Output = anyhow::Result<u64>> + Send + 'static,
+    ) {
+        let id = {
+            let mut s = self.state();
+            if let Some(t) = s.task.take() {
+                t.abort();
+            }
+            s.attempts += 1;
+            s.attempt = Some(Attempt {
+                id: s.attempts,
+                provider,
+                state: "checking".into(),
+                ..Attempt::default()
+            });
+            s.attempts
+        };
+        self.tell();
+        let me = self.clone();
+        let task = tokio::spawn(async move {
+            let r = work.await;
+            me.attempt(id, |a| match r {
+                Ok(ms) => {
+                    a.state = "done".into();
+                    a.ms = Some(ms);
+                }
+                Err(e) => {
+                    a.state = "failed".into();
+                    a.error = Some(format!("{e:#}"));
+                }
+            });
+        });
+        self.state().task = Some(task.abort_handle());
+    }
+
+    /// Updates attempt `id`, if it's still the one under way.
+    fn attempt(&self, id: u64, f: impl FnOnce(&mut Attempt)) {
+        match &mut self.state().attempt {
+            Some(a) if a.id == id => f(a),
+            _ => return,
+        }
+        self.tell();
+    }
+
+    async fn connect_key(&self, provider: &str, key: Hidden) -> anyhow::Result<u64> {
+        let key = Hidden(key.0.trim().to_string());
+        looks_right(provider, &key.0)?;
+        let models = self.models(provider, &key).await?;
+        let (model, ms) = self.try_models(provider, &key, &models).await?;
+        self.keep(provider, &key.0).await?;
+        self.connected(Account {
+            provider: provider.into(),
+            label: format!("{KEY_ENDS}{}", ends(&key.0)),
+            model,
+            models,
+        })?;
+        Ok(ms)
+    }
+
+    /// Adds or replaces an account, and answers with it.
+    fn connected(&self, mut a: Account) -> anyhow::Result<()> {
+        self.save(|s| {
+            if let Some(old) = s.accounts.iter().find(|o| o.provider == a.provider)
+                && a.models.iter().any(|m| m.id == old.model)
+            {
+                a.model = old.model.clone();
+            }
+            s.active = a.provider.clone();
+            s.accounts.retain(|o| o.provider != a.provider);
+            s.accounts.push(a);
+            s.accounts.sort_by(|a, b| a.provider.cmp(&b.provider));
+        })
+    }
+
+    /// Keeps a secret in the vault and in hand.
+    async fn keep(&self, provider: &str, value: &str) -> anyhow::Result<()> {
+        let (vault, p, v) = (self.vault.clone(), provider.to_string(), value.to_string());
+        tokio::task::spawn_blocking(move || vault.set(SHELF, &p, &v))
+            .await?
+            .map_err(|e| anyhow!("couldn't save it: {e}"))?;
+        self.state()
+            .keys
+            .insert(provider.into(), Hidden(value.into()));
+        Ok(())
+    }
+
+    async fn key(&self, provider: &str) -> anyhow::Result<Hidden> {
+        if let Some(k) = self.state().keys.get(provider) {
+            return Ok(k.clone());
+        }
+        let k = self.vaulted(provider).await?;
+        self.state().keys.insert(provider.into(), k.clone());
+        Ok(k)
+    }
+
+    async fn vaulted(&self, provider: &str) -> anyhow::Result<Hidden> {
+        let (vault, p) = (self.vault.clone(), provider.to_string());
+        let (got, locked) = tokio::task::spawn_blocking(move || {
+            let got = vault.get(SHELF, &p);
+            let locked = if got.is_none() { vault.locked() } else { None };
+            (got, locked)
+        })
+        .await?;
+        if let Some(e) = locked {
+            return Err(anyhow!("thumbs couldn't unlock its vault: {e}"));
+        }
+        got.map(Hidden).ok_or_else(|| {
+            anyhow!(
+                "the {} sign-in isn't in the vault: connect it again under Models",
+                brand(provider)
+            )
+        })
+    }
+
+    async fn remove(&self, provider: &str) -> anyhow::Result<()> {
+        if provider == CHATGPT {
+            self.revoke().await;
+        }
+        let (vault, p) = (self.vault.clone(), provider.to_string());
+        tokio::task::spawn_blocking(move || vault.remove(SHELF, &p))
+            .await?
+            .map_err(|e| anyhow!("couldn't remove it: {e}"))?;
+        self.state().keys.remove(provider);
+        self.save(|s| {
+            s.accounts.retain(|a| a.provider != provider);
+            if provider == CHATGPT {
+                s.chatgpt = None;
+            }
+            if s.active == provider {
+                s.active = s
+                    .accounts
+                    .first()
+                    .map(|a| a.provider.clone())
+                    .unwrap_or_default();
+            }
+        })
+    }
+
+    /// The models a key or token can use, the one to start with first.
+    async fn models(&self, provider: &str, key: &Hidden) -> anyhow::Result<Vec<ModelChoice>> {
+        let (connector, at) = match provider {
+            ANTHROPIC => (ANTHROPIC, self.urls.anthropic.as_str()),
+            _ => (OPENAI, self.urls.openai.trim_end_matches("/v1")),
+        };
+        // Only a test's services are anywhere but where the connector says.
+        let base = at.starts_with("http://127.0.0.1").then_some(at);
+        let (status, v) = thumbs_script::packed::models(connector, &key.0, base, self.net.clone())
+            .await
+            .map_err(|e| anyhow!("couldn't reach {}: {e}", brand(provider)))?;
+        match status {
+            200 => {}
+            401 => bail!(
+                "{} didn't accept that key. Check it was copied whole and is still active.",
+                brand(provider)
+            ),
+            _ => bail!("{} answered {status}: {}", brand(provider), message(&v)),
+        }
+        let models = match provider {
+            ANTHROPIC => claude_models(&v),
+            CHATGPT => plan_models(&v),
+            _ => gpt_models(&v),
+        };
+        if models.is_empty() {
+            bail!("{} lists no models this account can use", brand(provider));
+        }
+        Ok(models)
+    }
+
+    /// Asks a model something small, to know it answers.  A listed model can
+    /// still be out of reach, so the first few get a chance.
+    async fn try_models(
+        &self,
+        provider: &str,
+        key: &Hidden,
+        models: &[ModelChoice],
+    ) -> anyhow::Result<(String, u64)> {
+        let mut last = anyhow!("no model answered");
+        for m in models.iter().take(3) {
+            let started = Instant::now();
+            let token = Arc::new(RwLock::new(key.clone()));
+            let req = ChatRequest {
+                messages: vec![
+                    ChatMessage::new(Role::System, "Answer in one word."),
+                    ChatMessage::new(Role::User, "Say ok."),
+                ],
+                tools: vec![],
+            };
+            match self
+                .build(provider, &m.id, token, Some(64))?
+                .complete(&req, &mut |_| {})
+                .await
+            {
+                Ok(_) => return Ok((m.id.clone(), started.elapsed().as_millis() as u64)),
+                Err(e) => last = plain(provider, e),
+            }
+        }
+        Err(last)
+    }
+
+    fn build(
+        &self,
+        provider: &str,
+        model: &str,
+        token: Token,
+        max_tokens: Option<u32>,
+    ) -> anyhow::Result<Arc<dyn Model>> {
+        if provider != ANTHROPIC {
+            let plan = provider == CHATGPT;
+            return Ok(Arc::new(Responses::new(
+                &self.urls.openai,
+                model,
+                token,
+                plan,
+            )?));
+        }
+        let key = token.read().unwrap_or_else(|e| e.into_inner()).clone();
+        thumbs_model::from_settings(&ModelSettings {
+            kind: "anthropic".into(),
+            base_url: self.urls.anthropic.clone(),
+            model: model.into(),
+            api_key: Some(key),
+            max_tokens,
+            ..ModelSettings::default()
+        })
+    }
+
+    /// Which account answers now: its change count, provider and model.
+    fn pick(&self) -> Option<(u64, String, String)> {
+        let s = self.state();
+        let a = s
+            .saved
+            .accounts
+            .iter()
+            .find(|a| a.provider == s.saved.active)?;
+        Some((s.turn, a.provider.clone(), a.model.clone()))
+    }
+
+    /// A model that answers with whatever account is connected when it's
+    /// called, and with `local` when none is.
+    pub fn model(self: &Arc<Self>, local: Arc<dyn Model>) -> Arc<dyn Model> {
+        Arc::new(Connected {
+            accounts: self.clone(),
+            local,
+            built: Mutex::new(None),
+        })
+    }
+}
+
+/// One session's model.  The client it builds holds that session's thinking,
+/// so it lasts until the account changes.
+struct Connected {
+    accounts: Arc<Accounts>,
+    local: Arc<dyn Model>,
+    built: Mutex<Option<(u64, Arc<dyn Model>)>>,
+}
+
+#[async_trait]
+impl Model for Connected {
+    fn name(&self) -> String {
+        match self.accounts.pick() {
+            Some((_, _, model)) => model,
+            None => self.local.name(),
+        }
+    }
+
+    async fn complete(
+        &self,
+        req: &ChatRequest,
+        on_delta: &mut (dyn for<'a> FnMut(&'a str) + Send),
+    ) -> anyhow::Result<ChatResponse> {
+        let Some((turn, provider, model)) = self.accounts.pick() else {
+            return self
+                .local
+                .complete(req, on_delta)
+                .await
+                .context("no model is connected, and the local one didn't answer");
+        };
+        if provider == CHATGPT {
+            self.accounts.renew().await?;
+        }
+        let built = self.built.lock().unwrap_or_else(|e| e.into_inner()).clone();
+        let m = match built {
+            Some((t, m)) if t == turn => m,
+            _ => {
+                let token = match provider.as_str() {
+                    CHATGPT => self.accounts.plan.clone(),
+                    _ => Arc::new(RwLock::new(self.accounts.key(&provider).await?)),
+                };
+                let m = self.accounts.build(&provider, &model, token, None)?;
+                *self.built.lock().unwrap_or_else(|e| e.into_inner()) = Some((turn, m.clone()));
+                m
+            }
+        };
+        m.complete(req, on_delta)
+            .await
+            .map_err(|e| plain(&provider, e))
+    }
+}
+
+fn brand(provider: &str) -> &'static str {
+    match provider {
+        ANTHROPIC => "Anthropic",
+        CHATGPT => "ChatGPT",
+        _ => "OpenAI",
+    }
+}
+
+/// An error in words that say what to do, for the few a user can fix.
+fn plain(provider: &str, e: anyhow::Error) -> anyhow::Error {
+    let text = format!("{e:#}");
+    let has = |s: &str| text.contains(s);
+    if has("subscription_sharing_usage_limit_exceeded") {
+        anyhow!(
+            "your ChatGPT plan's usage for thumbs has run out. See https://chatgpt.com/settings/usage, or use another account under Models"
+        )
+    } else if has("subscription_sharing_user_not_eligible") {
+        anyhow!("ChatGPT doesn't allow plan usage for this account. Use an OpenAI API key instead")
+    } else if has("credit balance is too low") {
+        anyhow!(
+            "the key works, but its account has no credit. Add some under Billing at platform.claude.com"
+        )
+    } else if has("insufficient_quota") {
+        anyhow!(
+            "the key works, but its account has no credit. Add some under Billing at platform.openai.com"
+        )
+    } else if has("401 Unauthorized") {
+        anyhow!(
+            "{} didn't accept the sign-in: connect it again under Models",
+            brand(provider)
+        )
+    } else {
+        e
+    }
+}
+
+/// Catches a key pasted in the wrong place before it's sent anywhere.
+fn looks_right(provider: &str, key: &str) -> anyhow::Result<()> {
+    let claude = key.starts_with("sk-ant-");
+    match provider {
+        ANTHROPIC if key.starts_with("sk-ant-oat") => {
+            bail!("that's a Claude sign-in token, not an API key. Make a key in Console")
+        }
+        ANTHROPIC if !claude => bail!("that isn't an Anthropic key: they start with sk-ant-"),
+        OPENAI if claude => bail!("that's an Anthropic key, not an OpenAI one"),
+        OPENAI if !key.starts_with("sk-") => {
+            bail!("that isn't an OpenAI key: they start with sk-")
+        }
+        ANTHROPIC | OPENAI => {}
+        _ => bail!("{provider:?} doesn't take a key"),
+    }
+    if !key.chars().all(|c| c.is_ascii_graphic()) {
+        bail!("that key has a space or line break in it: copy it again");
+    }
+    Ok(())
+}
+
+fn ends(key: &str) -> String {
+    let n = key.chars().count();
+    key.chars().skip(n.saturating_sub(4)).collect()
+}
+
+/// What an error body says.
+fn message(v: &Value) -> String {
+    [
+        &v["error"]["message"],
+        &v["error_description"],
+        &v["detail"],
+        &v["error"],
+    ]
+    .iter()
+    .find_map(|m| m.as_str())
+    .unwrap_or("no reason given")
+    .chars()
+    .take(300)
+    .collect()
+}
+
+fn choices<'a>(
+    v: &'a Value,
+    list: &str,
+    id: &str,
+) -> impl Iterator<Item = (&'a Value, ModelChoice)> {
+    let id = id.to_string();
+    v[list]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(move |m| {
+            let id = m[id.as_str()].as_str()?.to_string();
+            let name = m["display_name"].as_str().unwrap_or(&id);
+            let name = name.strip_prefix("Claude ").unwrap_or(name).to_string();
+            Some((m, ModelChoice { id, name }))
+        })
+}
+
+fn claude_models(v: &Value) -> Vec<ModelChoice> {
+    let mut all: Vec<ModelChoice> = choices(v, "data", "id").map(|(_, c)| c).collect();
+    all.sort_by_key(|m| {
+        CLAUDE
+            .iter()
+            .position(|c| m.id.starts_with(c))
+            .unwrap_or(CLAUDE.len())
+    });
+    all.truncate(12);
+    all
+}
+
+fn plan_models(v: &Value) -> Vec<ModelChoice> {
+    choices(v, "models", "slug")
+        .filter(|(m, _)| m["visibility"] == "list")
+        .map(|(_, c)| c)
+        .collect()
+}
+
+/// The models of a key that chat, newest first and the small ones last.  The
+/// list names everything OpenAI serves, speech and pictures too.
+fn gpt_models(v: &Value) -> Vec<ModelChoice> {
+    const OTHER: &[&str] = &[
+        "audio",
+        "realtime",
+        "image",
+        "tts",
+        "transcribe",
+        "search",
+        "instruct",
+        "chat",
+        "-20",
+        "gpt-3",
+        "gpt-4",
+    ];
+    const SMALL: &[&str] = &["mini", "nano", "pro"];
+    let mut all: Vec<(bool, i64, ModelChoice)> = choices(v, "data", "id")
+        .filter(|(_, c)| c.id.starts_with("gpt-") && !OTHER.iter().any(|o| c.id.contains(o)))
+        .map(|(m, c)| {
+            let small = SMALL.iter().any(|s| c.id.contains(s));
+            (small, -m["created"].as_i64().unwrap_or(0), c)
+        })
+        .collect();
+    all.sort_by_key(|(small, age, _)| (*small, *age));
+    all.into_iter().map(|(_, _, c)| c).take(12).collect()
+}
+
+/// API keys the user's shell exports.  The app doesn't start in one, so its
+/// profile is read; zsh's exports are often in .zshrc, which only an
+/// interactive shell reads, and one with no terminal may stop.
+async fn shell_keys() -> Vec<(FoundKey, Hidden)> {
+    const VARS: [(&str, &str); 2] = [(ANTHROPIC, "ANTHROPIC_API_KEY"), (OPENAI, "OPENAI_API_KEY")];
+    let shell = std::env::var("SHELL").unwrap_or_else(|_| "/bin/zsh".into());
+    let rc = if shell.ends_with("zsh") {
+        "[ -f ~/.zshrc ] && . ~/.zshrc >/dev/null 2>&1; "
+    } else {
+        ""
+    };
+    let script = format!(
+        "{rc}printf '\\n%s\\n%s\\n' \"${}\" \"${}\"",
+        VARS[0].1, VARS[1].1
+    );
+    let out = tokio::process::Command::new(shell)
+        .args(["-l", "-c", &script])
+        .stdin(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .kill_on_drop(true)
+        .output();
+    let text = match tokio::time::timeout(Duration::from_secs(5), out).await {
+        Ok(Ok(o)) => String::from_utf8_lossy(&o.stdout).into_owned(),
+        _ => String::new(),
+    };
+    let mut lines: Vec<&str> = text.lines().rev().take(2).collect();
+    lines.reverse();
+    VARS.iter()
+        .enumerate()
+        .filter_map(|(i, (provider, var))| {
+            let key = std::env::var(var).ok().filter(|k| !k.is_empty());
+            let key = key.or_else(|| lines.get(i).map(|l| l.trim().to_string()))?;
+            looks_right(provider, &key).ok()?;
+            let found = FoundKey {
+                provider: provider.to_string(),
+                var: var.to_string(),
+                ends: ends(&key),
+            };
+            Some((found, Hidden(key)))
+        })
+        .collect()
+}
+
+fn now() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_secs()
+}

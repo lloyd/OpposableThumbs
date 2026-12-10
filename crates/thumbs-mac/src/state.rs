@@ -115,6 +115,8 @@ pub struct Chat {
     pub sources: std::collections::BTreeMap<String, (String, Option<String>)>,
     /// Each tool's calls in every session's trace, as the node last sent them.
     pub runs: std::collections::BTreeMap<String, Vec<thumbs_proto::ToolRun>>,
+    /// The node's model accounts, once it has said.
+    pub accounts: Option<thumbs_proto::Accounts>,
     /// This session's events as timed spans, for waterfalls and roll-ups.
     pub timeline: Timeline,
 }
@@ -167,12 +169,14 @@ impl Chat {
         let offset = self.offset;
         let tools = std::mem::take(&mut self.tools);
         let sources = std::mem::take(&mut self.sources);
+        let accounts = self.accounts.take();
         *self = Chat {
             sessions,
             connected,
             offset,
             tools,
             sources,
+            accounts,
             ..Chat::new(session)
         };
     }
@@ -282,6 +286,7 @@ impl Chat {
                 self.sources.insert(name, (language, source));
             }
             ServerMsg::Live { .. } => {}
+            ServerMsg::Accounts(a) => self.accounts = Some(*a),
             ServerMsg::Error { message } => {
                 self.items.push(Item::Error {
                     text: message.clone(),

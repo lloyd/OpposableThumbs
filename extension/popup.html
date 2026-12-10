@@ -1,52 +1,65 @@
 <!doctype html>
 <meta charset="utf-8">
+<title>thumbs</title>
 <style>
-  body { margin: 0; width: 320px; background: #171D1A; color: #F4F1E9;
-    font: 13px/19px -apple-system, BlinkMacSystemFont, "SF Pro Text", system-ui, sans-serif; }
-  main { padding: 16px 18px 18px; }
-  .head { display: flex; align-items: center; gap: 8px; margin-bottom: 12px; }
-  .word { font: 600 17px Georgia, "New York", serif; letter-spacing: -.01em; }
-  .kicker { font-size: 11px; letter-spacing: .08em; text-transform: uppercase; color: #F28B54; margin-bottom: 4px; }
-  p { margin: 0 0 12px; color: #C9D0C6; }
-  .muted { color: #A8B2A8; font-size: 12px; }
-  .rec { display: flex; align-items: center; gap: 8px; color: #C9D0C6; margin-bottom: 14px; }
-  .dot { width: 8px; height: 8px; border-radius: 99px; background: #F28B54; box-shadow: 0 0 0 3px rgba(242,139,84,.2); }
-  .idle .dot { background: #A7C6A0; box-shadow: 0 0 0 3px rgba(167,198,160,.18); }
-  label { display: block; margin: 0 0 4px; color: #A8B2A8; font-size: 12px; }
-  input { width: 100%; box-sizing: border-box; height: 32px; padding: 0 10px; border-radius: 8px; border: 1px solid #3A473D;
-    background: #222B25; color: #F4F1E9; font: 12px "SF Mono", ui-monospace, Menlo, monospace; margin-bottom: 10px; }
-  button { width: 100%; height: 36px; border-radius: 99px; border: 0; cursor: pointer; font: 600 13px -apple-system, system-ui, sans-serif; }
+  body { margin: 0; width: 320px; background: #F4F1E9; color: #202722;
+    font: 13px/20px -apple-system, BlinkMacSystemFont, "SF Pro Text", system-ui, sans-serif; }
+  .head { display: flex; align-items: center; gap: 10px; padding: 12px 18px; background: #171D1A; color: #F4F1E9; }
+  .head img { width: 28px; height: 28px; }
+  .word { font: 600 20px/28px Fraunces, "New York", Georgia, serif; letter-spacing: -.01em; }
+  .state { margin-left: auto; display: flex; align-items: center; gap: 8px; font-size: 12px; color: #C9D0C6; }
+  .dot { width: 8px; height: 8px; border-radius: 99px; background: #A7C6A0; box-shadow: 0 0 0 3px rgba(167,198,160,.18); }
+  .busy .dot { background: #F28B54; box-shadow: 0 0 0 3px rgba(242,139,84,.2); }
+  main { padding: 18px; }
+  .hero { display: block; width: 132px; height: 132px; margin: -6px auto 4px; }
+  h1 { margin: 0 0 6px; font: 500 22px/28px Fraunces, "New York", Georgia, serif; letter-spacing: -.02em; overflow-wrap: anywhere; }
+  #idle h1, #idle > p { text-align: center; }
+  p { margin: 0; color: #626E63; }
+  svg { flex: none; fill: none; stroke: currentColor; stroke-width: 1.8; stroke-linecap: round; stroke-linejoin: round; }
+  .count { display: flex; align-items: center; gap: 10px; margin: 14px 0; padding: 10px 14px; background: #FFF; border: 1px solid #D6DCD1; border-radius: 12px; font-variant-numeric: tabular-nums; }
+  .count svg { color: #9B4524; }
+  label { display: block; margin: 0 0 4px; color: #626E63; font-size: 12px; }
+  input { width: 100%; box-sizing: border-box; height: 36px; padding: 0 12px; border-radius: 8px; border: 1px solid #C9CFC3;
+    background: #FFF; color: #202722; font: 12px "SF Mono", ui-monospace, Menlo, monospace; margin-bottom: 10px; }
+  button { width: 100%; height: 40px; border-radius: 99px; border: 0; cursor: pointer; font: 600 13px -apple-system, system-ui, sans-serif;
+    display: flex; align-items: center; justify-content: center; gap: 8px; }
   .primary { background: #F28B54; color: #202722; }
   .primary:hover { background: #F5A072; }
-  .quiet { background: transparent; color: #F4F1E9; border: 1px solid #3A473D; font-weight: 400; margin-top: 8px; }
-  details { margin-top: 12px; color: #A8B2A8; font-size: 12px; }
-  summary { cursor: pointer; margin-bottom: 8px; }
-  #error { color: #E8A096; font-size: 12px; margin-top: 10px; white-space: pre-wrap; word-break: break-word; }
+  .quiet { background: #FFF; color: #202722; border: 1px solid #C9CFC3; font-weight: 500; margin-top: 8px; }
+  .quiet:hover { background: #E8E4D9; }
+  details { margin-top: 16px; padding-top: 12px; border-top: 1px solid #D6DCD1; }
+  summary { cursor: pointer; color: #9B4524; }
+  details[open] summary { margin-bottom: 12px; }
+  :focus-visible { outline: 2px solid #9B4524; outline-offset: 2px; }
+  #error { color: #A63A2B; font-size: 12px; margin-top: 10px; white-space: pre-wrap; word-break: break-word; }
+  #error:empty { display: none; }
   [hidden] { display: none !important; }
 </style>
+<header class="head">
+  <img src="icon-small.svg#svgView(viewBox(100,100,824,824))" alt="">
+  <span class="word">thumbs</span>
+  <span class="state" id="state"><span class="dot"></span><span id="word">Ready</span></span>
+</header>
 <main>
-  <div class="head">
-    <svg width="22" height="22" viewBox="0 0 24 24" aria-hidden="true"><rect width="24" height="24" rx="6" fill="#2E3830"/><path d="M15.5 5.5a3.6 3.6 0 0 0-3.3 4.9l-5.4 5.4 1.9 1.9 5.4-5.4a3.6 3.6 0 0 0 4.9-3.3l-2.1 2.1-1.9-.6-.6-1.9z" fill="#F28B54"/></svg>
-    <span class="word">thumbs</span>
-  </div>
-
   <section id="learning" hidden>
-    <div class="kicker" id="site">Learning</div>
-    <p id="goal" class="muted"></p>
-    <div class="rec"><span class="dot"></span><span>Recording</span><span>·</span><span id="seen">0 requests</span></div>
-    <button class="primary" id="done">Done, build my tool</button>
+    <h1 id="site">Learning</h1>
+    <p id="goal"></p>
+    <div class="count"><svg width="16" height="16" viewBox="0 0 24 24" aria-hidden="true"><path d="M4 6h10M4 12h16M4 18h7"/></svg><span id="seen">0 requests</span></div>
+    <button class="primary" id="done"><svg width="16" height="16" viewBox="0 0 24 24" aria-hidden="true"><path d="M14.7 6.3a4 4 0 0 0-5 5L4 17l3 3 5.7-5.7a4 4 0 0 0 5-5l-2.4 2.4-2.6-.4-.4-2.6z"/></svg>Done, build my tool</button>
     <button class="quiet" id="stop">Stop without building</button>
   </section>
 
   <section id="recording" hidden>
-    <div class="kicker">Recording this tab</div>
-    <div class="rec"><span class="dot"></span><span id="seen2">0 requests</span></div>
+    <h1>Recording this tab</h1>
+    <p>Click through what you'd like a tool to do.</p>
+    <div class="count"><svg width="16" height="16" viewBox="0 0 24 24" aria-hidden="true"><path d="M4 6h10M4 12h16M4 18h7"/></svg><span id="seen2">0 requests</span></div>
     <button class="quiet" id="stop2">Stop</button>
   </section>
 
-  <section id="idle" class="idle" hidden>
-    <div class="rec"><span class="dot"></span><span>Ready</span></div>
-    <p>When thumbs needs to learn a site, it opens it here and shows you what to click. Nothing to do until then.</p>
+  <section id="idle" hidden>
+    <img class="hero" src="icon.svg#svgView(viewBox(100,100,824,824))" alt="">
+    <h1>Ready to learn.</h1>
+    <p>When thumbs needs to learn a site, it opens it here and shows you what to click.</p>
     <details>
       <summary>Teach thumbs this tab yourself</summary>
       <label for="capture">Name</label>

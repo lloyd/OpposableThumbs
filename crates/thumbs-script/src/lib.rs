@@ -5,19 +5,23 @@
 //! harness enforces the budget around the VM's own fuel and memory limits.
 
 pub mod adapter;
+pub mod api;
 pub mod auth;
 pub mod capture;
 pub mod code;
 pub mod connect;
+pub mod crawl;
 pub mod fake;
 mod json;
 pub mod learn;
 pub mod map;
 pub mod net;
 pub mod openapi;
+pub mod packed;
 pub mod research;
 pub mod scan;
 mod sched;
+pub mod sealed;
 pub mod teach;
 pub mod testsite;
 pub mod tool;

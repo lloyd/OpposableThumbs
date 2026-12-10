@@ -136,6 +136,12 @@ fn check(out: &mut dyn Write, quick: bool, message: Option<&str>) -> bool {
         &scan.heavy,
         "keep big data outside the tree, pinned by sha256, with the command that fetches it in the tree",
     );
+    g.report(
+        34,
+        "other sites are reached only through connectors",
+        &scan.network,
+        "make the request from a Lua connector in adapters/",
+    );
     let (what, items) = match budget::core_lines(&root) {
         Ok(n) if n < budget::BUDGET => (
             format!("thumbs-core is {n} of {} lines", budget::BUDGET),

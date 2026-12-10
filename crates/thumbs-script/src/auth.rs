@@ -30,8 +30,14 @@ use crate::connect::{HttpRequest, HttpResponse};
 pub trait Vault: Send + Sync {
     fn get(&self, adapter: &str, name: &str) -> Option<String>;
     fn set(&self, adapter: &str, name: &str, value: &str) -> Result<(), String>;
+    fn remove(&self, adapter: &str, name: &str) -> Result<(), String>;
     /// Every value held for `adapter`, so each can be redacted.
     fn values(&self, adapter: &str) -> Vec<String>;
+    /// Why nothing can be read right now, when that's so.  A locked vault
+    /// isn't an empty one: don't ask the user for what it may hold.
+    fn locked(&self) -> Option<String> {
+        None
+    }
 }
 
 /// For tests.
@@ -51,6 +57,11 @@ impl Vault for MemVault {
             .lock()
             .unwrap()
             .insert((adapter.into(), name.into()), value.into());
+        Ok(())
+    }
+    fn remove(&self, adapter: &str, name: &str) -> Result<(), String> {
+        let key = (adapter.to_string(), name.to_string());
+        self.0.lock().unwrap().remove(&key);
         Ok(())
     }
     fn values(&self, adapter: &str) -> Vec<String> {
@@ -115,133 +126,20 @@ impl Vault for FileVault {
             .insert(name.into(), value.into());
         self.write(&all)
     }
+    fn remove(&self, adapter: &str, name: &str) -> Result<(), String> {
+        let _g = self.lock.lock().unwrap();
+        let mut all = self.read();
+        match all.get_mut(adapter).and_then(|m| m.remove(name)) {
+            Some(_) => self.write(&all),
+            None => Ok(()),
+        }
+    }
     fn values(&self, adapter: &str) -> Vec<String> {
         let _g = self.lock.lock().unwrap();
         self.read()
             .get(adapter)
             .map(|m| m.values().cloned().collect())
             .unwrap_or_default()
-    }
-}
-
-/// The macOS keychain: one generic password per (adapter, name), under the
-/// service `thumbs:<adapter>`, and an entry listing the names, since the
-/// keychain can't list a service's accounts without prompting.
-#[cfg(target_os = "macos")]
-pub struct KeychainVault;
-
-/// How long a keychain read may wait, on a dialog the user answers.
-#[cfg(target_os = "macos")]
-const KEYCHAIN_WAIT: std::time::Duration = std::time::Duration::from_secs(60);
-
-/// Keychain reads still waiting, by service and account, so a second read of
-/// the same item joins the first instead of raising a second dialog.
-#[cfg(target_os = "macos")]
-type Slot = std::sync::Arc<(std::sync::Mutex<Option<Option<String>>>, std::sync::Condvar)>;
-
-#[cfg(target_os = "macos")]
-static WAITING: std::sync::Mutex<Vec<((String, String), Slot)>> = std::sync::Mutex::new(Vec::new());
-
-#[cfg(target_os = "macos")]
-impl KeychainVault {
-    const NAMES: &'static str = "_names";
-
-    fn names(adapter: &str) -> Vec<String> {
-        Self::read(&format!("thumbs:{adapter}"), Self::NAMES)
-            .and_then(|b| serde_json::from_str(&b).ok())
-            .unwrap_or_default()
-    }
-
-    /// A read can wait on a dialog asking the user to allow it, or never
-    /// answer where the keychain is out of reach: don't hang the harness.
-    /// While one read waits on a dialog, others give up after a moment
-    /// rather than a minute each.
-    fn read(service: &str, account: &str) -> Option<String> {
-        let key = (service.to_string(), account.to_string());
-        let (slot, stuck) = {
-            let mut w = WAITING.lock().unwrap_or_else(|e| e.into_inner());
-            let stuck = !w.is_empty();
-            match w.iter().find(|(k, _)| *k == key) {
-                Some((_, s)) => (s.clone(), stuck),
-                None => {
-                    let slot: Slot = Default::default();
-                    w.push((key.clone(), slot.clone()));
-                    let (s, k) = (slot.clone(), key.clone());
-                    std::thread::spawn(move || {
-                        let got = security_framework::passwords::get_generic_password(&k.0, &k.1)
-                            .ok()
-                            .and_then(|b| String::from_utf8(b).ok());
-                        WAITING
-                            .lock()
-                            .unwrap_or_else(|e| e.into_inner())
-                            .retain(|(kk, _)| *kk != k);
-                        let (m, c) = &*s;
-                        *m.lock().unwrap_or_else(|e| e.into_inner()) = Some(got);
-                        c.notify_all();
-                    });
-                    (slot, stuck)
-                }
-            }
-        };
-        let wait = if stuck {
-            KEYCHAIN_BLOCKED
-        } else {
-            KEYCHAIN_WAIT
-        };
-        let (m, c) = &*slot;
-        let got = c
-            .wait_timeout_while(m.lock().unwrap_or_else(|e| e.into_inner()), wait, |v| {
-                v.is_none()
-            })
-            .unwrap_or_else(|e| e.into_inner())
-            .0
-            .clone();
-        match got {
-            Some(v) => v,
-            None => {
-                eprintln!(
-                    "thumbs: the keychain didn't answer for {service} {account} in {}s; \
-                     allow thumbs in the keychain dialog, or check the keychain is unlocked",
-                    wait.as_secs()
-                );
-                None
-            }
-        }
-    }
-}
-
-/// How long a read waits while another is already stuck on a dialog.
-#[cfg(target_os = "macos")]
-const KEYCHAIN_BLOCKED: std::time::Duration = std::time::Duration::from_secs(2);
-
-#[cfg(target_os = "macos")]
-impl Vault for KeychainVault {
-    fn get(&self, adapter: &str, name: &str) -> Option<String> {
-        Self::read(&format!("thumbs:{adapter}"), name)
-    }
-    fn set(&self, adapter: &str, name: &str, value: &str) -> Result<(), String> {
-        let service = format!("thumbs:{adapter}");
-        security_framework::passwords::set_generic_password(&service, name, value.as_bytes())
-            .map_err(|e| format!("keychain: {e}"))?;
-        let mut names = Self::names(adapter);
-        if !names.iter().any(|n| n == name) {
-            names.push(name.into());
-            let list = serde_json::to_vec(&names).map_err(|e| e.to_string())?;
-            security_framework::passwords::set_generic_password(&service, Self::NAMES, &list)
-                .map_err(|e| format!("keychain: {e}"))?;
-        }
-        Ok(())
-    }
-    fn values(&self, adapter: &str) -> Vec<String> {
-        // The names thumbs kept, and the ones a person adds by hand with
-        // `security add-generic-password`, which no list records.
-        let mut names = Self::names(adapter);
-        for n in COMMON {
-            if !names.iter().any(|k| k == n) {
-                names.push(n.to_string());
-            }
-        }
-        names.iter().filter_map(|n| self.get(adapter, n)).collect()
     }
 }
 
@@ -256,8 +154,9 @@ pub const COMMON: &[&str] = &[
     "token",
 ];
 
-/// The keychain on macOS, else `~/.thumbs/vault.json`; `THUMBS_VAULT`
-/// names a file to use instead.
+/// On macOS a sealed file, its key in the keychain for a released app and in
+/// the source for a development build; elsewhere `~/.thumbs/vault.json`.
+/// `THUMBS_VAULT` names a plain file to use instead.
 pub fn default_vault(home: &std::path::Path) -> Arc<dyn Vault> {
     // A file instead, for a test or a node that can't reach the keychain.
     if let Some(path) = std::env::var_os("THUMBS_VAULT").filter(|p| !p.is_empty()) {
@@ -265,8 +164,12 @@ pub fn default_vault(home: &std::path::Path) -> Arc<dyn Vault> {
     }
     #[cfg(target_os = "macos")]
     {
-        let _ = home;
-        Arc::new(KeychainVault)
+        use crate::sealed::{SealedVault, released};
+        Arc::new(if released() {
+            SealedVault::keychain(home.join(".thumbs/vault.sealed"))
+        } else {
+            SealedVault::obfuscated(home.join(".thumbs/vault-dev.sealed"))
+        })
     }
     #[cfg(not(target_os = "macos"))]
     Arc::new(FileVault::new(home.join(".thumbs/vault.json")))
@@ -297,6 +200,19 @@ pub struct Recipe {
     /// login nor a device flow: `sign_in` opens it and asks for the token.
     #[serde(default)]
     pub page: Option<String>,
+    /// What that page makes, in the user's words: `admin key`.  A `token`
+    /// when it isn't said.
+    #[serde(default)]
+    pub asks: Option<String>,
+    /// Why the user is asked for it.
+    #[serde(default)]
+    pub why: Option<String>,
+    /// How one begins, so another kind is caught before it's sent.
+    #[serde(default)]
+    pub starts: Option<String>,
+    /// The operation that tries it before it's kept.
+    #[serde(default)]
+    pub check: Option<String>,
     /// Statuses that mean the token has expired.
     #[serde(default = "renew", deserialize_with = "crate::adapter::list")]
     pub renew: Vec<u16>,
@@ -365,6 +281,10 @@ pub struct Carry {
     pub prefix: String,
     #[serde(default)]
     pub cookie: Option<String>,
+    /// Hosts the token may go to; none means every host the adapter names.
+    /// A session a recording kept goes only where the browser sent it.
+    #[serde(default)]
+    pub hosts: Vec<String>,
 }
 
 /// One adapter's auth: its recipe, its vault and the token in use.
@@ -417,9 +337,25 @@ impl Auth {
                 None => Carry {
                     header: Some("Authorization".into()),
                     prefix: "Bearer ".into(),
-                    cookie: None,
+                    ..Carry::default()
                 },
             });
+        if !send.hosts.is_empty() {
+            let host = req
+                .url
+                .split_once("://")
+                .map_or("", |(_, r)| r)
+                .split(['/', '?', '#'])
+                .next()
+                .unwrap_or("")
+                .rsplit('@')
+                .next()
+                .unwrap_or("");
+            let host = host.split(':').next().unwrap_or("").to_ascii_lowercase();
+            if !send.hosts.iter().any(|h| h.eq_ignore_ascii_case(&host)) {
+                return;
+            }
+        }
         if let Some(h) = &send.header {
             req.headers.retain(|(k, _)| !k.eq_ignore_ascii_case(h));
             req.headers

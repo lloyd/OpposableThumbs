@@ -13,8 +13,8 @@ use async_trait::async_trait;
 use serde::Serialize;
 use serde_json::{Value, json};
 use thumbs_proto::{
-    ClientMsg, DEFAULT_SESSION, Event, EventKind, Seq, ServerMsg, SessionId, SessionInfo,
-    ToolSource, ToolSpec,
+    AccountAsk, ClientMsg, DEFAULT_SESSION, Event, EventKind, Seq, ServerMsg, SessionId,
+    SessionInfo, ToolSource, ToolSpec,
 };
 use tokio::sync::mpsc::{self, UnboundedReceiver, UnboundedSender};
 use tokio_util::sync::CancellationToken;
@@ -38,6 +38,10 @@ pub type ModelFactory = Arc<dyn Fn(&ModelConfig) -> anyhow::Result<Arc<dyn Model
 
 /// Turns a client's `tools.put` into a tool.
 pub type PutHook = Arc<dyn Fn(ToolSpec, ToolSource) -> anyhow::Result<Arc<dyn Tool>> + Send + Sync>;
+
+/// Answers a client's `account`, now or as things happen.  A hook, because
+/// keys and sign-ins are no business of core's.
+pub type AccountHook = Arc<dyn Fn(AccountAsk, UnboundedSender<ServerMsg>) + Send + Sync>;
 
 pub struct NodeOptions {
     pub trace_dir: PathBuf,
@@ -81,6 +85,7 @@ pub struct Node {
     sessions: Mutex<Vec<Arc<Session>>>,
     searchers: RwLock<HashMap<String, Arc<dyn Searcher>>>,
     put_hook: RwLock<Option<PutHook>>,
+    account_hook: RwLock<Option<AccountHook>>,
     next_conn: AtomicU64,
     next_id: AtomicU64,
     /// Secrets asked of a client and not yet answered, by ask id.
@@ -120,6 +125,7 @@ impl Node {
             sessions: Mutex::new(Vec::new()),
             searchers: RwLock::new(searchers),
             put_hook: RwLock::new(None),
+            account_hook: RwLock::new(None),
             next_conn: AtomicU64::new(1),
             next_id: AtomicU64::new(1),
             secrets: Mutex::new(HashMap::new()),
@@ -210,6 +216,11 @@ impl Node {
     /// prompts run on core's own minimal runners.
     pub fn set_put_hook(&self, hook: PutHook) {
         *self.put_hook.write().unwrap() = Some(hook);
+    }
+
+    /// Lets clients connect model accounts.
+    pub fn set_account_hook(&self, hook: AccountHook) {
+        *self.account_hook.write().unwrap() = Some(hook);
     }
 
     /// Opens a session, or returns `id` when it's already open.  `config` is a
@@ -634,6 +645,11 @@ impl Node {
                     let _ = tx.send(value.clone());
                 }
                 self.settled(&pending.session, ask, given);
+            }
+            ClientMsg::Account(ask) => {
+                let hook = self.account_hook.read().unwrap().clone();
+                let hook = hook.ok_or_else(|| anyhow!("this node keeps no model accounts"))?;
+                hook(ask, conn.tx.clone());
             }
             ClientMsg::ToolSource { name } => {
                 let entry = self

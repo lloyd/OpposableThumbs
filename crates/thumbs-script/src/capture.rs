@@ -38,6 +38,13 @@ pub struct Exchange {
     pub mime: String,
 }
 
+impl Exchange {
+    /// A script the page loaded, which the extension names and doesn't send.
+    pub fn is_script(&self) -> bool {
+        self.method == "GET" && self.mime.contains("javascript") && self.response_body.is_none()
+    }
+}
+
 /// What `capture.put` carries.
 #[derive(Clone, Debug, Deserialize)]
 pub struct Put {
@@ -95,6 +102,34 @@ fn secret_key(k: &str) -> bool {
         || k == "key"
 }
 
+/// Whether `v`, under a key `secret_key` picked, could be a secret.  A flag, a
+/// small number or a word about a token isn't one, and taking it would blank
+/// that text out of every answer the adapter gets.
+fn secret_value(k: &str, v: &str) -> bool {
+    let k = k.to_ascii_lowercase();
+    if k.starts_with("access-control-")
+        || k == "www-authenticate"
+        || [
+            "_type",
+            "type",
+            "_class",
+            "expires",
+            "expires_in",
+            "expires_at",
+            "expiresin",
+        ]
+        .iter()
+        .any(|e| k.ends_with(e))
+    {
+        return false;
+    }
+    if k == "key" {
+        return v.len() >= 16 && !v.contains(char::is_whitespace);
+    }
+    let short = password_key(&k) || k.contains("otp");
+    !matches!(v, "" | "true" | "false" | "null") && (short || v.len() >= 6)
+}
+
 /// "auth" as a word of the name (`auth`, `x-auth-token`, `authorization`,
 /// `authToken`), not inside another word, so an `author` stays readable.
 fn auth_word(k: &str) -> bool {
@@ -147,7 +182,11 @@ impl Cleaner {
             ex.request_body = Some(self.body(&b, login, &mut taken));
         }
         if let Some(b) = ex.response_body.take() {
-            ex.response_body = Some(self.body(&b, false, &mut taken));
+            ex.response_body = Some(if ex.mime.contains("html") {
+                self.html(&b)
+            } else {
+                self.body(&b, false, &mut taken)
+            });
         }
         ex.url = self.url(&ex.url, &mut taken);
         for (k, v) in ex
@@ -263,7 +302,7 @@ impl Cleaner {
                 };
                 format!("{}={}{attrs}", n.trim(), placeholder(&name))
             }
-            _ if secret_key(&lower) => {
+            _ if secret_key(&lower) && secret_value(&lower, v) => {
                 // Keep the scheme, so the builder learns "Bearer".
                 let (scheme, val) = match v.split_once(' ') {
                     Some((s, rest)) if lower.ends_with("authorization") => (format!("{s} "), rest),
@@ -292,7 +331,7 @@ impl Cleaner {
         let q = query
             .split('&')
             .map(|pair| match pair.split_once('=') {
-                Some((k, v)) if secret_key(k) || jwt_like(v) => {
+                Some((k, v)) if (secret_key(k) && secret_value(k, v)) || jwt_like(v) => {
                     let name = format!("secret:query.{k}");
                     taken.push((name.clone(), v.to_string()));
                     format!("{k}={}", placeholder(&name))
@@ -307,6 +346,91 @@ impl Cleaner {
         }
     }
 
+    /// A page as the builder needs it: its markup and any JSON data it
+    /// carries, without code, styles or the values of hidden fields.  Those
+    /// change with each page, so nothing here goes to the vault.
+    fn html(&self, b: &str) -> String {
+        // Only ASCII changes case, so offsets in one hold in the other.
+        let lower = b.to_ascii_lowercase();
+        let mut out = String::new();
+        let mut at = 0;
+        while let Some(i) = lower[at..].find('<') {
+            let tag = at + i;
+            out.push_str(&b[at..tag]);
+            let rest = &lower[tag..];
+            let upto = |s: &str| rest.find(s).map_or(b.len(), |n| tag + n + s.len());
+            if rest.starts_with("<!--") {
+                at = upto("-->");
+                continue;
+            }
+            let end = tag_end(b, tag);
+            let name: String = rest[1..]
+                .chars()
+                .take_while(|c| c.is_ascii_alphanumeric())
+                .collect();
+            match name.as_str() {
+                "script" if lower[tag..end].contains("json") => {
+                    let close = upto("</script>");
+                    let inner = b[end..close].len().saturating_sub("</script>".len());
+                    if let Ok(mut v) = serde_json::from_str::<Json>(&b[end..end + inner]) {
+                        walk(&mut v, "page", false, &mut Taken::new());
+                        out.push_str(&format!("<script type=\"application/json\">{v}</script>"));
+                    }
+                    at = close;
+                }
+                "script" | "style" | "svg" | "noscript" => at = upto(&format!("</{name}>")),
+                "meta" | "link" => at = end,
+                _ => {
+                    out.push_str(&self.tag(&b[tag..end], &name));
+                    at = end;
+                }
+            }
+        }
+        out.push_str(&b[at..]);
+        let mut lines: Vec<&str> = out.lines().map(str::trim).collect();
+        lines.retain(|l| !l.is_empty());
+        lines.join("\n")
+    }
+
+    /// One tag, with what could be a secret taken out of its attributes.
+    fn tag(&self, tag: &str, name: &str) -> String {
+        let lower = tag.to_ascii_lowercase();
+        let hidden = name == "input" && (lower.contains("hidden") || lower.contains("password"));
+        let mut out = String::new();
+        let mut rest = tag;
+        while let Some(eq) = rest.find('=') {
+            let key = rest[..eq].trim_end();
+            let key = &key[key
+                .rfind([' ', '\t', '\n', '\r', '"', '\'', '/', '<'])
+                .map_or(0, |n| n + 1)..];
+            let key = key.to_ascii_lowercase();
+            let value = rest[eq + 1..].trim_start();
+            let start = rest.len() - value.len();
+            let (open, len) = match value.chars().next() {
+                Some(q @ ('"' | '\'')) => (1, value[1..].find(q).unwrap_or(value.len() - 1)),
+                _ => (
+                    0,
+                    value
+                        .find([' ', '\t', '\n', '\r', '>'])
+                        .unwrap_or(value.len()),
+                ),
+            };
+            let v = &value[open..open + len];
+            out.push_str(&rest[..start + open]);
+            let secret = (key == "value" && hidden) || (key != "name" && secret_key(&key));
+            if secret || jwt_like(v) {
+                out.push_str("{{hidden}}");
+            } else if matches!(key.as_str(), "href" | "src" | "action") {
+                out.push_str(&self.url(v, &mut Taken::new()));
+            } else {
+                out.push_str(v);
+            }
+            rest = &rest[start + open + len..];
+        }
+        out.push_str(rest);
+        out
+    }
+
     /// A JSON or form body, else left for the sweep.
     fn body(&self, b: &str, login: bool, taken: &mut Taken) -> String {
         if let Ok(mut v) = serde_json::from_str::<Json>(b) {
@@ -317,7 +441,7 @@ impl Cleaner {
             return b
                 .split('&')
                 .map(|pair| match pair.split_once('=') {
-                    Some((k, v)) => match classify(k, &format!("body.{k}"), login) {
+                    Some((k, v)) => match classify(k, v, &format!("body.{k}"), login) {
                         Some(name) => {
                             taken.push((name.clone(), url_decode(v)));
                             format!("{k}={}", placeholder(&name))
@@ -338,13 +462,27 @@ impl Cleaner {
     }
 }
 
+/// Just past the tag that starts at `at`: a `>` outside quotes.
+fn tag_end(b: &str, at: usize) -> usize {
+    let mut quote = None;
+    for (i, c) in b[at..].char_indices() {
+        match (quote, c) {
+            (None, '>') => return at + i + 1,
+            (None, '"' | '\'') if b[..at + i].trim_end().ends_with('=') => quote = Some(c),
+            (Some(q), c) if c == q => quote = None,
+            _ => {}
+        }
+    }
+    b.len()
+}
+
 /// The placeholder for key `k` at `path` in a body, if its value is secret.
-fn classify(k: &str, path: &str, login: bool) -> Option<String> {
+fn classify(k: &str, v: &str, path: &str, login: bool) -> Option<String> {
     if login && password_key(k) {
         Some("cred:password".into())
     } else if login && account_key(k) {
         Some("cred:email".into())
-    } else if secret_key(k) {
+    } else if secret_key(k) && secret_value(k, v) {
         Some(format!("secret:{path}"))
     } else {
         None
@@ -361,7 +499,8 @@ fn walk(v: &mut Json, path: &str, login: bool, taken: &mut Taken) {
                     Json::Number(n) => Some(n.to_string()),
                     _ => None,
                 };
-                match (classify(k, &here, login), value) {
+                let name = classify(k, value.as_deref().unwrap_or(""), &here, login);
+                match (name, value) {
                     (Some(name), Some(value)) => {
                         *child = Json::String(placeholder(&name));
                         taken.push((name, value));
@@ -502,22 +641,26 @@ impl Store {
         };
         ex.request_headers.retain(|(k, _)| !noise(k));
         ex.response_headers.retain(|(k, _)| !noise(k));
-        let taken = self
-            .cleaners
-            .lock()
-            .unwrap()
-            .entry(name.clone())
-            .or_default()
-            .clean(&mut ex);
+        // Held until the line is written, so two exchanges that arrive at once
+        // don't share one.
+        let mut cleaners = self.cleaners.lock().unwrap();
+        let taken = cleaners.entry(name.clone()).or_default().clean(&mut ex);
         std::fs::create_dir_all(&self.dir).map_err(|e| format!("{}: {e}", self.dir.display()))?;
-        let path = self.dir.join(format!("{name}.jsonl"));
+        let kind = if ex.is_script() { "scripts" } else { "jsonl" };
+        let path = self.dir.join(format!("{name}.{kind}"));
         let mut f = std::fs::OpenOptions::new()
             .create(true)
             .append(true)
             .open(&path)
             .map_err(|e| format!("{}: {e}", path.display()))?;
-        let line = serde_json::to_string(&ex).map_err(|e| e.to_string())?;
-        writeln!(f, "{line}").map_err(|e| format!("{}: {e}", path.display()))?;
+        let mut line = if ex.is_script() {
+            ex.url.replace(['\n', '\r'], "")
+        } else {
+            serde_json::to_string(&ex).map_err(|e| e.to_string())?
+        };
+        line.push('\n');
+        f.write_all(line.as_bytes())
+            .map_err(|e| format!("{}: {e}", path.display()))?;
         Ok(taken)
     }
 
@@ -533,10 +676,18 @@ impl Store {
         Ok(taken.len())
     }
 
+    /// The scripts the app loaded while `name` was recorded.
+    pub fn scripts(&self, name: &str) -> Vec<String> {
+        std::fs::read_to_string(self.dir.join(format!("{name}.scripts")))
+            .map(|t| t.lines().map(String::from).collect())
+            .unwrap_or_default()
+    }
+
     /// Starts `name` over: its exchanges and its session note go.
     pub fn clear(&self, name: &str) {
         let _ = std::fs::remove_file(self.dir.join(format!("{name}.jsonl")));
         let _ = std::fs::remove_file(self.dir.join(format!("{name}.session")));
+        let _ = std::fs::remove_file(self.dir.join(format!("{name}.scripts")));
         self.cleaners.lock().unwrap().remove(name);
     }
 
@@ -555,13 +706,72 @@ impl Store {
         std::fs::write(&path, header).map_err(|e| format!("{}: {e}", path.display()))
     }
 
-    /// Every exchange in a capture, in the order they arrived.
+    /// Every exchange in a capture, in the order they arrived.  A line that
+    /// doesn't parse is skipped: one bad exchange shouldn't lose the rest.
     pub fn read(&self, name: &str) -> Result<Vec<Exchange>, String> {
         let path = self.dir.join(format!("{name}.jsonl"));
         let text =
             std::fs::read_to_string(&path).map_err(|e| format!("{}: {e}", path.display()))?;
-        text.lines()
-            .map(|l| serde_json::from_str(l).map_err(|e| format!("{}: {e}", path.display())))
-            .collect()
+        let mut all = Vec::new();
+        let mut bad = None;
+        for l in text.lines().filter(|l| !l.trim().is_empty()) {
+            match serde_json::from_str(l) {
+                Ok(ex) => all.push(ex),
+                Err(e) => bad = Some(e),
+            }
+        }
+        match bad {
+            Some(e) if all.is_empty() => Err(format!("{}: {e}", path.display())),
+            _ => Ok(all),
+        }
+    }
+}
+
+#[cfg(test)]
+mod page_tests {
+    use super::*;
+
+    #[test]
+    fn a_page_keeps_its_words_and_loses_its_code_and_hidden_values() {
+        let page = r#"<html><head><meta name="csrf" content="m3ta-s3cret"><style>.a{}</style>
+            <script>var token = "c0de-s3cret";</script></head><body>
+            <!-- c0mment-s3cret --><h1 title="a > b">Tomorrow, 9 am</h1>
+
+            <form action="/cancel/42?token=url-s3cret" data-auth-token='attr-s3cret'>
+            <input type="hidden" name="csrf_token" value="f1eld-s3cret"><input name=note value=hi></form>
+            <script type="application/json">{"visit": 42, "accessToken": "js0n-s3cret"}</script>
+            café <b>done"#;
+        let mut ex = Exchange {
+            url: "https://a.com/visits".into(),
+            mime: "text/html".into(),
+            response_body: Some(page.into()),
+            ..Exchange::default()
+        };
+        let taken = Cleaner::default().clean(&mut ex);
+        let got = ex.response_body.unwrap();
+        for want in [
+            "a > b",
+            "Tomorrow, 9 am",
+            "/cancel/42",
+            "csrf_token",
+            "value=hi",
+            "\"visit\":42",
+            "café",
+        ] {
+            assert!(got.contains(want), "no {want} in {got}");
+        }
+        assert!(!got.contains("s3cret"), "{got}");
+        assert!(taken.is_empty(), "{taken:?}");
+        for odd in [
+            "<",
+            "<input value=",
+            "<a href=\"",
+            "<script",
+            "<!--",
+            "</",
+            "<a =\"x\">",
+        ] {
+            Cleaner::default().html(odd);
+        }
     }
 }
