@@ -85,6 +85,7 @@ pub(crate) fn spec(name: &str, description: &str, input_schema: Json) -> ToolSpe
         source: "builtin".into(),
         domains: vec![],
         chest: None,
+        keywords: String::new(),
     }
 }
 
@@ -378,7 +379,7 @@ impl AdapterWrite {
                 serde_json::to_string_pretty(&fixtures(&capture)).map_err(|e| e.to_string())?;
             std::fs::write(tmp.join("fixtures.json"), fx).map_err(err)?;
         }
-        let adapter = match self.0.load(&tmp).await {
+        let mut adapter = match self.0.load(&tmp).await {
             Ok(a) if a.spec.name == name => a,
             Ok(a) => {
                 let _ = std::fs::remove_dir_all(&tmp);
@@ -394,6 +395,7 @@ impl AdapterWrite {
         };
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::rename(&tmp, &dir).map_err(err)?;
+        adapter.dir = dir;
         let a = self.0.adapters.insert(adapter);
         let mut names = Vec::new();
         for t in adapter_tools(&a) {
@@ -431,7 +433,7 @@ pub(crate) fn script_of(a: &Adapter, tool: &str) -> Option<String> {
     a.spec
         .operations
         .get(short)
-        .map(|op| a.operation_source(op))
+        .map(|op| a.operation_source(short, op))
 }
 
 struct AdapterTest(Arc<Learn>);

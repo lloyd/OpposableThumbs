@@ -1503,6 +1503,7 @@ mod tests {
             source: "script".into(),
             domains: vec!["club.example".into()],
             chest: None,
+            keywords: String::new(),
         };
         node.send(Incoming::Msg(ServerMsg::Tools { tools: vec![spec] }))
             .unwrap();
@@ -1720,6 +1721,7 @@ mod tests {
                     source: "lua".into(),
                     domains: vec!["api.github.com".into()],
                     chest: Some("github".into()),
+                    keywords: String::new(),
                 },
                 ToolSpec {
                     name: "github_activity_list_public_events_for_user".into(),
@@ -1729,6 +1731,7 @@ mod tests {
                     source: "api".into(),
                     domains: vec!["api.github.com".into()],
                     chest: Some("github".into()),
+                    keywords: String::new(),
                 },
             ],
         }))
@@ -2003,6 +2006,7 @@ mod tests {
             source: source.into(),
             domains: vec![],
             chest: Some(chest.into()),
+            keywords: String::new(),
         };
         let kept = [
             ("github", "open_pulls", 31, 212),

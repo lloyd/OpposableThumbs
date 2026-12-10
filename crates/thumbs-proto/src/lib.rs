@@ -552,6 +552,10 @@ pub struct ToolSpec {
     pub domains: Vec<String>,
     #[serde(default)]
     pub chest: Option<String>,
+    /// Words a person might use to ask for the tool, for search alone: the
+    /// model never sees them, so they cost no tokens.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub keywords: String,
 }
 
 fn one() -> u32 {

@@ -118,6 +118,7 @@ pub(crate) fn builtin(name: &str, description: &str, input_schema: Value) -> Too
         source: "builtin".into(),
         domains: Vec::new(),
         chest: None,
+        keywords: String::new(),
     }
 }
 

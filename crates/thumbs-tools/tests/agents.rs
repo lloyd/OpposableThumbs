@@ -117,6 +117,7 @@ impl Tool for Wait {
             source: "builtin".into(),
             domains: vec![],
             chest: None,
+            keywords: String::new(),
         }
     }
     async fn call(&self, _cx: ToolCx, input: Value) -> ToolResult {

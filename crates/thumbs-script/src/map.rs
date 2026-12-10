@@ -247,13 +247,14 @@ impl AdapterMap {
                 let _ = std::fs::copy(e.path(), tmp.join("tools").join(e.file_name()));
             }
         }
-        let adapter = self
+        let mut adapter = self
             .0
             .load(&tmp)
             .await
             .map_err(|e| e.replace(&tmp.display().to_string(), name))?;
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::rename(&tmp, &dir).map_err(|e| format!("{}: {e}", dir.display()))?;
+        adapter.dir = dir;
         let a = self.0.adapters.insert(adapter);
         status(cx, &format!("Registering {} tools", ops.len()));
         let names = register(cx, &a, None).await?;
@@ -309,8 +310,8 @@ impl Tool for AdapterOps {
         let name = input["adapter"].as_str().unwrap_or("");
         let Some(a) = self.0.adapters.get(name) else {
             return ToolResult::err(format!(
-                "no connection {name}; there are {:?}",
-                self.0.adapters.names()
+                "no connection {name}; there are {}",
+                self.0.adapters.listed()
             ));
         };
         let query = input["query"].as_str().unwrap_or("");
@@ -323,11 +324,11 @@ impl Tool for AdapterOps {
             .iter()
             .map(|(n, op)| {
                 format!(
-                    "{} {} {} {}",
+                    "{} {} {}",
                     n.replace('_', " "),
-                    op.path.replace(['/', '{', '}', '-', '_'], " "),
+                    op.how()
+                        .replace(['/', '{', '}', '-', '_', '.', '?', '&'], " "),
                     op.description,
-                    op.method
                 )
             })
             .collect();
@@ -340,17 +341,12 @@ impl Tool for AdapterOps {
             .take(limit)
             .map(|i| {
                 let (n, op) = ops[i];
-                let q = if op.query.is_empty() {
-                    String::new()
-                } else {
-                    format!(" ?{}", op.query.join("&"))
-                };
                 if !op.graphql.is_empty() {
                     let vars: Vec<String> =
                         op.vars.iter().map(|(k, t)| format!("{k}: {t}")).collect();
                     return format!("{n}({})\n  {}", vars.join(", "), op.description);
                 }
-                format!("{n}: {} {}{q}\n  {}", op.method, op.path, op.description)
+                format!("{n}: {}\n  {}", op.how(), op.description)
             })
             .collect();
         ToolResult::ok(lines.join("\n"))
@@ -367,7 +363,8 @@ impl Tool for ToolSave {
             "Save a Lua script as a new tool on a connection, <adapter>_<name>, so it can be found \
              with tool_search and called again. The script reads the global `args` and returns \
              the answer; ops.<operation>{...} calls the connection's operations and returns \
-             {status, body}, and parallel{f, g} runs calls at once. Test it with adapter_test \
+             {status, body}, or {code, body} for one that runs a program, and parallel{f, g} \
+             runs calls at once. Test it with adapter_test \
              first.",
             json!({
                 "type": "object",
@@ -398,11 +395,20 @@ impl ToolSave {
         let source = input["source"]
             .as_str()
             .ok_or("tool_save needs the Lua source")?;
-        if !word(name) || self.0.adapters.get(adapter).is_none() {
+        let Some(dir) = self.0.adapters.get(adapter).map(|a| a.dir.clone()) else {
             return Err(format!(
-                "tool_save needs a connection ({:?}) and a name of letters, digits and _",
-                self.0.adapters.names()
+                "tool_save needs one of the connections, not {adapter:?}: tool_search finds them as <connection>_<operation>"
             ));
+        };
+        // Beside the adapter it came from; a packed connector has no folder
+        // of its own, so its saved tools start one in the adapters directory.
+        let dir = if dir.as_os_str().is_empty() {
+            self.0.dir.join(adapter)
+        } else {
+            dir
+        };
+        if !word(name) {
+            return Err("tool_save needs a name of letters, digits and _".into());
         }
         if crate::packed::find(adapter).is_some_and(|p| p.tools.iter().any(|(t, _)| *t == name)) {
             return Err(format!(
@@ -417,7 +423,6 @@ impl ToolSave {
                 .unwrap_or(json!({"type": "object"})),
             public: false,
         };
-        let dir = self.0.dir.join(adapter);
         let tools = dir.join("tools");
         let err = |e: std::io::Error| format!("{}: {e}", tools.display());
         std::fs::create_dir_all(&tools).map_err(err)?;
@@ -513,8 +518,8 @@ impl SignIn {
         let name = input["connection"].as_str().unwrap_or("");
         let a = self.0.adapters.get(name).ok_or_else(|| {
             format!(
-                "no connection {name}; there are {:?}",
-                self.0.adapters.names()
+                "no connection {name}; there are {}",
+                self.0.adapters.listed()
             )
         })?;
         if crate::packed::signed_out(&cx.session, name) {

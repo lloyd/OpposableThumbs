@@ -34,16 +34,23 @@ pub async fn attach(a: AttachArgs) -> anyhow::Result<()> {
         .await
         .with_context(|| format!("can't reach a node at {}", a.url))?;
     let (mut sink, mut stream) = ws.split();
-    let hello = [
-        ClientMsg::Hello {
-            client: "thumbs-attach".into(),
-            filter: None,
-        },
-        ClientMsg::Attach {
-            session: a.session.clone(),
-            from: a.from,
-        },
-    ];
+    let mut hello = vec![ClientMsg::Hello {
+        client: "thumbs-attach".into(),
+        filter: None,
+    }];
+    // A script that says something opens its session if need be, so one
+    // node can take a fresh session per job.
+    if a.say.is_some() {
+        hello.push(ClientMsg::Open {
+            session: Some(a.session.clone()),
+            cwd: None,
+            config: None,
+        });
+    }
+    hello.push(ClientMsg::Attach {
+        session: a.session.clone(),
+        from: a.from,
+    });
     for m in hello {
         sink.send(Message::Text(to_line(&m).into())).await?;
     }

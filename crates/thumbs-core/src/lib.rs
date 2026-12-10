@@ -21,7 +21,9 @@ pub use config::{
     Scope, SessionConfig, StartMode, ToolStart, ToolText, ToolWords, ToolsConfig, Verify,
     VerifyScore,
 };
-pub use model::{ChatMessage, ChatRequest, ChatResponse, Model, Role, ToolCall, Usage};
+pub use model::{
+    ChatMessage, ChatRequest, ChatResponse, Model, Role, StreamBroke, ToolCall, Usage,
+};
 pub use node::{AccountHook, ModelFactory, Node, NodeOptions, PutHook, TurnSummary};
 pub use search::{SearchRequest, SearchResult, Searcher};
 pub use session::{preview, truncate};

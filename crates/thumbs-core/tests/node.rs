@@ -21,6 +21,8 @@ enum Reply {
     Think(&'static str, Box<Reply>),
     /// Text that ran into the output limit.
     Cut(&'static str),
+    /// A stream that broke after it started.
+    Broke,
 }
 
 struct FakeModel {
@@ -75,6 +77,11 @@ impl Model for FakeModel {
                     finish = "length";
                     Reply::Text(t)
                 }
+                Reply::Broke => {
+                    return Err(anyhow::Error::new(thumbs_core::StreamBroke(
+                        "the stream broke mid-response".into(),
+                    )));
+                }
                 r => break reply = r,
             };
         }
@@ -122,6 +129,7 @@ fn spec(name: &str, description: &str) -> ToolSpec {
         source: "builtin".into(),
         domains: vec![],
         chest: None,
+        keywords: String::new(),
     }
 }
 
@@ -555,6 +563,39 @@ async fn cancel_stops_the_turn() {
     assert!(
         matches!(&events.last().unwrap().kind, EventKind::TurnEnded { reason, .. } if reason == "cancelled")
     );
+}
+
+#[tokio::test]
+async fn a_broken_stream_is_asked_again_but_not_forever() {
+    let model = FakeModel::new("fake", vec![Reply::Broke, Reply::Text("done")]);
+    let (node, _) = node_with("broke-once", vec![model.clone()], vec![]);
+    node.say("main", "go", "user").unwrap();
+    let events = wait_for(&node, "main", "turn.ended", |e| {
+        e.iter().any(|e| e.kind.name() == "turn.ended")
+    })
+    .await;
+    assert!(
+        matches!(&events.last().unwrap().kind, EventKind::TurnEnded { reason, .. } if reason == "done"),
+        "{:?}",
+        kinds(&events)
+    );
+    assert!(
+        kinds(&events).contains(&"error"),
+        "the break stays on record"
+    );
+    assert_eq!(model.requests().len(), 2);
+
+    let model = FakeModel::new("fake", vec![Reply::Broke, Reply::Broke, Reply::Broke]);
+    let (node, _) = node_with("broke-always", vec![model.clone()], vec![]);
+    node.say("main", "go", "user").unwrap();
+    let events = wait_for(&node, "main", "turn.ended", |e| {
+        e.iter().any(|e| e.kind.name() == "turn.ended")
+    })
+    .await;
+    assert!(
+        matches!(&events.last().unwrap().kind, EventKind::TurnEnded { reason, .. } if reason == "error")
+    );
+    assert_eq!(model.requests().len(), 3);
 }
 
 #[tokio::test]
@@ -1374,6 +1415,22 @@ async fn a_streak_with_nothing_changed_stops_sooner() {
             "{between} ran mid-streak, so only streak_stuck (6) stops it"
         );
     }
+}
+
+/// Four lookups sent at once with the same wrong option are one mistake:
+/// the model sees the errors together and gets to fix them.
+#[tokio::test]
+async fn calls_made_side_by_side_are_one_try_in_a_streak() {
+    let four = || Reply::Calls((0..4).map(|_| ("flaky", "{}".into())).collect());
+    let model = FakeModel::new("fake", vec![four(), four(), Reply::Text("fixed it")]);
+    let (node, _) = node_with("side", vec![model.clone()], vec![]);
+    node.register(Arc::new(Flaky::default()));
+    let s = node.open_session(None, None, None).unwrap();
+    let turn = node.run_turn(&s, "go").await.unwrap();
+    assert_eq!(
+        (turn.reason.as_str(), turn.text.as_str()),
+        ("done", "fixed it")
+    );
 }
 
 /// A test run that fails differently each time: the command ran fine.

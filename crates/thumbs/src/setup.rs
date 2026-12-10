@@ -65,8 +65,13 @@ pub async fn node(s: &Settings, cwd: PathBuf, main: bool) -> anyhow::Result<Arc<
     })?;
     let asked = accounts.clone();
     node.set_account_hook(Arc::new(move |ask, client| asked.ask(ask, client)));
+    let register = |t: Arc<dyn Tool>| {
+        if s.disabled_tools.is_empty() || !s.disabled_tools.contains(&t.spec().name) {
+            node.register(t);
+        }
+    };
     for t in all {
-        node.register(t);
+        register(t);
     }
     let adapters = adapters(s).await;
     let spend = adapters.clone();
@@ -78,16 +83,16 @@ pub async fn node(s: &Settings, cwd: PathBuf, main: bool) -> anyhow::Result<Arc<
     }));
     if s.preset != Some(Preset::Pi) {
         for t in thumbs_script::tool::tools(adapters.clone()) {
-            node.register(t);
+            register(t);
         }
         let scripts = s.home.join(".thumbs/scripts");
         for t in thumbs_script::code::load(&scripts) {
-            node.register(t);
+            register(t);
         }
         for t in thumbs_script::code::tools(Some(scripts)) {
-            node.register(t);
+            register(t);
         }
-        if let Some(net) = net() {
+        if let Some(net) = net(s) {
             let learn = thumbs_script::learn::Learn {
                 adapters: adapters.clone(),
                 dir: s.adapters[0].clone(),
@@ -99,7 +104,7 @@ pub async fn node(s: &Settings, cwd: PathBuf, main: bool) -> anyhow::Result<Arc<
                 ask: thumbs_script::research::dialog(),
             };
             for t in thumbs_script::learn::tools(Arc::new(learn)) {
-                node.register(t);
+                register(t);
             }
         }
     }
@@ -161,14 +166,15 @@ pub async fn adapters(s: &Settings) -> thumbs_script::tool::Adapters {
     if s.preset == Some(Preset::Pi) {
         return thumbs_script::tool::Adapters::default();
     }
-    let Some(net) = net() else {
+    let Some(net) = net(s) else {
         return thumbs_script::tool::Adapters::default();
     };
+    let mut dirs = Vec::new();
     for dir in &s.adapters {
         let Ok(entries) = std::fs::read_dir(dir) else {
             continue;
         };
-        let mut dirs: Vec<PathBuf> = entries
+        let mut here: Vec<PathBuf> = entries
             .flatten()
             .map(|e| e.path())
             .filter(|p| {
@@ -176,16 +182,27 @@ pub async fn adapters(s: &Settings) -> thumbs_script::tool::Adapters {
                 p.join("adapter.lua").is_file() || packed::find(name).is_some()
             })
             .collect();
-        dirs.sort();
-        for d in dirs {
-            match Adapter::load_with(&d, net.clone(), vault(s), &s.sign_in).await {
-                // The harness's own, which no script may run on.
-                Ok(a) if a.spec.name == packed::WEB => {}
-                Ok(a) => {
-                    out.entry(a.spec.name.clone()).or_insert(a);
-                }
-                Err(e) => eprintln!("thumbs: skipping adapter {e}"),
+        here.sort();
+        dirs.extend(here);
+    }
+    // Each load runs a manifest on a thread of its own, so a node with
+    // thousands loads them a few at a time, in order.
+    let at_once = std::thread::available_parallelism().map_or(4, |n| n.get());
+    use futures_util::StreamExt;
+    let sign_in = &s.sign_in;
+    let mut loads = futures_util::stream::iter(dirs.iter().map(|d| {
+        let (net, vault) = (net.clone(), vault(s));
+        async move { Adapter::load_with(d, net, vault, sign_in).await }
+    }))
+    .buffered(at_once);
+    while let Some(r) = loads.next().await {
+        match r {
+            // The harness's own, which no script may run on.
+            Ok(a) if a.spec.name == packed::WEB => {}
+            Ok(a) => {
+                out.entry(a.spec.name.clone()).or_insert(a);
             }
+            Err(e) => eprintln!("thumbs: skipping adapter {e}"),
         }
     }
     for p in packed::ALL {
@@ -202,12 +219,14 @@ pub async fn adapters(s: &Settings) -> thumbs_script::tool::Adapters {
     thumbs_script::tool::Adapters::new(out.into_values())
 }
 
-/// The network adapters' scripts use, one per process.
-pub fn net() -> Option<Arc<dyn thumbs_script::connect::Net>> {
+/// The network and programs adapters' scripts use, one per process.
+pub fn net(s: &Settings) -> Option<Arc<dyn thumbs_script::connect::Net>> {
     static NET: std::sync::OnceLock<Option<Arc<dyn thumbs_script::connect::Net>>> =
         std::sync::OnceLock::new();
     NET.get_or_init(|| match thumbs_script::net::RealNet::new() {
-        Ok(n) => Some(Arc::new(n) as Arc<dyn thumbs_script::connect::Net>),
+        Ok(n) => {
+            Some(Arc::new(n.programs(s.programs.clone())) as Arc<dyn thumbs_script::connect::Net>)
+        }
         Err(e) => {
             eprintln!("thumbs: no network for adapters: {e}");
             None

@@ -69,6 +69,13 @@ pub trait Tool: Send + Sync {
     fn source(&self) -> Option<(String, String)> {
         None
     }
+    /// Whether `spec` is cheap to call again.  The registry then keeps a
+    /// slim copy, with no input schema, and asks the tool for the whole
+    /// spec when a session needs it: tens of thousands of schemas are most
+    /// of a big node's memory.
+    fn spec_on_demand(&self) -> bool {
+        false
+    }
 }
 
 /// What a running tool can reach.  `call_seq` is the `tool.called` event this

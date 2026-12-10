@@ -71,6 +71,12 @@ pub struct Settings {
     pub trace_dir: PathBuf,
     /// Adapter dirs: each subdir of each holds one adapter (rule 27).
     pub adapters: Vec<PathBuf>,
+    /// The programs adapters' commands may run, each a name or a path
+    /// (rule 28).  None unless the config names them.
+    pub programs: Vec<String>,
+    /// Tools the node leaves out, by name, so an experiment can take one
+    /// away: `disabled_tools = ["bash"]`.
+    pub disabled_tools: Vec<String>,
     /// Where the teaching extension's captures go, cleaned.
     pub captures: PathBuf,
     /// Home, where the vault lives when there's no keychain.
@@ -207,6 +213,25 @@ pub fn resolve(
         Some(_) => bail!("adapters must be a list of paths"),
         None => {}
     }
+    let programs = match table.remove("programs") {
+        Some(v) => Vec::<String>::deserialize(v)
+            .map_err(|_| anyhow!("programs must be a list of names or paths"))?
+            .into_iter()
+            .map(|p| {
+                if p.contains('/') {
+                    expand(Path::new(&p)).to_string_lossy().into_owned()
+                } else {
+                    p
+                }
+            })
+            .collect(),
+        None => Vec::new(),
+    };
+    let disabled_tools = match table.remove("disabled_tools") {
+        Some(v) => Vec::<String>::deserialize(v)
+            .map_err(|_| anyhow!("disabled_tools must be a list of tool names"))?,
+        None => Vec::new(),
+    };
     let mut sign_in = BTreeMap::new();
     match table.remove("sign_in") {
         Some(Value::Table(hosts)) => {
@@ -279,6 +304,8 @@ pub fn resolve(
         mcp,
         trace_dir,
         adapters,
+        programs,
+        disabled_tools,
         captures: home().join(".thumbs/captures"),
         home: home(),
         sign_in,
@@ -377,6 +404,20 @@ start = "pi"
         assert_eq!(s.session.tools.start, ToolStart::Mode(StartMode::Search));
         assert_eq!(s.mcp[0].name, "echo");
         assert_eq!(s.preset, None);
+    }
+
+    #[test]
+    fn programs_and_disabled_tools_are_lists() {
+        let file =
+            format!("programs = [\"git\", \"~/bin/club\"]\ndisabled_tools = [\"bash\"]\n{CONFIG}");
+        let s = settings(&file, None, ModelFlags::default()).unwrap();
+        assert_eq!(s.programs[0], "git");
+        assert_eq!(s.programs[1], home().join("bin/club").to_string_lossy());
+        assert_eq!(s.disabled_tools, ["bash"]);
+        let none = settings(CONFIG, None, ModelFlags::default()).unwrap();
+        assert!(none.programs.is_empty(), "no programs run unless named");
+        let bad = format!("programs = \"git\"\n{CONFIG}");
+        assert!(settings(&bad, None, ModelFlags::default()).is_err());
     }
 
     #[test]

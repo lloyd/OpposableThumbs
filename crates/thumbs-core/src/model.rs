@@ -77,6 +77,20 @@ pub struct ChatResponse {
     pub reasoning: String,
 }
 
+/// A model call whose stream broke after it started.  The request was fine,
+/// so asking again usually works; a client returns this so the loop can tell
+/// it from a request the server refused.
+#[derive(Debug)]
+pub struct StreamBroke(pub String);
+
+impl std::fmt::Display for StreamBroke {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl std::error::Error for StreamBroke {}
+
 #[async_trait]
 pub trait Model: Send + Sync {
     fn name(&self) -> String;

@@ -71,6 +71,7 @@ where
         source: "builtin".into(),
         domains: vec![],
         chest: None,
+        keywords: String::new(),
     };
     Arc::new(TextTool {
         spec,

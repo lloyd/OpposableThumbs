@@ -70,6 +70,7 @@ fn manifest() -> Manifest {
     Manifest {
         name: "demo".into(),
         hosts: vec!["api.example.com".into()],
+        ..Default::default()
     }
 }
 
@@ -186,6 +187,7 @@ async fn auth_headers_stay_behind_on_a_redirect_to_another_host() {
         Manifest {
             name: "demo".into(),
             hosts: vec!["api.example.com".into(), "cdn.example.com".into()],
+            ..Default::default()
         },
         spy.clone(),
     );

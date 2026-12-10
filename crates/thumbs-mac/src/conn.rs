@@ -12,8 +12,10 @@ use thumbs_proto::{ClientMsg, ServerMsg, to_line};
 use tungstenite::stream::MaybeTlsStream;
 use tungstenite::{Message, WebSocket};
 
-/// What the thread tells the window.
+/// What the thread tells the window.  Each lives only until the window
+/// reads it, so its size doesn't matter.
 #[derive(Debug)]
+#[allow(clippy::large_enum_variant)]
 pub enum Incoming {
     /// A new connection is up and about to replay `session` from the start.
     Connected {
@@ -29,8 +31,9 @@ pub enum Incoming {
     },
 }
 
-/// What the window tells the thread.
+/// What the window tells the thread, again only until it's read.
 #[derive(Debug, PartialEq)]
+#[allow(clippy::large_enum_variant)]
 pub enum Command {
     Send(ClientMsg),
     /// Leave the current session and replay another one from the start.

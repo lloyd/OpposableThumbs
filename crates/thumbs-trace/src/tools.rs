@@ -38,6 +38,7 @@ fn spec(name: &str, description: &str, input_schema: Value) -> ToolSpec {
         source: "builtin".into(),
         domains: vec![],
         chest: None,
+        keywords: String::new(),
     }
 }
 

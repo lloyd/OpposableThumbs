@@ -316,7 +316,7 @@ impl Node {
             model: config.model.model.clone(),
             prompt_hash: sha256_hex(template.as_bytes()),
             tools_hash: sha256_hex(serde_json::to_string(&loaded)?.as_bytes()),
-            config: serde_json::to_value(&config)?,
+            config: traced_config(&config)?,
             parent: parent.clone(),
         };
         let resumed = history.is_some();
@@ -354,7 +354,7 @@ impl Node {
         Ok(match start {
             ToolStart::Mode(StartMode::All) => self
                 .registry
-                .specs()
+                .full_specs()
                 .into_iter()
                 .filter(|t| !is_builtin(&t.name))
                 .collect(),
@@ -365,7 +365,7 @@ impl Node {
                     let e = self.registry.get(n).ok_or_else(|| {
                         anyhow!("tools.start names {n:?}, which isn't registered")
                     })?;
-                    tools.push(e.spec);
+                    tools.push(e.full_spec());
                 }
                 tools.extend(builtins());
                 tools
@@ -821,19 +821,19 @@ impl Node {
                 s.config.tools.searcher
             ));
         };
-        let candidates: Vec<ToolSpec> = self
+        let candidates: Vec<Arc<ToolSpec>> = self
             .registry
             .specs()
             .into_iter()
             .filter(|t| !is_builtin(&t.name) && !s.is_loaded(&t.name))
             .collect();
         let res = searcher.search(&req, &candidates).await;
-        let by_name: HashMap<&str, &ToolSpec> =
-            candidates.iter().map(|t| (t.name.as_str(), t)).collect();
+        let offered: HashSet<&str> = candidates.iter().map(|t| t.name.as_str()).collect();
         let found: Vec<ToolSpec> = res
             .found
             .iter()
-            .filter_map(|n| by_name.get(n.as_str()).map(|t| (*t).clone()))
+            .filter(|n| offered.contains(n.as_str()))
+            .filter_map(|n| self.registry.get(n).map(|e| e.full_spec()))
             .collect();
         let names: Vec<String> = found.iter().map(|t| t.name.clone()).collect();
         s.mark_found(&names);
@@ -847,11 +847,11 @@ impl Node {
                 found: names,
             },
         );
-        ToolResult::ok(search::render(
-            &found,
-            res.note.as_deref(),
-            s.config.tools.loading == Loading::Inline,
-        ))
+        let schemas = match s.config.tools.loading {
+            Loading::Inline => s.config.tools.schemas,
+            Loading::List => 0,
+        };
+        ToolResult::ok(search::render(&found, res.note.as_deref(), schemas))
     }
 
     /// The `tool_call` builtin: runs a found tool, traced under its own name.
@@ -906,7 +906,7 @@ impl Node {
 
     /// Every registered tool.  The search builtins aren't in the registry.
     pub fn tools(&self) -> Vec<ToolSpec> {
-        self.registry.specs()
+        self.registry.full_specs()
     }
 
     pub fn trace_dir(&self) -> PathBuf {
@@ -1333,8 +1333,53 @@ fn tool_runs(dir: &std::path::Path, name: &str) -> Vec<thumbs_proto::ToolRun> {
     runs.split_off(cut)
 }
 
+/// The session's config as its trace keeps it, with the model's secrets
+/// out (rule 28): a key in the config file, or a header such as
+/// `Authorization`, would otherwise sit in every trace.  Where a key comes
+/// from (`api_key_env`, `api_key_cmd`) stays.
+fn traced_config(config: &SessionConfig) -> anyhow::Result<Value> {
+    let mut v = serde_json::to_value(config)?;
+    if let Some(model) = v.get_mut("model").and_then(Value::as_object_mut) {
+        for (k, val) in model.iter_mut() {
+            let secret = ["key", "token", "secret", "password"]
+                .iter()
+                .any(|w| k.ends_with(w));
+            if (secret && !val.is_null()) || k == "headers" && val.is_object() {
+                match val {
+                    Value::Object(h) => h.values_mut().for_each(|x| *x = json!("[redacted]")),
+                    other => *other = json!("[redacted]"),
+                }
+            }
+        }
+    }
+    Ok(v)
+}
+
 #[cfg(test)]
 mod tests {
+
+    #[test]
+    fn a_trace_never_keeps_the_models_secrets() {
+        let mut c = SessionConfig::default();
+        c.model.extra.insert("api_key".into(), json!("sk-live-1"));
+        c.model
+            .extra
+            .insert("api_key_cmd".into(), json!("pass show key"));
+        c.model.api_key_env = Some("KEY".into());
+        c.model
+            .headers
+            .insert("Authorization".into(), "Bearer t0k".into());
+        let v = super::traced_config(&c).unwrap();
+        let text = v.to_string();
+        assert!(
+            !text.contains("sk-live-1") && !text.contains("t0k"),
+            "{text}"
+        );
+        assert_eq!(v["model"]["api_key"], "[redacted]");
+        assert_eq!(v["model"]["headers"]["Authorization"], "[redacted]");
+        assert_eq!(v["model"]["api_key_cmd"], "pass show key");
+        assert_eq!(v["model"]["api_key_env"], "KEY");
+    }
     use super::*;
 
     #[test]

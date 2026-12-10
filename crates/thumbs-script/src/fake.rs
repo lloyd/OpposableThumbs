@@ -8,7 +8,7 @@ use std::sync::{Arc, Mutex};
 use async_trait::async_trait;
 use serde::{Deserialize, Serialize};
 
-use crate::connect::{HttpRequest, HttpResponse, Net, REDACTED, redact};
+use crate::connect::{Exit, HttpRequest, HttpResponse, Net, REDACTED, redact};
 
 /// Request headers a fixture never keeps.
 const PRIVATE: [&str; 3] = ["authorization", "cookie", "proxy-authorization"];
@@ -135,5 +135,8 @@ impl Net for Recorder {
             .unwrap()
             .push(Fixture { request, response });
         Ok(resp)
+    }
+    async fn run(&self, argv: &[String]) -> Result<Exit, String> {
+        self.inner.run(argv).await
     }
 }

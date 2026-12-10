@@ -19,6 +19,11 @@ use crate::{Budget, Run, run};
 /// Text a step line keeps; the rest of a body goes to its blob.
 const LINE: usize = 160;
 
+/// Connections `run`'s schema names one by one; past this, one is named
+/// and the rest are found with `tool_search`, so a node with thousands
+/// doesn't spend them on every prompt.
+const NAMED: usize = 32;
+
 /// The loaded adapters, shared by `run`, `tools.put` and the builder, which
 /// adds one while the node runs.
 #[derive(Clone, Default)]
@@ -40,6 +45,19 @@ impl Adapters {
     }
     pub fn all(&self) -> Vec<Arc<Adapter>> {
         self.0.read().unwrap().values().cloned().collect()
+    }
+    /// The connections, for a message: all of them when there are few, else
+    /// how many and one to show the naming.
+    pub fn listed(&self) -> String {
+        let names = self.names();
+        match names.first() {
+            None => "none yet".into(),
+            Some(first) if names.len() > NAMED => format!(
+                "{} of them, such as {first}: tool_search finds them as <connection>_<operation>",
+                names.len()
+            ),
+            Some(_) => names.join(", "),
+        }
     }
     /// Adds or replaces an adapter, returning it.
     pub fn insert(&self, mut a: Adapter) -> Arc<Adapter> {
@@ -68,18 +86,10 @@ pub fn tools(adapters: Adapters) -> Vec<Arc<dyn Tool>> {
 pub fn adapter_tools(a: &Arc<Adapter>) -> Vec<Arc<dyn Tool>> {
     let mut out: Vec<Arc<dyn Tool>> = Vec::new();
     {
-        for (name, op) in a.spec.operations.iter().filter(|(_, op)| !op.hidden) {
-            let description = if op.description.is_empty() {
-                format!("{} {} on {}", op.method, op.path, a.spec.name)
-            } else {
-                op.description.clone()
-            };
-            let mut op_spec = spec(a, name, description, a.operation_schema(op));
-            op_spec.source = "api".into();
-            out.push(Arc::new(ScriptTool {
-                spec: op_spec,
+        for (name, _) in a.spec.operations.iter().filter(|(_, op)| !op.hidden) {
+            out.push(Arc::new(OpTool {
                 adapter: a.clone(),
-                source: a.operation_source(op),
+                name: name.clone(),
             }));
         }
         for (name, meta) in &a.spec.tools {
@@ -107,6 +117,7 @@ fn spec(a: &Adapter, name: &str, description: String, input_schema: Json) -> Too
         source: "lua".into(),
         domains: a.spec.hosts.clone(),
         chest: Some(a.spec.name.clone()),
+        keywords: String::new(),
     }
 }
 
@@ -142,6 +153,42 @@ pub fn saved(
     }))
 }
 
+/// One of an adapter's operations.  Its spec and Lua are made when asked
+/// for, since the registry keeps the spec and an adapter can have
+/// thousands.
+struct OpTool {
+    adapter: Arc<Adapter>,
+    name: String,
+}
+
+#[async_trait]
+impl Tool for OpTool {
+    fn spec(&self) -> ToolSpec {
+        let (a, op) = (&self.adapter, &self.adapter.spec.operations[&self.name]);
+        let description = if op.description.is_empty() {
+            format!("{} on {}", op.how(), a.spec.name)
+        } else {
+            op.description.clone()
+        };
+        let mut s = spec(a, &self.name, description, a.operation_schema(op));
+        s.source = "api".into();
+        s.keywords = op.keywords.clone();
+        s
+    }
+    fn source(&self) -> Option<(String, String)> {
+        let op = &self.adapter.spec.operations[&self.name];
+        Some(("lua".into(), self.adapter.operation_source(&self.name, op)))
+    }
+    fn spec_on_demand(&self) -> bool {
+        true
+    }
+    async fn call(&self, cx: ToolCx, input: Json) -> ToolResult {
+        let op = &self.adapter.spec.operations[&self.name];
+        let src = self.adapter.operation_source(&self.name, op);
+        traced_run(&cx, self.adapter.connect_for(&cx.session), &src, input).await
+    }
+}
+
 struct ScriptTool {
     spec: ToolSpec,
     adapter: Arc<Adapter>,
@@ -174,19 +221,29 @@ impl Tool for RunTool {
         let names = self.adapters.names();
         let connection = if names.is_empty() {
             json!({"type": "string", "description": "None yet: adapter_learn builds one"})
+        } else if names.len() > NAMED {
+            json!({"type": "string", "description": format!(
+                "One of {} connections, such as {}: a connection's tools are named <connection>_<operation>",
+                names.len(),
+                names[0]
+            )})
         } else {
             json!({"type": "string", "enum": names})
+        };
+        let listed = if names.len() > NAMED {
+            format!("{} of them", names.len())
+        } else {
+            names.join(", ")
         };
         ToolSpec {
             name: "run".into(),
             description: format!(
-                "Run a Lua script against a connection ({}). Scripts read as straight-line code: \
-                 http.send{{method, url, headers, body}} returns {{status, headers, body}}; also \
-                 json.encode/decode/array, parallel{{f, g}}, deadline(ms, f), sleep(ms), now(), \
-                 kv.get/set, log(level, msg). ops.<operation>{{...}} calls one of the \
-                 connection's operations by name and returns {{status, body}}. The input is the \
-                 global `args`; return the answer.",
-                names.join(", ")
+                "Run a Lua script against a connection ({listed}). Scripts read as straight-line \
+                 code: http.send{{method, url, headers, body}} returns {{status, headers, body}}; \
+                 also json.encode/decode/array, parallel{{f, g}}, deadline(ms, f), sleep(ms), \
+                 now(), kv.get/set, log(level, msg). ops.<operation>{{...}} calls one of the \
+                 connection's operations by name and returns {{status, body}}, or {{code, body}} \
+                 for one that runs a program. The input is the global `args`; return the answer."
             ),
             input_schema: json!({
                 "type": "object",
@@ -206,14 +263,15 @@ impl Tool for RunTool {
                 .flat_map(|a| a.spec.hosts.clone())
                 .collect(),
             chest: None,
+            keywords: String::new(),
         }
     }
     async fn call(&self, cx: ToolCx, input: Json) -> ToolResult {
         let name = input["connection"].as_str().unwrap_or("");
         let Some(a) = self.adapters.get(name) else {
             return ToolResult::err(format!(
-                "no connection {name:?}; there are {:?}",
-                self.adapters.names()
+                "no connection {name:?}; there are {}",
+                self.adapters.listed()
             ));
         };
         let Some(src) = input["source"].as_str() else {
@@ -360,6 +418,17 @@ pub(crate) fn step(cx: &ToolCx, e: Event) -> String {
         Event::Kv { op, key } => ("kv", format!("{op} {key}"), None),
         Event::Log { level, msg } => ("log", format!("[{level}] {msg}"), None),
         Event::Auth { what, status, ms } => ("auth", format!("{what} -> {status}  {ms}ms"), None),
+        Event::Run {
+            argv,
+            code,
+            ms,
+            stdout,
+            stderr,
+        } => {
+            let line = format!("{} -> {code}  {ms}ms  {}B", argv.join(" "), stdout.len());
+            let blob = json!({"argv": argv, "stdout": stdout, "stderr": stderr}).to_string();
+            ("cli", line, Some(blob))
+        }
     };
     let body = body.map(|b| cx.host.put_blob(b.as_bytes()));
     let text: String = text.chars().take(LINE).collect();

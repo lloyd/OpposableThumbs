@@ -6,7 +6,7 @@
 //! ```
 //!
 //! The manifest names the hosts, the base url, the operations (one HTTP call
-//! each, tier 1) and what each saved tool takes (tier 2).
+//! or program run each, tier 1) and what each saved tool takes (tier 2).
 
 use std::collections::BTreeMap;
 use std::path::Path;
@@ -19,7 +19,7 @@ use async_trait::async_trait;
 use tokio_util::sync::CancellationToken;
 
 use crate::auth::{Auth, Recipe, Vault};
-use crate::connect::{Connect, Manifest, Net};
+use crate::connect::{Command, Connect, Manifest, Net, Opt};
 use crate::packed;
 use crate::{Budget, HostFns};
 
@@ -55,8 +55,10 @@ pub struct Spec {
     pub auth: Option<Recipe>,
 }
 
-/// One HTTP call.  `{name}` in the path takes the input of that name, and
-/// each name in `query` goes in the query string when given.
+/// One HTTP call or one program run.  For a call, `{name}` in the path takes
+/// the input of that name, and each name in `query` goes in the query string
+/// when given.  A run is `command`, the program and the words that start it,
+/// with `options` as its input, each passed as `--flag=value`.
 #[derive(Clone, Debug, Default, Deserialize, serde::Serialize)]
 pub struct Operation {
     #[serde(default = "get")]
@@ -87,6 +89,54 @@ pub struct Operation {
     /// For scripts to call as `ops.name`, and not a tool of its own.
     #[serde(default)]
     pub hidden: bool,
+    #[serde(
+        default,
+        deserialize_with = "list",
+        skip_serializing_if = "Vec::is_empty"
+    )]
+    pub command: Vec<String>,
+    #[serde(
+        default,
+        deserialize_with = "shared",
+        serialize_with = "unshared",
+        skip_serializing_if = "no_options"
+    )]
+    pub options: Arc<BTreeMap<String, Opt>>,
+    /// Words a person might use to ask for it, for search alone.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub keywords: String,
+}
+
+fn shared<'de, D, T>(d: D) -> Result<Arc<BTreeMap<String, T>>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+    T: serde::de::DeserializeOwned,
+{
+    map(d).map(Arc::new)
+}
+
+fn unshared<S: serde::Serializer>(m: &Arc<BTreeMap<String, Opt>>, s: S) -> Result<S::Ok, S::Error> {
+    serde::Serialize::serialize(m.as_ref(), s)
+}
+
+fn no_options(m: &Arc<BTreeMap<String, Opt>>) -> bool {
+    m.is_empty()
+}
+
+impl Operation {
+    /// What it does, in one line: `GET /teams/{team}/events ?from&to` or
+    /// `git log --format=%H`.
+    pub fn how(&self) -> String {
+        if !self.command.is_empty() {
+            return self.command.join(" ");
+        }
+        let q = if self.query.is_empty() {
+            String::new()
+        } else {
+            format!(" ?{}", self.query.join("&"))
+        };
+        format!("{} {}{q}", self.method, self.path)
+    }
 }
 
 /// A list, where Lua's empty table `{}` counts as an empty one.
@@ -158,6 +208,8 @@ async fn manifest(lua: &str, label: &str) -> Result<Spec, String> {
 
 /// A loaded adapter: its spec, its saved tools' sources and its host functions.
 pub struct Adapter {
+    /// Where it was loaded from, where its saved tools go.
+    pub dir: std::path::PathBuf,
     pub spec: Spec,
     pub sources: BTreeMap<String, String>,
     pub connect: Connect,
@@ -196,6 +248,15 @@ impl Adapter {
         for (name, op) in crate::api::load(dir)? {
             spec.operations.entry(name).or_insert(op);
         }
+        if let Some((n, _)) = spec.operations.iter().find(|(_, op)| {
+            let call = !op.path.is_empty() || !op.graphql.is_empty();
+            call == !op.command.is_empty()
+        }) {
+            return Err(format!(
+                "{}: operation {n} needs a path or a command, not both",
+                dir.display()
+            ));
+        }
         let base = packed::find(&spec.name);
         // A tool saved on its own (tool_save) sits beside its Lua as
         // tools/<name>.json, so a mapped manifest never has to be rewritten.
@@ -221,8 +282,8 @@ impl Adapter {
                 std::fs::read_to_string(&path).map_err(|e| format!("{}: {e}", path.display()))?;
             sources.insert(name.clone(), src);
         }
-        match base {
-            None => Ok(Adapter::build(spec, sources, net, vault)),
+        let mut a = match base {
+            None => Adapter::build(spec, sources, net, vault),
             Some(_) => {
                 let mut a = Adapter::packed(&spec.name, net, vault, sign_in).await?;
                 for (name, op) in spec.operations {
@@ -234,9 +295,11 @@ impl Adapter {
                         a.spec.tools.insert(name, meta);
                     }
                 }
-                Ok(a)
+                a
             }
-        }
+        };
+        a.dir = dir.to_path_buf();
+        Ok(a)
     }
 
     /// A connector from the binary.
@@ -272,6 +335,16 @@ impl Adapter {
             Manifest {
                 name: spec.name.clone(),
                 hosts: spec.hosts.clone(),
+                commands: spec
+                    .operations
+                    .iter()
+                    .filter(|(_, op)| !op.command.is_empty())
+                    .map(|(n, op)| {
+                        let argv = op.command.clone();
+                        let options = op.options.clone();
+                        (n.clone(), Command { argv, options })
+                    })
+                    .collect(),
             },
             net,
         );
@@ -280,6 +353,7 @@ impl Adapter {
             connect.auth = Some(Arc::new(Auth::new(&spec.name, recipe.clone(), vault)));
         }
         Adapter {
+            dir: std::path::PathBuf::new(),
             spec,
             sources,
             connect,
@@ -294,6 +368,7 @@ impl Adapter {
             connect.auth = Some(Arc::new(auth));
         }
         Adapter {
+            dir: self.dir.clone(),
             spec: self.spec.clone(),
             sources: self.sources.clone(),
             connect,
@@ -314,14 +389,23 @@ impl Adapter {
         c
     }
 
-    /// The Lua that makes operation `op`'s call, as a tool's whole source.
-    pub fn operation_source(&self, op: &Operation) -> String {
-        format!("return ({})(args)\n", self.operation_fn(op))
+    /// The Lua that makes operation `name`'s call, as a tool's whole source.
+    pub fn operation_source(&self, name: &str, op: &Operation) -> String {
+        format!("return ({})(args)\n", self.operation_fn(name, op))
     }
 
-    /// Operation `op` as a Lua function of its input, on one line, so a
+    /// Operation `name` as a Lua function of its input, on one line, so a
     /// script that calls it as `ops.name{...}` keeps its own line numbers.
-    pub fn operation_fn(&self, op: &Operation) -> String {
+    /// A run returns `{code, body}`, the body decoded when it is JSON, and
+    /// `stderr` too when there is any: a program that worked may still say
+    /// there's more, or that it ignored an option.
+    pub fn operation_fn(&self, name: &str, op: &Operation) -> String {
+        if !op.command.is_empty() {
+            return format!(
+                r#"function(args) local r = cli.run({name}, args or {{}}) local ok, data = pcall(json.decode, r.stdout) local out = {{code = r.code, body = ok and data or r.stdout}} if r.stderr ~= "" then out.stderr = r.stderr end return out end"#,
+                name = lua_str(name),
+            );
+        }
         let base = if op.base.is_empty() {
             &self.spec.base_url
         } else {
@@ -380,7 +464,7 @@ impl Adapter {
         for n in &names {
             out.push_str(&format!(
                 " ops.{n} = {}",
-                self.operation_fn(&self.spec.operations[n])
+                self.operation_fn(n, &self.spec.operations[n])
             ));
         }
         out.push(' ');
@@ -388,7 +472,8 @@ impl Adapter {
         out
     }
 
-    /// The input schema for operation `op`: its path and query names.
+    /// The input schema for operation `op`: its path and query names, or
+    /// its options.
     pub fn operation_schema(&self, op: &Operation) -> Json {
         let mut props = serde_json::Map::new();
         let mut required = Vec::new();
@@ -396,6 +481,25 @@ impl Adapter {
             for (name, ty) in &op.vars {
                 props.insert(name.clone(), graphql_type(ty));
                 if ty.ends_with('!') {
+                    required.push(json!(name));
+                }
+            }
+            return json!({"type": "object", "properties": props, "required": required});
+        }
+        if !op.command.is_empty() {
+            for (name, o) in op.options.iter() {
+                let mut p = serde_json::Map::new();
+                if !o.kind.is_empty() {
+                    p.insert("type".into(), json!(o.kind));
+                }
+                if o.kind == "array" {
+                    p.insert("items".into(), json!({"type": "string"}));
+                }
+                if !o.description.is_empty() {
+                    p.insert("description".into(), json!(o.description));
+                }
+                props.insert(name.clone(), Json::Object(p));
+                if o.required {
                     required.push(json!(name));
                 }
             }

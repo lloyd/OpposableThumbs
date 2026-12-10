@@ -376,6 +376,11 @@ pub struct ToolsConfig {
     /// or `domain` (E4).  Read where the node is wired, not by sessions.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub chests: Option<String>,
+    /// How many of a search's tools come back with their input schema, best
+    /// first; the rest come back as name and description, and searching one's
+    /// exact name brings its schema.  Schemas are most of what a search
+    /// costs, so fewer is cheaper.
+    pub schemas: usize,
 }
 
 impl Default for ToolsConfig {
@@ -386,6 +391,7 @@ impl Default for ToolsConfig {
             loading: Loading::Inline,
             searcher: "lexical".into(),
             chests: None,
+            schemas: usize::MAX,
         }
     }
 }

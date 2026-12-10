@@ -140,8 +140,13 @@ struct Tally {
     nudged: bool,
     /// Failed calls to file-changing tools in a row (`guards.retry_fail_stop`).
     fails: u32,
+    /// Model calls this turn whose stream broke, each asked again.
+    broken: u32,
     track: Track,
 }
+
+/// Broken streams a turn asks again after before it gives up.
+const MAX_BROKEN: u32 = 2;
 
 impl Tally {
     fn add(&mut self, u: &Usage) {
@@ -475,7 +480,7 @@ impl Session {
             let mut extra: Vec<ToolSpec> = found
                 .iter()
                 .filter(|n| !self.is_loaded(n) && self.has_found(n))
-                .filter_map(|n| node.registry().get(n).map(|e| e.spec))
+                .filter_map(|n| node.registry().get(n).map(|e| e.full_spec()))
                 .collect();
             extra.sort_by(|a, b| a.name.cmp(&b.name));
             tools.extend(extra);
@@ -720,10 +725,16 @@ impl Session {
             }
             Some(Err(e)) => {
                 let message = format!("model call failed: {e:#}");
-                return Step::Stop(
-                    self.emit(Some(cause), EventKind::Error { message }),
-                    "error",
-                );
+                let seq = self.emit(Some(cause), EventKind::Error { message });
+                // A stream that broke mid-response says nothing about the
+                // request, so ask again, but not forever.
+                if e.downcast_ref::<crate::model::StreamBroke>().is_some()
+                    && tally.broken < MAX_BROKEN
+                {
+                    tally.broken += 1;
+                    return Step::Again(seq);
+                }
+                return Step::Stop(seq, "error");
             }
             Some(Ok(r)) => r,
         };
@@ -888,6 +899,17 @@ impl Session {
             .iter()
             .map(|r| r.as_ref().map(|r| (r.ok, r.effect)))
             .collect();
+        let fine = |r: &ToolResult| r.ok || (r.effect == Effect::Ran && !g.exit_code_streak);
+        // Calls made side by side are one try: the model hasn't seen any of
+        // their errors yet, so a tool's streak moves once a step, and any
+        // call of it that worked resets it.
+        let mut worked: HashMap<&str, bool> = HashMap::new();
+        for (call, r) in calls.iter().zip(&results) {
+            if let Some(r) = r {
+                *worked.entry(call.name.as_str()).or_default() |= fine(r);
+            }
+        }
+        let mut streaks: HashMap<&str, (u32, bool)> = HashMap::new();
         let mut jobs = HashMap::new();
         let mut out = Vec::with_capacity(calls.len());
         for (i, r) in results.into_iter().enumerate() {
@@ -900,8 +922,10 @@ impl Session {
                     if r.effect != Effect::None {
                         self.changes.fetch_add(1, Ordering::SeqCst);
                     }
-                    let fine = r.ok || (r.effect == Effect::Ran && !g.exit_code_streak);
-                    let (streak, idle) = self.note_streak(name, fine);
+                    let fine = fine(&r);
+                    let (streak, idle) = *streaks
+                        .entry(name.as_str())
+                        .or_insert_with(|| self.note_streak(name, worked[name.as_str()]));
                     // The guard that fired goes in the turn's end reason, by
                     // its config key, so an ablation can count each one.
                     let fired = [
@@ -1205,7 +1229,9 @@ const VERIFY_PASSED: &str = "done: verify passed";
 /// new.  The same goes for one tool failing again and again with small
 /// changes to its input, the way a model retries an edit whose oldText it
 /// misremembers (`guards.streak_note` and `guards.streak_stuck`), and sooner
-/// when no file changed meanwhile (`guards.streak_idle_stuck`).  A command
+/// when no file changed meanwhile (`guards.streak_idle_stuck`).  A streak
+/// counts steps, not calls: four lookups sent at once with the same wrong
+/// option are one mistake the model hasn't seen yet.  A command
 /// that ran and failed isn't part of a streak unless
 /// `guards.exit_code_streak` says so.  Only the file tools say they changed
 /// a file, so any command that ran counts as one that might have.

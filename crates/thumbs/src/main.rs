@@ -9,6 +9,7 @@ mod config;
 mod inspect;
 mod replay;
 mod run;
+mod search;
 mod serve;
 mod setup;
 
@@ -51,6 +52,8 @@ enum Cmd {
     /// points with another prompt and tool set, and scores the calls
     #[command(subcommand)]
     Replay(replay::ReplayCmd),
+    /// The tool search bench: ranks a node's tools for each `tool_search` request on stdin, with each variant asked for
+    Search(search::SearchArgs),
 }
 
 #[tokio::main]
@@ -70,6 +73,9 @@ async fn main() -> ExitCode {
             .await
             .map(|()| ExitCode::SUCCESS),
         Cmd::Replay(c) => replay::replay(&cli.config, c)
+            .await
+            .map(|()| ExitCode::SUCCESS),
+        Cmd::Search(a) => search::search(&cli.config, a)
             .await
             .map(|()| ExitCode::SUCCESS),
     };

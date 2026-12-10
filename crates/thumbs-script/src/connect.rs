@@ -1,9 +1,11 @@
 //! The host functions an adapter's scripts call, behind its manifest (rule
 //! 28).  Requests go only to the manifest's hosts, redirects included.
-//! Responses lose their cookies and auth echoes, and every known secret value
-//! is redacted before a script, a trace or a fixture sees it.
+//! Programs run only as the manifest's commands, and only those the node's
+//! config allows.  Responses lose their cookies and auth echoes, and every
+//! known secret value is redacted before a script, a trace or a fixture sees
+//! it.
 
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -29,6 +31,97 @@ pub struct Manifest {
     pub name: String,
     /// Exact host names, such as `api.example.com`.
     pub hosts: Vec<String>,
+    /// The program runs its scripts may make, by operation name.
+    #[serde(skip)]
+    pub commands: BTreeMap<String, Command>,
+}
+
+/// A program run: the words that start it and the options it takes.  A
+/// script names the command and gives option values, and the harness builds
+/// the argv, so a script can't run anything the manifest doesn't describe.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Command {
+    /// The program and the words before any option, such as
+    /// `["git", "log", "--format=%H"]`.
+    pub argv: Vec<String>,
+    /// Shared with the operation, since a big adapter's options weigh more
+    /// than the rest of it.
+    pub options: Arc<BTreeMap<String, Opt>>,
+}
+
+/// One option of a command.
+#[derive(Clone, Debug, Default, PartialEq, Deserialize, Serialize)]
+pub struct Opt {
+    /// A JSON schema type: string, integer, number, boolean or array.
+    #[serde(rename = "type", default)]
+    pub kind: String,
+    #[serde(default)]
+    pub description: String,
+    #[serde(default)]
+    pub required: bool,
+    /// `--name`, with `_` as `-`, unless given.
+    #[serde(default)]
+    pub flag: Option<String>,
+}
+
+impl Command {
+    /// The argv for one run: the command's words, then one `--flag=value`
+    /// per option given (a bare `--flag` for true), so a value never becomes
+    /// a flag or a word of its own.
+    pub fn argv(&self, given: &Json) -> Result<Vec<String>, String> {
+        let empty = serde_json::Map::new();
+        let given = match given {
+            Json::Object(m) => m,
+            Json::Null => &empty,
+            Json::Array(a) if a.is_empty() => &empty,
+            _ => return Err("options are a table of name = value".into()),
+        };
+        let mut argv = self.argv.clone();
+        for (name, v) in given {
+            let opt = self.options.get(name).ok_or_else(|| {
+                let names: Vec<&str> = self.options.keys().map(String::as_str).collect();
+                format!("no option {name}; it takes {}", names.join(", "))
+            })?;
+            let flag = opt
+                .flag
+                .clone()
+                .filter(|f| f.starts_with("--"))
+                .unwrap_or_else(|| format!("--{}", name.replace('_', "-")));
+            let value = match v {
+                Json::Null | Json::Bool(false) => continue,
+                Json::Bool(true) => {
+                    argv.push(flag);
+                    continue;
+                }
+                Json::String(s) => s.clone(),
+                Json::Array(a) => a
+                    .iter()
+                    .map(|x| x.as_str().map_or_else(|| x.to_string(), str::to_string))
+                    .collect::<Vec<_>>()
+                    .join(","),
+                other => other.to_string(),
+            };
+            argv.push(format!("{flag}={value}"));
+        }
+        let missing: Vec<&str> = self
+            .options
+            .iter()
+            .filter(|(n, o)| o.required && given.get(*n).is_none_or(Json::is_null))
+            .map(|(n, _)| n.as_str())
+            .collect();
+        if !missing.is_empty() {
+            return Err(format!("missing {}", missing.join(", ")));
+        }
+        Ok(argv)
+    }
+}
+
+/// How one program run ended.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Deserialize, Serialize)]
+pub struct Exit {
+    pub code: i32,
+    pub stdout: String,
+    pub stderr: String,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Deserialize, Serialize)]
@@ -50,11 +143,20 @@ pub struct HttpResponse {
     pub body: String,
 }
 
-/// One network round trip, with no redirects followed: `Connect` follows
-/// them itself, so it can check each hop.
+/// The world outside a script: one network round trip, with no redirects
+/// followed (`Connect` follows them itself, so it can check each hop), or
+/// one program run.
 #[async_trait]
 pub trait Net: Send + Sync {
     async fn send(&self, req: &HttpRequest) -> Result<HttpResponse, String>;
+    /// Runs `argv` with no shell and no stdin.  Only programs the node's
+    /// config names may run, so by default none do.
+    async fn run(&self, argv: &[String]) -> Result<Exit, String> {
+        Err(format!(
+            "this node runs no programs; {} needs to be in `programs` in its config",
+            argv.first().map_or("", String::as_str)
+        ))
+    }
 }
 
 /// An adapter's store, kept between runs.
@@ -105,6 +207,14 @@ pub enum Event {
         what: String,
         status: u16,
         ms: u64,
+    },
+    /// A program run, its output redacted.
+    Run {
+        argv: Vec<String>,
+        code: i32,
+        ms: u64,
+        stdout: String,
+        stderr: String,
     },
 }
 
@@ -429,11 +539,54 @@ impl Connect {
     }
 }
 
+impl Connect {
+    async fn command(&self, args: Json) -> Result<Json, String> {
+        let name = args["command"]
+            .as_str()
+            .ok_or("cli.run needs the name of one of the manifest's commands")?;
+        let Some(cmd) = self.manifest.commands.get(name) else {
+            let why = format!(
+                "no command {name} in the {} adapter's manifest",
+                self.manifest.name
+            );
+            (self.sink)(Event::Denied {
+                method: "RUN".into(),
+                url: name.into(),
+                why: why.clone(),
+            });
+            return Err(format!("cli.run: {why}"));
+        };
+        let argv = cmd
+            .argv(&args["args"])
+            .map_err(|e| format!("{name}: {e}"))?;
+        let started = Instant::now();
+        let r = self
+            .net
+            .run(&argv)
+            .await
+            .map_err(|e| format!("{name}: {}", self.redact(&e)))?;
+        let exit = Exit {
+            code: r.code,
+            stdout: self.redact(&r.stdout),
+            stderr: self.redact(&r.stderr),
+        };
+        (self.sink)(Event::Run {
+            argv: argv.iter().map(|a| self.redact(a)).collect(),
+            code: exit.code,
+            ms: started.elapsed().as_millis() as u64,
+            stdout: exit.stdout.clone(),
+            stderr: exit.stderr.clone(),
+        });
+        Ok(json!(exit))
+    }
+}
+
 #[async_trait]
 impl HostFns for Connect {
     async fn call(&self, name: &str, args: Json) -> Result<Json, String> {
         match name {
             "http.send" => self.http(args).await,
+            "cli.run" => self.command(args).await,
             "sleep" => {
                 let ms = args["ms"].as_u64().unwrap_or(0);
                 tokio::time::sleep(Duration::from_millis(ms)).await;

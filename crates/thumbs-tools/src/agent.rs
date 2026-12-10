@@ -265,6 +265,7 @@ async fn put(cx: &ToolCx, input: Value) -> Result<String, String> {
         source: "script".into(),
         domains: Vec::new(),
         chest: None,
+        keywords: String::new(),
     };
     let version = cx
         .host

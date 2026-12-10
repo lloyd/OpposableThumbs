@@ -183,7 +183,11 @@ pub async fn tools(cf: &ConfigFlags, a: ToolsArgs) -> anyhow::Result<()> {
     if settings.preset != Some(config::Preset::Pi) {
         tools.extend(thumbs_script::tool::tools(setup::adapters(&settings).await));
     }
-    let specs: Vec<_> = tools.iter().map(|t| t.spec()).collect();
+    let specs: Vec<_> = tools
+        .iter()
+        .map(|t| t.spec())
+        .filter(|s| !settings.disabled_tools.contains(&s.name))
+        .collect();
     if a.json {
         println!("{}", serde_json::to_string_pretty(&specs)?);
         return Ok(());
