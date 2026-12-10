@@ -6,7 +6,7 @@ edition.workspace = true
 license.workspace = true
 
 [dependencies]
-lantern = { git = "https://github.com/lloyd/lantern", rev = "20dd528d03f92b45ec8e422b20bc4b2e28ca29f0" }
+lantern = { git = "https://github.com/lloyd/lantern", rev = "a6ddd4498d2064eb411f895f8980fdd9c0176dab" }
 serde_json.workspace = true
 tokio.workspace = true
 tokio-util.workspace = true

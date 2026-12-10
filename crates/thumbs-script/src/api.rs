@@ -844,12 +844,12 @@ impl ApiMap {
         if was.is_none() || ours && session.is_some() {
             std::fs::write(
                 dir.join("adapter.lua"),
-                manifest(
+                crate::tidy(&manifest(
                     name,
                     &k,
                     &all,
                     session.as_deref().map(|h| (h, &carried[..])),
-                ),
+                )),
             )
             .map_err(err)?;
         }

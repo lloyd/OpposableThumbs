@@ -451,7 +451,7 @@ impl Thread {
 
     /// Handles a host yield from branch `b`.
     fn request(&mut self, b: usize, vals: &[Value]) -> Result<(), ScriptError> {
-        match vals.first().map(|v| v.as_int()) {
+        match vals.first().and_then(|v| self.vm.to_int(*v)) {
             Some(CALL) => {
                 let name = self.vm.str_lossy(vals[1]).unwrap_or_default();
                 let payload = vals.get(2).copied().unwrap_or(Value::NIL);
@@ -480,7 +480,8 @@ impl Thread {
                 let n = self.vm.table(fns).len();
                 let mut children = Vec::with_capacity(n);
                 for i in 1..=n {
-                    let f = self.vm.raw_get(fns, Value::int(i as i64));
+                    let k = self.vm.int(i as i64);
+                    let f = self.vm.raw_get(fns, k);
                     if !f.is_callable_fn() {
                         return self.reply_err(
                             b,
@@ -518,7 +519,7 @@ impl Thread {
                 Ok(())
             }
             Some(DEADLINE) => {
-                let ms = vals[1].to_int().unwrap_or(0).max(0);
+                let ms = self.vm.to_int(vals[1]).unwrap_or(0).max(0);
                 let f = vals[2];
                 let co = self.vm.new_coroutine(f);
                 self.vm.pin(co);
@@ -612,8 +613,9 @@ impl Thread {
             for v in join.results.into_iter().flatten() {
                 self.vm.unpin(v);
             }
+            let k = self.vm.int(i as i64 + 1);
             self.vm
-                .raw_set_str(t, "failed", Value::int(i as i64 + 1))
+                .raw_set_str(t, "failed", k)
                 .map_err(|e| self.fail(e.message()))?;
             self.ready.push_back((p, vec![t]));
             return Ok(None);
@@ -632,8 +634,9 @@ impl Thread {
             self.vm.pin(list);
             for (k, v) in join.results.into_iter().enumerate() {
                 let v = v.unwrap_or(Value::NIL);
+                let k = self.vm.int(k as i64 + 1);
                 self.vm
-                    .raw_set(list, Value::int(k as i64 + 1), v)
+                    .raw_set(list, k, v)
                     .map_err(|e| self.fail(e.message()))?;
                 self.vm.unpin(v);
             }
@@ -711,7 +714,8 @@ fn host_native(vm: &mut Vm<State>, a: Args) -> Result<(), Error> {
         return Err(vm.arg_error(1, "host_call", "string expected"));
     }
     let payload = vm.arg(&a, 1);
-    vm.request_host_yield(&[Value::int(CALL), name, payload])
+    let op = vm.int(CALL);
+    vm.request_host_yield(&[op, name, payload])
 }
 
 fn parallel_native(vm: &mut Vm<State>, a: Args) -> Result<(), Error> {
@@ -720,7 +724,8 @@ fn parallel_native(vm: &mut Vm<State>, a: Args) -> Result<(), Error> {
         return Err(vm.arg_error(1, "parallel", "table of functions expected"));
     }
     let fail_fast = vm.arg(&a, 1);
-    vm.request_host_yield(&[Value::int(PARALLEL), fns, fail_fast])
+    let op = vm.int(PARALLEL);
+    vm.request_host_yield(&[op, fns, fail_fast])
 }
 
 fn deadline_native(vm: &mut Vm<State>, a: Args) -> Result<(), Error> {
@@ -732,7 +737,8 @@ fn deadline_native(vm: &mut Vm<State>, a: Args) -> Result<(), Error> {
     if !f.is_callable_fn() {
         return Err(vm.arg_error(2, "deadline", "function expected"));
     }
-    vm.request_host_yield(&[Value::int(DEADLINE), ms, f])
+    let op = vm.int(DEADLINE);
+    vm.request_host_yield(&[op, ms, f])
 }
 
 fn encode_native(vm: &mut Vm<State>, a: Args) -> Result<(), Error> {

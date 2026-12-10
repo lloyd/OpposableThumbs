@@ -222,6 +222,7 @@ impl Tool for CodeSave {
         let Some(source) = input["source"].as_str() else {
             return ToolResult::err("code_save needs the script's `source`");
         };
+        let source = &crate::tidy(source);
         let mut s = spec(
             name,
             input["description"].as_str().unwrap_or(""),

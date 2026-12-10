@@ -72,12 +72,12 @@ async fn returns_json_shaped_values() {
     );
     assert_eq!(value("return args.who").await, json!("test"));
     assert_eq!(value("return {}").await, json!({}));
-    // Integers past Lantern's 48 bits arrive as exact strings.
+    // Integers stay exact: past 64 bits they arrive as strings.
     assert_eq!(
         value("return json.decode('[1125899906842624, 140737488355327, 18446744073709551615]')")
             .await,
         json!([
-            "1125899906842624",
+            1125899906842624u64,
             140737488355327i64,
             "18446744073709551615"
         ])

@@ -239,7 +239,7 @@ impl AdapterMap {
         let err = |e: std::io::Error| format!("{}: {e}", tmp.display());
         let _ = std::fs::remove_dir_all(&tmp);
         std::fs::create_dir_all(tmp.join("tools")).map_err(err)?;
-        std::fs::write(tmp.join("adapter.lua"), manifest).map_err(err)?;
+        std::fs::write(tmp.join("adapter.lua"), crate::tidy(&manifest)).map_err(err)?;
         let _ = std::fs::copy(dir.join(crate::api::FILE), tmp.join(crate::api::FILE));
         // Tools saved on top of an earlier mapping stay.
         if let Ok(entries) = std::fs::read_dir(dir.join("tools")) {
@@ -426,7 +426,7 @@ impl ToolSave {
         let tools = dir.join("tools");
         let err = |e: std::io::Error| format!("{}: {e}", tools.display());
         std::fs::create_dir_all(&tools).map_err(err)?;
-        std::fs::write(tools.join(format!("{name}.lua")), source).map_err(err)?;
+        std::fs::write(tools.join(format!("{name}.lua")), crate::tidy(source)).map_err(err)?;
         std::fs::write(
             tools.join(format!("{name}.json")),
             serde_json::to_string_pretty(&meta).map_err(|e| e.to_string())?,

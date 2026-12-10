@@ -35,6 +35,12 @@ use tokio_util::sync::CancellationToken;
 
 pub use json::State;
 
+/// `src` in Lantern's one layout, so every script a person opens reads the
+/// same way. Source the formatter can't vouch for is kept as written.
+pub fn tidy(src: &str) -> String {
+    lantern::format(src.as_bytes(), &lantern::Style::default()).unwrap_or_else(|_| src.to_string())
+}
+
 /// What one run may spend.
 #[derive(Clone, Copy, Debug)]
 pub struct Budget {

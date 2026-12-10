@@ -193,7 +193,7 @@ async fn a_bad_write_keeps_the_adapter_that_worked() {
     }
     assert_eq!(
         std::fs::read_to_string(s.root.join("adapters/club/adapter.lua")).unwrap(),
-        good
+        thumbs_script::tidy(good)
     );
 
     let r = s
