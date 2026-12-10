@@ -405,7 +405,7 @@ async fn a_captured_session_becomes_a_working_adapter_with_no_secret_in_sight() 
     // reaches a tool made after it opened (rule 11).
     std::fs::write(
         root.join("config.toml"),
-        "[tools]\nstart = [\"capture_read\", \"adapter_write\", \"adapter_test\"]\n",
+        "goals = false\n[tools]\nstart = [\"capture_read\", \"adapter_write\", \"adapter_test\"]\n",
     )
     .unwrap();
     let fake = Fake::start().await;
@@ -589,7 +589,7 @@ async fn a_browser_lesson_becomes_a_tool_main_answers_with() {
     std::fs::create_dir_all(root.join("work")).unwrap();
     std::fs::write(
         root.join("config.toml"),
-        "[tools]\nstart = [\"browser_teach\", \"capture_read\", \"adapter_write\", \"adapter_test\"]\n",
+        "goals = false\n[tools]\nstart = [\"browser_teach\", \"capture_read\", \"adapter_write\", \"adapter_test\"]\n",
     )
     .unwrap();
     let fake = Fake::start().await;

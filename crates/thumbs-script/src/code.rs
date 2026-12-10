@@ -78,7 +78,7 @@ pub fn load(dir: &Path) -> Vec<Arc<dyn Tool>> {
             continue;
         };
         spec.source = "script".into();
-        out.push(saved(spec, source.to_string()));
+        out.push(saved(spec, source.to_string(), Some(p.clone())));
     }
     out
 }
@@ -91,15 +91,15 @@ fn file_text(spec: &ToolSpec, source: &str) -> String {
     )
 }
 
-/// The tool `ToolSource::Code` makes.
-pub fn saved(mut spec: ToolSpec, source: String) -> Arc<dyn Tool> {
+/// The tool `ToolSource::Code` makes, kept in `file` if it has one.
+pub fn saved(mut spec: ToolSpec, source: String, file: Option<PathBuf>) -> Arc<dyn Tool> {
     if spec.source.is_empty() {
         spec.source = "script".into();
     }
     if !spec.input_schema.is_object() {
         spec.input_schema = json!({"type": "object"});
     }
-    Arc::new(CodeTool { spec, source })
+    Arc::new(CodeTool { spec, source, file })
 }
 
 /// Runs `src` in code mode under `cx`'s call.
@@ -208,7 +208,8 @@ impl Tool for CodeSave {
                     "name": {"type": "string", "description": "letters, digits and _"},
                     "description": {"type": "string", "description": "what it does and returns"},
                     "source": {"type": "string"},
-                    "input": {"type": "object", "description": "JSON schema of args"}
+                    "input": {"type": "object", "description": "JSON schema of args"},
+                    "site": {"type": "string", "description": "the domain of the site it works with, like strava.com, if it has one"}
                 },
                 "required": ["name", "description", "source"]
             }),
@@ -233,6 +234,9 @@ impl Tool for CodeSave {
                 .unwrap_or(json!({"type": "object"})),
         );
         s.source = "script".into();
+        if let Some(site) = input["site"].as_str().filter(|d| !d.trim().is_empty()) {
+            s.domains = vec![site.trim().to_lowercase()];
+        }
         if let Some(dir) = &self.dir {
             let written = std::fs::create_dir_all(dir).and_then(|_| {
                 std::fs::write(dir.join(format!("{name}.lua")), file_text(&s, source))
@@ -260,6 +264,7 @@ impl Tool for CodeSave {
 struct CodeTool {
     spec: ToolSpec,
     source: String,
+    file: Option<PathBuf>,
 }
 
 #[async_trait]
@@ -268,7 +273,19 @@ impl Tool for CodeTool {
         self.spec.clone()
     }
     fn source(&self) -> Option<(String, String)> {
-        Some(("lua".into(), self.source.clone()))
+        // Shown as every script is kept, whenever this one was saved.
+        Some(("lua".into(), crate::tidy(&self.source)))
+    }
+    fn forget(&self) -> Result<(), String> {
+        match &self.file {
+            Some(f) => match std::fs::remove_file(f) {
+                Err(e) if e.kind() != std::io::ErrorKind::NotFound => {
+                    Err(format!("{}: {e}", f.display()))
+                }
+                _ => Ok(()),
+            },
+            None => Ok(()),
+        }
     }
     async fn call(&self, cx: ToolCx, input: Json) -> ToolResult {
         run_code(&cx, &self.source, input).await

@@ -12,7 +12,25 @@ return {
     why = "A GitHub token, because you asked for something from your GitHub account. Read-only is enough to look things up.",
     check = "me",
   },
-  operations = {me = {path = "/user", hidden = true}},
+  operations = {
+    me = {path = "/user", hidden = true},
+    search_repositories = {
+      path = "/search/repositories",
+      query = {"q", "per_page"},
+      description = "Search public repositories; q takes GitHub's qualifiers",
+    },
+    code_search = {
+      path = "/search/code",
+      query = {"q", "per_page"},
+      headers = {Accept = "application/vnd.github.text-match+json"},
+      description = "Search code across repositories, with the matching lines",
+    },
+    get_tree = {
+      path = "/repos/{owner}/{repo}/git/trees/{ref}",
+      query = {"recursive"},
+      description = "Every file and folder of a repository at a ref",
+    },
+  },
   tools = {
     find_repos = {
       public = true,

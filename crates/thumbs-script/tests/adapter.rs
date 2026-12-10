@@ -393,3 +393,39 @@ async fn a_manifest_lists_a_sign_in_of_several_steps() {
         "{e}"
     );
 }
+
+/// Deleting a tool thumbs wrote removes its file, and the adapter still
+/// loads without it.  A tool built into the node stays.
+#[tokio::test]
+async fn a_tool_thumbs_made_deletes_and_its_adapter_still_loads() {
+    let d = tempfile::tempdir().unwrap();
+    std::fs::create_dir_all(d.path().join("tools")).unwrap();
+    std::fs::write(
+        d.path().join("adapter.lua"),
+        r#"return {name = "club", hosts = {"app.example.com"}, base_url = "https://app.example.com",
+                   tools = {next = {description = "next game"}, roster = {description = "who plays"}}}"#,
+    )
+    .unwrap();
+    std::fs::write(d.path().join("tools/next.lua"), "return 1").unwrap();
+    std::fs::write(d.path().join("tools/roster.lua"), "return 2").unwrap();
+    let vault = || Arc::new(MemVault::default());
+    let a = Adapter::load(d.path(), net(), vault()).await.unwrap();
+    let all = tools(Adapters::new([a]));
+    let next = all.iter().find(|t| t.spec().name == "club_next").unwrap();
+    next.forget().unwrap();
+    assert!(!d.path().join("tools/next.lua").exists());
+
+    let a = Adapter::load(d.path(), net(), vault()).await.unwrap();
+    let names: Vec<String> = tools(Adapters::new([a]))
+        .iter()
+        .map(|t| t.spec().name)
+        .collect();
+    assert!(names.contains(&"club_roster".to_string()), "{names:?}");
+    assert!(!names.contains(&"club_next".to_string()), "{names:?}");
+
+    let own = all
+        .iter()
+        .find(|t| !t.spec().name.starts_with("club_"))
+        .unwrap();
+    assert!(own.forget().is_err(), "{} deleted itself", own.spec().name);
+}

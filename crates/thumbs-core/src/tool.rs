@@ -69,6 +69,11 @@ pub trait Tool: Send + Sync {
     fn source(&self) -> Option<(String, String)> {
         None
     }
+    /// Removes what keeps the tool across restarts, before it's dropped.
+    /// An error says why it stays: one built in is never deleted.
+    fn forget(&self) -> Result<(), String> {
+        Err("it's built into thumbs".into())
+    }
     /// Whether `spec` is cheap to call again.  The registry then keeps a
     /// slim copy, with no input schema, and asks the tool for the whole
     /// spec when a session needs it: tens of thousands of schemas are most

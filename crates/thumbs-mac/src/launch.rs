@@ -292,7 +292,7 @@ pub fn start(
     };
     let home = std::env::var_os("HOME").unwrap_or_else(|| "/".into());
     let mut cmd = Command::new(binary);
-    cmd.args(["node", "--listen", hp, "--cwd"])
+    cmd.args(["node", "--assistant", "--listen", hp, "--cwd"])
         .arg(&home)
         .current_dir(&home)
         .stdin(Stdio::null())
@@ -468,7 +468,7 @@ mod tests {
         );
         let seen = fs::read_to_string(&args).unwrap();
         assert!(
-            seen.starts_with(&format!("node --listen {addr} --cwd ")),
+            seen.starts_with(&format!("node --assistant --listen {addr} --cwd ")),
             "{seen}"
         );
         let r = read_record(&record).unwrap();

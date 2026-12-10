@@ -439,6 +439,82 @@ pub(crate) fn art(ui: &egui::Ui, rect: Rect, svg: &'static str, color: Color32) 
     ui.painter().image(texture.id(), rect, uv, Color32::WHITE);
 }
 
+/// A site's icon as pixels, at most 64 a side: PNG, ICO or SVG.
+pub(crate) fn site_image(icon: &crate::state::Icon) -> Option<egui::ColorImage> {
+    use resvg::{tiny_skia, usvg};
+    if icon.mime.contains("svg") {
+        let tree = usvg::Tree::from_data(
+            &icon.bytes,
+            &usvg::Options::default(),
+            &usvg::Resolvers::default(),
+        )
+        .ok()?;
+        let mut pix = tiny_skia::Pixmap::new(64, 64)?;
+        let s = 64.0 / tree.size().width().max(tree.size().height());
+        resvg::render(
+            &tree,
+            tiny_skia::Transform::from_scale(s, s),
+            &mut pix.as_mut(),
+        );
+        return Some(egui::ColorImage::from_rgba_premultiplied(
+            [64, 64],
+            pix.data(),
+        ));
+    }
+    let mut img = image::load_from_memory(&icon.bytes).ok()?.to_rgba8();
+    if img.width() > 64 || img.height() > 64 {
+        img = image::imageops::thumbnail(&img, 64, 64);
+    }
+    let size = [img.width() as usize, img.height() as usize];
+    Some(egui::ColorImage::from_rgba_unmultiplied(size, img.as_raw()))
+}
+
+/// A site's mark in `rect`: its icon when there is one, else its first
+/// letter on a tile, so every site reads at a glance either way.
+pub(crate) fn site_mark(ui: &egui::Ui, rect: Rect, site: &str, icon: Option<&crate::state::Icon>) {
+    let texture = icon.and_then(|i| {
+        let id = egui::Id::new(("site-icon", site, i.bytes.len()));
+        if let Some(t) = ui
+            .ctx()
+            .data(|d| d.get_temp::<Option<egui::TextureHandle>>(id))
+        {
+            return t;
+        }
+        let t = site_image(i).map(|img| {
+            ui.ctx()
+                .load_texture(format!("site-{site}"), img, egui::TextureOptions::LINEAR)
+        });
+        ui.ctx().data_mut(|d| d.insert_temp(id, t.clone()));
+        t
+    });
+    let p = ui.painter();
+    match texture {
+        Some(t) => {
+            let uv = Rect::from_min_max(Pos2::ZERO, egui::pos2(1.0, 1.0));
+            p.image(t.id(), rect, uv, Color32::WHITE);
+        }
+        None => {
+            let letter: String = site
+                .chars()
+                .find(|c| c.is_alphanumeric())
+                .map(|c| c.to_uppercase().collect())
+                .unwrap_or_default();
+            p.rect_filled(
+                rect,
+                egui::CornerRadius::same(4),
+                Color32::from_rgb(0xE4, 0xDF, 0xD3),
+            );
+            p.text(
+                rect.center(),
+                egui::Align2::CENTER_CENTER,
+                letter,
+                egui::FontId::proportional(rect.height() * 0.62),
+                Color32::from_rgb(0x5C, 0x63, 0x5A),
+            );
+        }
+    }
+}
+
 fn draw(svg: &str, color: Color32, px: u32) -> Option<egui::ColorImage> {
     use resvg::{tiny_skia, usvg};
     let hex = format!("#{:02x}{:02x}{:02x}", color.r(), color.g(), color.b());
@@ -475,6 +551,7 @@ pub(crate) const KEY: &str = r#"<g fill="none" stroke="currentColor" stroke-widt
 pub(crate) const LOCK: &str = r#"<g fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><rect x="5" y="11" width="14" height="10" rx="2"/><path d="M8 11V8a4 4 0 0 1 8 0v3"/></g>"#;
 pub(crate) const OUT: &str = r#"<path d="M14 4h6v6M20 4l-9 9M18 14v5a1 1 0 0 1-1 1H5a1 1 0 0 1-1-1V7a1 1 0 0 1 1-1h5" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round"/>"#;
 pub(crate) const CHECK: &str = r#"<path d="M5 12.5l4.5 4.5L19 7.5" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round"/>"#;
+pub(crate) const NEW: &str = r#"<g fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M11 4H6a2 2 0 0 0-2 2v12a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2v-5"/><path d="M17.5 3.5a2.1 2.1 0 0 1 3 3L12 15l-4 1 1-4z"/></g>"#;
 pub(crate) const UP: &str = r#"<path d="M12 19V5M6 11l6-6 6 6" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round"/>"#;
 
 #[cfg(test)]
@@ -492,7 +569,7 @@ mod tests {
 
     #[test]
     fn every_icon_draws() {
-        for svg in [MARK, ASK, WRENCH, LINES, TICK, UP] {
+        for svg in [MARK, ASK, WRENCH, LINES, TICK, UP, NEW] {
             let image = draw(svg, Color32::WHITE, 32).expect(svg);
             assert!(image.pixels.iter().any(|p| p.a() > 0), "{svg}");
         }

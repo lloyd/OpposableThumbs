@@ -65,6 +65,10 @@ pub async fn node(s: &Settings, cwd: PathBuf, main: bool) -> anyhow::Result<Arc<
     })?;
     let asked = accounts.clone();
     node.set_account_hook(Arc::new(move |ask, client| asked.ask(ask, client)));
+    if let Some(net) = net(s) {
+        let icons = crate::icons::Icons::new(net, s.home.join(".thumbs").join("icons"));
+        node.set_icon_hook(Arc::new(move |host, client| icons.ask(host, client)));
+    }
     let register = |t: Arc<dyn Tool>| {
         if s.disabled_tools.is_empty() || !s.disabled_tools.contains(&t.spec().name) {
             node.register(t);
@@ -109,6 +113,7 @@ pub async fn node(s: &Settings, cwd: PathBuf, main: bool) -> anyhow::Result<Arc<
         }
     }
     let model = s.session.model.clone();
+    let scripts = s.home.join(".thumbs/scripts");
     node.set_put_hook(Arc::new(move |mut spec, source| {
         let tool: Arc<dyn Tool> = match source {
             ToolSource::Command { command } => {
@@ -130,7 +135,10 @@ pub async fn node(s: &Settings, cwd: PathBuf, main: bool) -> anyhow::Result<Arc<
                 thumbs_script::tool::saved(&adapters, spec, &adapter, source)
                     .map_err(|e| anyhow::anyhow!(e))?
             }
-            ToolSource::Code { source } => thumbs_script::code::saved(spec, source),
+            ToolSource::Code { source } => {
+                let file = scripts.join(format!("{}.lua", spec.name));
+                thumbs_script::code::saved(spec, source, Some(file))
+            }
         };
         Ok(tool)
     }));

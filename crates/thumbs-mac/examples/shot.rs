@@ -91,9 +91,6 @@ fn main() {
     });
     let mut app = App::with_conn(conn, args.url.clone(), args.session.clone());
     app.set_offset(thumbs_mac::clock::local_offset());
-    if let Some(v) = &args.view {
-        app.open(v, args.tool.clone());
-    }
     let mut h = Harness::builder()
         .with_size(egui::vec2(args.size.0, args.size.1))
         .with_pixels_per_point(2.0)
@@ -111,6 +108,11 @@ fn main() {
             app,
         );
     thumbs_mac::app::style(&h.ctx);
+    // A view is opened once the fonts it names are in.
+    h.step();
+    if let Some(v) = &args.view {
+        h.state_mut().open(v, args.tool.clone());
+    }
     *ctx_slot.lock().unwrap() = Some(h.ctx.clone());
 
     let start = Instant::now();

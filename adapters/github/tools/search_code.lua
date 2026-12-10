@@ -1,19 +1,11 @@
-local function enc(s)
-  return (string.gsub(s, "[^%w%-%._~]", function(c)
-    return string.format("%%%02X", string.byte(c))
-  end))
-end
-local r = http.send({
-  url = "https://api.github.com/search/code?per_page=15&q=" .. enc(args.query),
-  headers = {Accept = "application/vnd.github.text-match+json"},
-})
+local r = ops.code_search({q = args.query, per_page = 15})
 if r.status == 401 then
   error("not signed in to GitHub: call sign_in with connection github, if the user asked for this")
 end
 if r.status ~= 200 then
   error("GitHub answered " .. r.status)
 end
-local body = json.decode(r.body)
+local body = r.body
 local hits = {}
 for i, x in ipairs(body.items) do
   local lines = {}

@@ -147,6 +147,10 @@ open http://127.0.0.1:7878/               # the web UI
 target/release/thumbs attach --say "hi"   # a plain line client
 ```
 
+The app starts its node with `--assistant`: unless the config has a `system_prompt` of its own, the session works as an assistant for the person's sites, which searches for a tool, writes one with `code_run` when none fits, and saves what worked with `code_save` (with `site`, so the tool sits with that site's others) before it answers.  A node started by hand keeps the coding prompt.  `--view tools|sessions|models` and `--tool NAME` open the app's window there.
+
+The demo and a seven-screen walkthrough are at <https://lloyd.github.io/OpposableThumbs/>, served from the `gh-pages` branch; the Mac app is on the releases page.
+
 Typing while the agent works steers it, and urgent cuts off the model call in flight.  A model call whose stream breaks partway is kept as an `error` event and asked again, at most twice in a turn, since the request itself was fine; one the server refuses ends the turn.  `thumbs run --cwd DIR --json "prompt"` runs one turn headless, and `--continue --session ID` picks a session back up from its trace.
 
 ### Connecting a model

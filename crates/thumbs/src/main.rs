@@ -6,6 +6,7 @@
 mod accounts;
 mod attach;
 mod config;
+mod icons;
 mod inspect;
 mod replay;
 mod run;

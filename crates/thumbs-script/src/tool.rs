@@ -102,6 +102,7 @@ pub fn adapter_tools(a: &Arc<Adapter>) -> Vec<Arc<dyn Tool>> {
                 ),
                 adapter: a.clone(),
                 source: a.sources[name].clone(),
+                short: name.clone(),
             }));
         }
     }
@@ -146,10 +147,16 @@ pub fn saved(
         spec.domains = a.spec.hosts.clone();
     }
     spec.input_schema = schema_or_any(&spec.input_schema);
+    let short = spec
+        .name
+        .strip_prefix(&format!("{adapter}_"))
+        .unwrap_or(&spec.name)
+        .to_string();
     Ok(Arc::new(ScriptTool {
         spec,
         adapter: a.clone(),
         source,
+        short,
     }))
 }
 
@@ -177,7 +184,8 @@ impl Tool for OpTool {
     }
     fn source(&self) -> Option<(String, String)> {
         let op = &self.adapter.spec.operations[&self.name];
-        Some(("lua".into(), self.adapter.operation_source(&self.name, op)))
+        let src = self.adapter.operation_source(&self.name, op);
+        Some(("lua".into(), crate::tidy(&src)))
     }
     fn spec_on_demand(&self) -> bool {
         true
@@ -193,6 +201,8 @@ struct ScriptTool {
     spec: ToolSpec,
     adapter: Arc<Adapter>,
     source: String,
+    /// Its name within the adapter: tools/<short>.lua.
+    short: String,
 }
 
 #[async_trait]
@@ -201,7 +211,33 @@ impl Tool for ScriptTool {
         self.spec.clone()
     }
     fn source(&self) -> Option<(String, String)> {
-        Some(("lua".into(), self.source.clone()))
+        Some(("lua".into(), crate::tidy(&self.source)))
+    }
+    /// A tool thumbs saved goes with its files; one that ships with a
+    /// connector has none in the adapters folder, and stays.
+    fn forget(&self) -> Result<(), String> {
+        let tools = self.adapter.dir.join("tools");
+        let lua = tools.join(format!("{}.lua", self.short));
+        let shipped = crate::packed::find(&self.adapter.spec.name)
+            .is_some_and(|p| p.tools.iter().any(|(t, _)| *t == self.short));
+        if shipped || self.adapter.dir.as_os_str().is_empty() || !lua.is_file() {
+            return Err(format!(
+                "it ships with the {} connector",
+                self.adapter.spec.name
+            ));
+        }
+        // The manifest still names it, so a marker says it went on purpose.
+        let marker = tools.join(format!("{}.deleted", self.short));
+        std::fs::write(&marker, "").map_err(|e| format!("{}: {e}", marker.display()))?;
+        for f in [lua, tools.join(format!("{}.json", self.short))] {
+            match std::fs::remove_file(&f) {
+                Err(e) if e.kind() != std::io::ErrorKind::NotFound => {
+                    return Err(format!("{}: {e}", f.display()));
+                }
+                _ => {}
+            }
+        }
+        Ok(())
     }
     async fn call(&self, cx: ToolCx, input: Json) -> ToolResult {
         let src = self.adapter.with_ops(&self.source);

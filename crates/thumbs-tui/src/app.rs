@@ -169,6 +169,7 @@ impl App {
 
     pub fn apply(&mut self, msg: ServerMsg) {
         match msg {
+            ServerMsg::Icon { .. } => {}
             ServerMsg::Welcome { sessions, .. } | ServerMsg::Sessions { sessions } => {
                 self.adopt_session_info(&sessions);
                 if let Some(p) = &mut self.picker {
@@ -221,6 +222,7 @@ impl App {
                 self.endpoint = endpoint(&config);
             }
             EventKind::TurnStarted {} => self.state = SessionState::Working,
+            EventKind::Goal { .. } => {}
             EventKind::TurnEnded {
                 reason,
                 ms,

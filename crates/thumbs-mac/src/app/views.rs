@@ -77,17 +77,21 @@ impl App {
         let p = ui.painter().clone();
         let (left, right) = (full.left() + 12.0, full.right() - 12.0);
         let mut y = full.top() + self.titlebar + 18.0;
+        // A narrow window keeps only the icons; each says its name on hover.
+        let compact = full.width() < 100.0;
 
         let tile = Rect::from_min_size(pos2(left + 8.0, y + 4.0), vec2(28.0, 28.0));
         art(ui, tile, face::MARK, Color32::WHITE);
-        serif(22.0, 600.0).spaced(-0.01).line(
-            &p,
-            "thumbs",
-            pos2(left + 46.0, y + 7.5),
-            Side::Left,
-            LH,
-            BONE,
-        );
+        if !compact {
+            serif(22.0, 600.0).spaced(-0.01).line(
+                &p,
+                "thumbs",
+                pos2(left + 46.0, y + 7.5),
+                Side::Left,
+                LH,
+                BONE,
+            );
+        }
         y += 36.0 + 22.0;
 
         let sessions = {
@@ -113,12 +117,12 @@ impl App {
             let on = self.view == view && !(view == View::Ask && self.needs_model());
             let r = Rect::from_min_max(pos2(left, y), pos2(right, y + 36.0));
             let resp = super::home::clickable(ui, r, name, WidgetType::Button);
-            let mut x = left + 12.0;
+            // The bar sits in the gutter, so picking a place moves nothing.
+            let x = left + 12.0;
             if on {
                 p.rect_filled(r, CornerRadius::same(8), RAISED);
-                let bar = Rect::from_min_size(pos2(left, y + 10.0), vec2(3.0, 16.0));
+                let bar = Rect::from_min_size(pos2(left - 8.0, y + 10.0), vec2(3.0, 16.0));
                 p.rect_filled(bar, CornerRadius::same(2), COPPER);
-                x += 10.0;
             } else if resp.hovered() {
                 let hover = Color32::from_rgb(0x1d, 0x24, 0x20);
                 p.rect_filled(r, CornerRadius::same(8), hover);
@@ -126,13 +130,44 @@ impl App {
             let color = if on { BONE } else { NAV };
             let icon = Rect::from_min_size(pos2(x, y + 10.0), vec2(16.0, 16.0));
             art(ui, icon, svg, color);
+            if compact {
+                if resp.on_hover_text(name).clicked() {
+                    self.go(view);
+                }
+                y += 38.0;
+                if view == View::Ask {
+                    let b = Rect::from_min_size(pos2(left + 8.0, y + 6.0), vec2(24.0, 24.0));
+                    let nr = super::home::clickable(ui, b, "New chat", WidgetType::Button)
+                        .on_hover_text("New chat  ⌘N");
+                    let c = if nr.hovered() { COPPER } else { FAINT };
+                    art(ui, b.shrink(4.0), face::NEW, c);
+                    if nr.clicked() {
+                        self.new_chat(None);
+                    }
+                    y += 38.0;
+                }
+                continue;
+            }
             let at = pos2(x + 26.0, y + 7.5);
             sans(13.0, 500.0).line(&p, name, at, Side::Left, LH, color);
             let at = pos2(right - 12.0, y + 7.5);
             sans(12.0, 400.0)
                 .tabular()
                 .line(&p, &count, at, Side::Right, LH, FAINT);
-            if resp.clicked() {
+            // Ask's row carries New chat at its end.
+            let mut new_chat = false;
+            if view == View::Ask {
+                let b = Rect::from_min_size(pos2(right - 34.0, y + 6.0), vec2(24.0, 24.0));
+                let nr = super::home::clickable(ui, b, "New chat", WidgetType::Button)
+                    .on_hover_text("New chat  ⌘N")
+                    .on_hover_cursor(egui::CursorIcon::PointingHand);
+                let c = if nr.hovered() { COPPER } else { FAINT };
+                art(ui, b.shrink(4.0), face::NEW, c);
+                new_chat = nr.clicked();
+            }
+            if new_chat {
+                self.new_chat(None);
+            } else if resp.clicked() {
                 if view == View::Ask && on {
                     self.home = true;
                 }
@@ -151,6 +186,14 @@ impl App {
         let c = pos2(left + 16.0, top + 8.5);
         p.circle_filled(c, 7.0, color.gamma_multiply(0.18));
         p.circle_filled(c, 4.0, color);
+        if compact {
+            let r = Rect::from_min_max(pos2(left, foot), pos2(right, full.bottom()));
+            let resp = super::home::clickable(ui, r, "Models", WidgetType::Button);
+            if resp.on_hover_text(self.model_line()).clicked() {
+                self.go(View::Models);
+            }
+            return;
+        }
         let local = super::super::launch::host_port(&self.url)
             .is_some_and(|h| h.starts_with("127.0.0.1") || h.starts_with("localhost"));
         let x = left + 28.0;
@@ -196,7 +239,14 @@ impl App {
             if y + 31.0 > foot - 8.0 {
                 break;
             }
-            let asked = s.work.asked.as_deref().unwrap_or_default();
+            // Its newest goal by name, else what was last asked.
+            let asked = s
+                .work
+                .goals
+                .last()
+                .map(|g| g.title.as_str())
+                .or(s.work.asked.as_deref())
+                .unwrap_or_default();
             let r = Rect::from_min_max(pos2(left, y), pos2(right, y + 31.0));
             let resp = super::home::clickable(ui, r, asked, WidgetType::Button);
             let color = if resp.hovered() { BONE } else { NAV };

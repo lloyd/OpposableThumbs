@@ -586,6 +586,10 @@ impl Transcript {
                 self.working = true;
                 typing(true)
             }
+            EventKind::Goal { title, new: true } => {
+                format!("<div class=meta>goal · {}</div>\n", esc(title))
+            }
+            EventKind::Goal { .. } => String::new(),
             EventKind::TurnEnded {
                 reason,
                 ms,

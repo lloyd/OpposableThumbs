@@ -93,6 +93,8 @@ pub(crate) struct Session {
     /// Failures in a row this turn, by tool, since its last success, and
     /// `changes` when the first of them came back.
     streak: Mutex<HashMap<String, (u32, u64)>>,
+    /// The goal the last turn worked toward, by name.
+    goal: Mutex<Option<String>>,
     /// Calls that changed or may have changed files, so a guard can tell
     /// whether anything moved since a failure.
     changes: AtomicU64,
@@ -201,6 +203,7 @@ impl Session {
             found: Mutex::new(HashMap::new()),
             seen: Mutex::new(HashMap::new()),
             streak: Mutex::new(HashMap::new()),
+            goal: Mutex::new(None),
             changes: AtomicU64::new(0),
             turn_from: AtomicUsize::new(0),
             spent: Mutex::new((0, 0, 0)),
@@ -469,6 +472,14 @@ impl Session {
 
     /// Native calls go to the tool list, plus found tools when `loading = list`
     /// put them there.
+    /// Whether `tools.hide` keeps `name` from this session: hidden, and not
+    /// one it starts with.
+    pub fn hides(&self, name: &str) -> bool {
+        let t = &self.config.tools;
+        t.hide.as_ref().is_some_and(|h| h.iter().any(|n| n == name))
+            && !matches!(&t.start, crate::config::ToolStart::List(l) if l.iter().any(|n| n == name))
+    }
+
     pub fn can_call_directly(&self, name: &str) -> bool {
         self.is_loaded(name) || (self.config.tools.loading == Loading::List && self.has_found(name))
     }
@@ -529,6 +540,40 @@ impl Session {
         push_user(convo, text);
     }
 
+    /// Names the goal behind `asked` beside the turn, never in its way:
+    /// one short model call, and nothing if it fails.
+    fn name_goal(self: &Arc<Self>, parent: Seq, asked: String) {
+        let Ok(model) = self.model.clone() else {
+            return;
+        };
+        let me = self.clone();
+        tokio::spawn(async move {
+            let before = me.goal.lock().unwrap().clone();
+            let asked: String = asked.chars().take(1500).collect();
+            let req = ChatRequest {
+                messages: vec![
+                    ChatMessage::new(Role::System, GOAL_PROMPT),
+                    ChatMessage::new(
+                        Role::User,
+                        format!(
+                            "Goal so far: {}\nNew message: {asked}",
+                            before.as_deref().unwrap_or("none")
+                        ),
+                    ),
+                ],
+                tools: vec![],
+            };
+            let Ok(r) = model.complete(&req, &mut |_: &str| {}).await else {
+                return;
+            };
+            let Some((new, title)) = read_goal(&r.text, before.is_none()) else {
+                return;
+            };
+            *me.goal.lock().unwrap() = Some(title.clone());
+            me.emit(Some(parent), EventKind::Goal { title, new });
+        });
+    }
+
     async fn turn(
         self: &Arc<Self>,
         node: &Arc<Node>,
@@ -546,6 +591,10 @@ impl Session {
         let t0 = Instant::now();
         let first = pending.iter().find(|m| !m.quiet).map(|m| m.seq);
         let mut cause = self.emit(first, EventKind::TurnStarted {});
+        let user = pending.iter().find(|m| !m.quiet && m.from == "user");
+        if let Some(m) = user.filter(|_| self.config.goals == Some(true)) {
+            self.name_goal(cause, m.text.clone());
+        }
         let mut tally = Tally::default();
         self.verify_start(cause, &token, &mut tally.track, pending, inbox)
             .await;
@@ -1287,6 +1336,28 @@ pub fn preview(s: &str) -> String {
     format!("{}...", &s[..cut])
 }
 
+const GOAL_PROMPT: &str = "You name what a person is trying to get done. Reply with two lines and \
+nothing else. Line 1: same, if the new message carries on the goal so far, or new, if it starts a \
+different one. Line 2: the goal in three to five plain words, sentence case, no punctuation, \
+like: Fastest Strava runs";
+
+/// (new, title) from a reply to `GOAL_PROMPT`; the first goal is always new.
+fn read_goal(reply: &str, first: bool) -> Option<(bool, String)> {
+    let mut lines = reply.lines().map(str::trim).filter(|l| !l.is_empty());
+    let verdict = lines.next()?.to_lowercase();
+    let title: String = lines
+        .next()?
+        .trim_matches(|c: char| c == '"' || c == '.' || c == '*')
+        .split_whitespace()
+        .take(6)
+        .collect::<Vec<_>>()
+        .join(" ");
+    if title.is_empty() || !(verdict.starts_with("same") || verdict.starts_with("new")) {
+        return None;
+    }
+    Some((first || verdict.starts_with("new"), title))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1297,5 +1368,28 @@ mod tests {
         let t = truncate("héllo world", 2);
         assert!(t.starts_with("h\n[output truncated"));
         assert!(t.contains("of 12 bytes"));
+    }
+}
+
+#[cfg(test)]
+mod goal_tests {
+    use super::read_goal;
+
+    #[test]
+    fn a_goal_reads_from_two_lines_and_the_first_is_new() {
+        assert_eq!(
+            read_goal("same\nFastest Strava runs", false),
+            Some((false, "Fastest Strava runs".into()))
+        );
+        assert_eq!(
+            read_goal("same\n\"Fastest Strava runs.\"", true),
+            Some((true, "Fastest Strava runs".into()))
+        );
+        assert_eq!(
+            read_goal("New\nCheck the mail", false),
+            Some((true, "Check the mail".into()))
+        );
+        assert_eq!(read_goal("I think this is new", false), None);
+        assert_eq!(read_goal("maybe\nSomething", false), None);
     }
 }

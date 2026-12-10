@@ -45,6 +45,10 @@ pub struct SessionConfig {
     pub job_after_ms: u64,
     /// Bytes of tool output the model sees before the rest is cut.
     pub tool_output_limit: usize,
+    /// Name each turn's goal with one short model call beside it, so a
+    /// person can find and measure work goal by goal.  Unset, the command
+    /// decides: `thumbs node` names goals, a one-shot run and a bench don't.
+    pub goals: Option<bool>,
 }
 
 impl Default for SessionConfig {
@@ -66,6 +70,7 @@ impl Default for SessionConfig {
             budget: Budget::default(),
             job_after_ms: 120_000,
             tool_output_limit: 50_000,
+            goals: None,
         }
     }
 }
@@ -367,6 +372,11 @@ pub enum BashOutput {
 #[serde(default)]
 pub struct ToolsConfig {
     pub start: ToolStart,
+    /// Tools this session neither lists, finds nor calls, unless `start`
+    /// names them: work meant for a subagent that starts with them, such as
+    /// mapping a site.  Unset, the command decides: `thumbs node` keeps the
+    /// mapping tools for the researcher.
+    pub hide: Option<Vec<String>>,
     pub scope: Scope,
     pub loading: Loading,
     /// `all`, `lexical`, or the name of a searcher added with `Node::add_searcher`.
@@ -387,6 +397,7 @@ impl Default for ToolsConfig {
     fn default() -> Self {
         ToolsConfig {
             start: ToolStart::Mode(StartMode::All),
+            hide: None,
             scope: Scope::Turn,
             loading: Loading::Inline,
             searcher: "lexical".into(),

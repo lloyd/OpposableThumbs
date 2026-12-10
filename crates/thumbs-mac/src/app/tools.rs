@@ -11,9 +11,9 @@ use eframe::egui::{
 };
 use thumbs_proto::{ClientMsg, ToolSpec};
 
-use super::views::{View, WORKSHOP, lua_job};
+use super::views::{WORKSHOP, lua_job};
 use super::{ACCENT, App, BORDER, COPPER, MUTED, OK, TEXT, seconds, serif};
-use crate::timeline::{SpanKind, ToolStat};
+use crate::timeline::SpanKind;
 
 const PARCHMENT: Color32 = Color32::from_rgb(0xef, 0xeb, 0xe1);
 const FIELD_LINE: Color32 = Color32::from_rgb(0xc9, 0xcf, 0xc3);
@@ -22,7 +22,7 @@ const SAGE: Color32 = Color32::from_rgb(0xa7, 0xc6, 0xa0);
 const GUTTER: Color32 = Color32::from_rgb(0x7f, 0x8b, 0x80);
 const SOURCE_HEAD: Color32 = Color32::from_rgb(0xa8, 0xb2, 0xa8);
 const SOURCE_RULE: Color32 = Color32::from_rgb(0x2e, 0x38, 0x30);
-const BUILT_IN: &str = "built in";
+pub(super) const BUILT_IN: &str = "built in";
 /// The most rows one open group of operations draws; search narrows it.
 const OPS_SHOWN: usize = 300;
 
@@ -111,6 +111,29 @@ fn p95(mut ms: Vec<u64>) -> Option<u64> {
 impl App {
     pub(super) fn tools_view(&mut self, ui: &mut egui::Ui) {
         let full = ui.available_rect_before_wrap();
+        if full.width() - 288.0 < super::DETAIL_MIN {
+            // One pane at a time: the list, or the tool picked from it.
+            let pane = full.shrink2(egui::vec2(20.0, 16.0));
+            if self.pane_detail && self.tool_pick.is_some() {
+                ui.scope_builder(egui::UiBuilder::new().max_rect(pane), |ui| {
+                    if super::back_link(ui, "All tools") {
+                        self.pane_detail = false;
+                    }
+                    self.tool_detail(ui);
+                });
+            } else {
+                let mut picked = None;
+                ui.scope_builder(egui::UiBuilder::new().max_rect(pane), |ui| {
+                    picked = self.tool_list(ui)
+                });
+                if let Some(name) = picked {
+                    self.pick_tool(name);
+                    self.pane_detail = true;
+                }
+            }
+            ui.allocate_rect(full, Sense::hover());
+            return;
+        }
         let list = egui::Rect::from_min_size(full.min, egui::vec2(288.0, full.height()));
         ui.painter()
             .rect_filled(list, CornerRadius::ZERO, PARCHMENT);
@@ -164,6 +187,8 @@ impl App {
         ui.add_space(6.0);
         legend(ui);
         ui.add_space(4.0);
+        self.new_tool_field(ui, None);
+        ui.add_space(4.0);
         let r = ui.available_rect_before_wrap();
         ui.painter()
             .hline(r.x_range(), r.top(), Stroke::new(1.0, BORDER));
@@ -190,13 +215,26 @@ impl App {
             let saved = groups[n].iter().any(|t| is_saved(t));
             (n == BUILT_IN, !saved, n.clone())
         });
-        let stats: BTreeMap<String, ToolStat> = self
+        // How each saved tool has run in every session, as the node tells
+        // it, asked for once: the same numbers the home screen shows.
+        let saved_names: Vec<String> = self
             .chat
-            .timeline
-            .tool_stats(None)
-            .into_iter()
-            .map(|s| (s.name.clone(), s))
+            .tools
+            .iter()
+            .filter(|t| is_saved(t))
+            .map(|t| t.name.clone())
             .collect();
+        let mut stats: BTreeMap<String, (usize, u64)> = BTreeMap::new();
+        for name in saved_names {
+            if self.asked_runs.insert(name.clone()) {
+                self.conn.send(ClientMsg::ToolSource { name: name.clone() });
+            }
+            let mut ms: Vec<u64> = durations(self, &name).iter().map(|r| r.1).collect();
+            ms.sort_unstable();
+            if let Some(mid) = ms.get(ms.len() / 2) {
+                stats.insert(name, (ms.len(), *mid));
+            }
+        }
         let mut picked = None;
         ScrollArea::vertical()
             .id_salt("tool_list")
@@ -214,7 +252,7 @@ impl App {
                         tools.iter().partition(|t| is_saved(t));
                     let host = tools.iter().find_map(|t| t.domains.first()).cloned();
                     let count = if name == BUILT_IN {
-                        format!("{} built in", rest.len())
+                        format!("{} built in", tools.len())
                     } else if saved.is_empty() {
                         "no tools yet".into()
                     } else {
@@ -226,7 +264,19 @@ impl App {
                     };
                     let default_open = name != BUILT_IN || !query.is_empty();
                     let open = default_open != self.tool_flip.contains(name);
-                    if group_head(ui, name, host.as_deref(), &count, open)
+                    let marks = super::Marks {
+                        icons: &self.chat.icons,
+                        asked: &self.icons_asked,
+                        conn: &self.conn,
+                    };
+                    let mark = |ui: &egui::Ui, r: egui::Rect| match &host {
+                        Some(h) => marks.draw(ui, r, h),
+                        None if name == BUILT_IN => {
+                            super::face::art(ui, r, super::face::MARK, egui::Color32::WHITE)
+                        }
+                        None => super::face::site_mark(ui, r, name, None),
+                    };
+                    if group_head(ui, name, host.as_deref(), &count, open, &mark)
                         && !self.tool_flip.remove(name)
                     {
                         self.tool_flip.insert(name.clone());
@@ -246,11 +296,11 @@ impl App {
                             ui.set_width(ui.available_width());
                             for t in &saved {
                                 let sub = match stats.get(&t.name) {
-                                    Some(s) => format!(
+                                    Some((calls, median)) => format!(
                                         "used {} {} · {}",
-                                        s.calls,
-                                        if s.calls == 1 { "time" } else { "times" },
-                                        seconds(s.median_ms)
+                                        calls,
+                                        if *calls == 1 { "time" } else { "times" },
+                                        seconds(*median)
                                     ),
                                     None => "not run yet".into(),
                                 };
@@ -307,6 +357,45 @@ impl App {
         picked
     }
 
+    /// "+ New tool", then the field that asks what it should do; sending it
+    /// starts a chat that makes the tool.
+    fn new_tool_field(&mut self, ui: &mut egui::Ui, _for: Option<&str>) {
+        let Some((site, text)) = &mut self.new_tool else {
+            if pill_link(ui, "+  New tool") {
+                self.new_tool = Some((None, String::new()));
+            }
+            return;
+        };
+        let hint = match site {
+            Some(s) => format!("What should the new {s} tool do?"),
+            None => "What should the new tool do?".into(),
+        };
+        let r = ui.add(
+            egui::TextEdit::singleline(text)
+                .hint_text(hint)
+                .desired_width(f32::INFINITY)
+                .margin(Margin::symmetric(10, 8)),
+        );
+        if !r.has_focus() && !r.lost_focus() {
+            r.request_focus();
+        }
+        let enter = r.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
+        let escape = ui.input(|i| i.key_pressed(egui::Key::Escape));
+        let mut go = enter;
+        let mut cancel = escape;
+        ui.horizontal(|ui| {
+            go |= pill_link(ui, "Make it");
+            cancel |= quiet_link(ui, "Cancel");
+        });
+        if cancel {
+            self.new_tool = None;
+        } else if go && !text.trim().is_empty() {
+            let brief = new_tool_brief(site.as_deref(), text.trim());
+            self.new_tool = None;
+            self.new_chat(Some(brief));
+        }
+    }
+
     fn tool_detail(&mut self, ui: &mut egui::Ui) {
         let Some(name) = self.tool_pick.clone() else {
             ui.add_space(120.0);
@@ -337,6 +426,7 @@ impl App {
         let group = group_of(&spec);
         let saved = is_saved(&spec);
         let mut run = false;
+        let mut audit = None;
         ScrollArea::vertical()
             .id_salt("tool_detail")
             .auto_shrink([false, false])
@@ -377,6 +467,28 @@ impl App {
                         } else {
                             ("Available", BORDER)
                         };
+                        if group != BUILT_IN
+                            && quiet_link(ui, &format!("Audit {group}"))
+                        {
+                            audit = Some(group.clone());
+                        }
+                        // Only what thumbs made can go; the node has the last word.
+                        if saved && group != BUILT_IN {
+                            let now = ui.input(|i| i.time);
+                            let armed = matches!(&self.deleting, Some((n, t)) if *n == name && now - t < 4.0);
+                            let word = if armed { "Delete it?" } else { "Delete" };
+                            if quiet_link(ui, word) {
+                                if armed {
+                                    self.conn.send(ClientMsg::ToolsDrop { name: name.clone() });
+                                    self.deleting = None;
+                                    self.tool_pick = None;
+                                    self.pane_detail = false;
+                                } else {
+                                    self.deleting = Some((name.clone(), now));
+                                    ui.ctx().request_repaint_after(std::time::Duration::from_secs(4));
+                                }
+                            }
+                        }
                         egui::Frame::new()
                             .fill(fill)
                             .corner_radius(CornerRadius::same(255))
@@ -403,21 +515,35 @@ impl App {
 
                 // The numbers: how often and how fast.
                 let last = runs.last().map(|r| r.1);
-                ui.columns(4, |cols| {
-                    stat(&mut cols[0], &runs.len().to_string(), "", "uses");
-                    let (v, u) = split_ms(median);
-                    stat(&mut cols[1], &v, u, "typical run");
-                    let (v, u) = split_ms(p95(ms.clone()));
-                    stat(&mut cols[2], &v, u, "slow runs (p95)");
-                    let (v, u) = split_ms(last);
-                    stat(&mut cols[3], &v, u, "last run");
+                let stats = [
+                    (
+                        runs.len().to_string(),
+                        "",
+                        if runs.len() == 1 { "use" } else { "uses" },
+                    ),
+                    {
+                        let (v, u) = split_ms(median);
+                        (v, u, "typical run")
+                    },
+                    {
+                        let (v, u) = split_ms(p95(ms.clone()));
+                        (v, u, "slow runs (p95)")
+                    },
+                    {
+                        let (v, u) = split_ms(last);
+                        (v, u, "last run")
+                    },
+                ];
+                super::card_rows(ui, stats.len(), 140.0, |ui, i| {
+                    let (v, u, l) = &stats[i];
+                    stat(ui, v, u, l);
                 });
                 ui.add_space(10.0);
 
                 // What it takes, where it reaches, which version.
-                ui.columns(3, |cols| {
-                    box_card(&mut cols[0], "Inputs", |ui| inputs(ui, &spec));
-                    box_card(&mut cols[1], "Can reach", |ui| {
+                super::card_rows(ui, 3, 200.0, |ui, i| match i {
+                    0 => box_card(ui, "Inputs", |ui| inputs(ui, &spec)),
+                    1 => box_card(ui, "Can reach", |ui| {
                         if spec.domains.is_empty() {
                             ui.label(RichText::new("nothing outside the node").size(13.0));
                         } else {
@@ -446,8 +572,8 @@ impl App {
                             _ => "one HTTP request a call".into(),
                         };
                         ui.label(RichText::new(note).size(12.0).color(MUTED));
-                    });
-                    box_card(&mut cols[2], "Version", |ui| {
+                    }),
+                    _ => box_card(ui, "Version", |ui| {
                         let lines =
                             self.chat.sources.get(&name).and_then(|(l, s)| {
                                 s.as_ref().map(|s| (l.clone(), s.lines().count()))
@@ -473,7 +599,7 @@ impl App {
                             "every run worked".into()
                         };
                         ui.label(RichText::new(note).size(12.0).color(MUTED));
-                    });
+                    }),
                 });
                 ui.add_space(14.0);
 
@@ -518,18 +644,66 @@ impl App {
                     },
                 );
             });
+        if let Some(site) = audit {
+            self.new_chat(Some(audit_brief(&site)));
+            return;
+        }
+        if let Some(e) = &self.run_err {
+            ui.label(RichText::new(e).size(12.0).color(super::ERR));
+        }
         if run {
-            let text = format!(
-                "Call {name} with {} and show me what it returns.",
-                self.run_args.trim()
-            );
-            self.conn.send(ClientMsg::Say {
-                session: self.chat.session.clone(),
-                text,
-            });
-            self.view = View::Ask;
+            let args = self.run_args.trim();
+            let args = if args.is_empty() { "{}" } else { args };
+            match serde_json::from_str::<serde_json::Value>(args) {
+                Ok(v) if v.is_object() => {
+                    self.run_err = None;
+                    let text = format!("Call {name} with {args} and show me what it returns.");
+                    self.new_chat(Some(text));
+                }
+                Ok(_) => {
+                    self.run_err = Some("Args are a JSON object, like {\"query\": \"x\"}.".into())
+                }
+                Err(e) => self.run_err = Some(format!("Args aren't JSON yet: {e}.")),
+            }
         }
     }
+}
+
+/// What a chat that makes a tool starts with.  It names what to reuse and
+/// how to check it, and nothing about any one site.
+fn new_tool_brief(site: Option<&str>, purpose: &str) -> String {
+    let at = site.map(|s| format!(" for {s}")).unwrap_or_default();
+    format!(
+        "Make a new tool{at}: {purpose}. Reuse the building blocks that already exist, map any \
+         that are missing, save the result as a tool, and run it once to show it works."
+    )
+}
+
+/// What a chat that audits a site's tools starts with.  Read-only: it runs
+/// only what reads, and changes nothing.
+fn audit_brief(site: &str) -> String {
+    format!(
+        "Audit the {site} tools and building blocks. List each one, run the ones that only \
+         read, and report what's broken, duplicated, missing or broader than it needs to be. \
+         Don't change or delete anything, and don't run anything that writes."
+    )
+}
+
+fn quiet_link(ui: &mut egui::Ui, text: &str) -> bool {
+    ui.add(egui::Label::new(RichText::new(text).size(12.0).color(ACCENT)).sense(Sense::click()))
+        .on_hover_cursor(egui::CursorIcon::PointingHand)
+        .clicked()
+}
+
+fn pill_link(ui: &mut egui::Ui, text: &str) -> bool {
+    ui.add(
+        egui::Button::new(RichText::new(text).size(12.5).color(TEXT))
+            .fill(COPPER)
+            .corner_radius(CornerRadius::same(255))
+            .min_size(egui::vec2(0.0, 28.0)),
+    )
+    .on_hover_cursor(egui::CursorIcon::PointingHand)
+    .clicked()
 }
 
 fn quiet(ui: &mut egui::Ui, text: &str) {
@@ -646,11 +820,20 @@ fn source_card(ui: &mut egui::Ui, lang: &str, src: &str) {
                                 .color(SOURCE_HEAD),
                         );
                         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                            let copy = ui.add(
-                                egui::Label::new(RichText::new("Copy").size(12.0).color(COPPER))
-                                    .sense(Sense::click()),
-                            );
+                            let done = super::sessions::copied_lately(ui.ctx(), "script");
+                            let (word, color) = if done {
+                                ("Copied ✓", super::OK)
+                            } else {
+                                ("Copy", COPPER)
+                            };
+                            let copy = ui
+                                .add(
+                                    egui::Label::new(RichText::new(word).size(12.0).color(color))
+                                        .sense(Sense::click()),
+                                )
+                                .on_hover_cursor(egui::CursorIcon::PointingHand);
                             if copy.clicked() {
+                                super::sessions::mark_copied(ui.ctx(), "script");
                                 ui.ctx().copy_text(src.to_string());
                             }
                         });
@@ -881,7 +1064,15 @@ fn legend(ui: &mut egui::Ui) {
 }
 
 /// A site: chevron, its name, the host it reaches, and how many tools.
-fn group_head(ui: &mut egui::Ui, name: &str, host: Option<&str>, count: &str, open: bool) -> bool {
+/// A site's group: chevron, the site's mark, its name and host, and a count.
+fn group_head(
+    ui: &mut egui::Ui,
+    name: &str,
+    host: Option<&str>,
+    count: &str,
+    open: bool,
+    mark: &dyn Fn(&egui::Ui, egui::Rect),
+) -> bool {
     let w = ui.available_width();
     let (r, resp) = ui.allocate_exact_size(egui::vec2(w, 30.0), Sense::click());
     let y = r.center().y;
@@ -897,12 +1088,17 @@ fn group_head(ui: &mut egui::Ui, name: &str, host: Option<&str>, count: &str, op
             MUTED,
         )
         .width();
-    let room = r.width() - 26.0 - count_w - 16.0;
+    mark(
+        ui,
+        egui::Rect::from_center_size(egui::pos2(r.left() + 34.0, y), egui::vec2(16.0, 16.0)),
+    );
+    let x0 = r.left() + 50.0;
+    let room = r.right() - x0 - count_w - 16.0;
     let title = one_line(ui, name, 13.0, room);
     let title_w = ui
         .painter()
         .text(
-            egui::pos2(r.left() + 26.0, y),
+            egui::pos2(x0, y),
             egui::Align2::LEFT_CENTER,
             &title,
             FontId::new(13.0, egui::FontFamily::Name("semibold".into())),
@@ -911,10 +1107,11 @@ fn group_head(ui: &mut egui::Ui, name: &str, host: Option<&str>, count: &str, op
         .width();
     if let Some(h) = host {
         let left = room - title_w - 8.0;
-        if left > 40.0 {
-            let h = one_mono(ui, h, 11.0, left);
+        // The whole host or none of it: a clipped one reads as a typo.
+        let fit = one_mono(ui, h, 11.0, left);
+        if left > 40.0 && fit == h {
             ui.painter().text(
-                egui::pos2(r.left() + 26.0 + title_w + 8.0, y),
+                egui::pos2(x0 + title_w + 8.0, y),
                 egui::Align2::LEFT_CENTER,
                 h,
                 FontId::monospace(11.0),

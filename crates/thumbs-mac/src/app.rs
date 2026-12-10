@@ -15,6 +15,7 @@ mod face;
 mod home;
 mod sessions;
 mod tools;
+mod turn;
 mod views;
 
 pub use views::View;
@@ -72,6 +73,20 @@ pub struct App {
     /// The args the Run field holds, and for which tool.
     run_args: String,
     run_for: Option<String>,
+    /// Why the Run field's args can't be sent, until they're fixed.
+    run_err: Option<String>,
+    /// In a window too narrow for list and detail side by side, whether
+    /// the detail has the room.
+    pane_detail: bool,
+    /// The New tool field, while it's open: the site it's for, if one, and
+    /// what the tool should do.
+    new_tool: Option<(Option<String>, String)>,
+    /// A delete asked for once, waiting on the second click, and when.
+    deleting: Option<(String, f64)>,
+    /// Hosts whose icon was asked of the node, so each is asked once.
+    icons_asked: std::cell::RefCell<std::collections::HashSet<String>>,
+    /// The goal the Sessions view shows, as its turns `a..b`, when one is picked.
+    goal_pick: Option<(usize, usize)>,
     /// The turn the Sessions waterfall shows; none for the whole session.
     turn_pick: Option<usize>,
     /// Ask shows home rather than the open session.
@@ -86,6 +101,31 @@ pub struct App {
     sheet: Option<connect::Sheet>,
     /// How a page opens in the browser.
     browse: fn(&str),
+}
+
+/// What drawing a site's mark needs, borrowed field by field so a view
+/// can draw marks while it changes other parts of the app.
+pub(crate) struct Marks<'a> {
+    pub icons: &'a std::collections::BTreeMap<String, Option<crate::state::Icon>>,
+    pub asked: &'a std::cell::RefCell<std::collections::HashSet<String>>,
+    pub conn: &'a Conn,
+}
+
+impl Marks<'_> {
+    pub(crate) fn draw(&self, ui: &egui::Ui, rect: egui::Rect, host: &str) {
+        let icon = match self.icons.get(host) {
+            Some(i) => i.as_ref(),
+            None => {
+                if self.asked.borrow_mut().insert(host.to_string()) {
+                    self.conn.send(ClientMsg::Icon {
+                        host: host.to_string(),
+                    });
+                }
+                None
+            }
+        };
+        face::site_mark(ui, rect, &tools::site_of(host), icon);
+    }
 }
 
 impl App {
@@ -128,6 +168,12 @@ impl App {
             tool_flip: Default::default(),
             tool_ops_open: Default::default(),
             run_args: String::new(),
+            run_err: None,
+            pane_detail: false,
+            goal_pick: None,
+            icons_asked: Default::default(),
+            new_tool: None,
+            deleting: None,
             run_for: None,
             turn_pick: None,
             home: false,
@@ -191,6 +237,53 @@ impl App {
                 Incoming::Msg(msg) => self.chat.apply(msg),
             }
         }
+    }
+
+    /// Starts a session of its own, the way this one was started, and shows
+    /// it; with `first`, that is its first message.  With nothing to say and
+    /// nothing said here yet, the empty chat already open will do.
+    /// Draws `host`'s mark in `rect`, asking the node for its icon the first
+    /// time; until it answers, or for a site without one, a letter tile.
+    pub(crate) fn site_icon(&self, ui: &egui::Ui, rect: egui::Rect, host: &str) {
+        Marks {
+            icons: &self.chat.icons,
+            asked: &self.icons_asked,
+            conn: &self.conn,
+        }
+        .draw(ui, rect, host);
+    }
+
+    pub(crate) fn new_chat(&mut self, first: Option<String>) {
+        if !self.chat.connected {
+            return;
+        }
+        if first.is_none() && self.chat.items.is_empty() && !self.chat.busy() {
+            self.view = View::Ask;
+            return;
+        }
+        let ms = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |d| d.as_millis());
+        let id = format!("chat-{ms}");
+        let (cwd, config) = match self.chat.opened.clone() {
+            Some((cwd, config)) => (Some(cwd), Some(config)),
+            None => (None, None),
+        };
+        self.conn.send(ClientMsg::Open {
+            session: Some(id.clone()),
+            cwd,
+            config,
+        });
+        self.chat.reset(&id);
+        self.conn.switch(id.clone());
+        self.turn_pick = None;
+        self.goal_pick = None;
+        self.home = first.is_none();
+        self.view = View::Ask;
+        if let Some(text) = first {
+            self.conn.send(ClientMsg::Say { session: id, text });
+        }
+        self.conn.send(ClientMsg::Sessions);
     }
 
     fn submit(&mut self) {
@@ -421,24 +514,64 @@ impl App {
                         }
                     });
                 }
-                // The newest status line is the step under way while a turn runs.
-                let current = self
-                    .chat
-                    .items
-                    .iter()
-                    .rposition(|i| matches!(i, Item::Status { .. } | Item::User { .. }))
-                    .filter(|n| matches!(self.chat.items[*n], Item::Status { .. }))
-                    .filter(|_| self.chat.busy());
+                // Each question, then one bubble for the work it set off,
+                // then what came back.  The work's own lines live in the bubble.
+                enum Block<'a> {
+                    Item(usize, &'a Item),
+                    Turn(usize),
+                }
+                let mut blocks = Vec::new();
+                let mut turns: Vec<Vec<&Item>> = Vec::new();
+                for (n, item) in self.chat.items.iter().enumerate() {
+                    let work = matches!(
+                        item,
+                        Item::Tool(_)
+                            | Item::Status { .. }
+                            | Item::Requests { .. }
+                            | Item::ToolsAdded { .. }
+                            | Item::Note { .. }
+                            | Item::ToolCard { .. }
+                    );
+                    let starts = matches!(item, Item::User { tag: None, .. });
+                    if starts || work && turns.is_empty() {
+                        if starts {
+                            blocks.push(Block::Item(n, item));
+                        }
+                        turns.push(Vec::new());
+                        blocks.push(Block::Turn(turns.len() - 1));
+                        if starts {
+                            continue;
+                        }
+                    }
+                    if work {
+                        turns.last_mut().expect("a turn").push(item);
+                        if !matches!(item, Item::ToolCard { .. }) {
+                            continue;
+                        }
+                    }
+                    blocks.push(Block::Item(n, item));
+                }
+                let last_turn = turns.len().checked_sub(1);
                 let idle = self.chat.connected && !self.chat.busy();
                 let mut again = None;
                 let mut toggle = None;
-                for (n, item) in self.chat.items.iter().enumerate() {
-                    match item {
-                        Item::Status { text } => {
-                            status_ui(ui, text, current == Some(n));
-                            ui.add_space(4.0);
+                let mut last_question = None;
+                for block in blocks {
+                    if matches!(block, Block::Item(_, Item::User { tag: None, .. })) {
+                        last_question = Some(ui.cursor().top());
+                    }
+                    let (n, item) = match block {
+                        Block::Turn(t) => {
+                            let live = self.chat.busy() && Some(t) == last_turn;
+                            if live || !turns[t].is_empty() {
+                                self.turn_bubble(ui, t, &turns[t], live);
+                                ui.add_space(8.0);
+                            }
                             continue;
                         }
+                        Block::Item(n, item) => (n, item),
+                    };
+                    match item {
                         Item::ToolCard { source, name } => {
                             let full = format!("{source}_{name}");
                             let open = self.inspect.as_deref() == Some(full.as_str());
@@ -454,6 +587,15 @@ impl App {
                     ui.add_space(8.0);
                 }
                 ui.add_space(4.0);
+                // Room under the newest question, so it rides at the top
+                // while its answer comes in below it.
+                if let Some(top) = last_question {
+                    let used = ui.cursor().top() - top;
+                    let room = ui.clip_rect().height() - used - 24.0;
+                    if room > 0.0 {
+                        ui.add_space(room);
+                    }
+                }
                 if let Some(tool) = again {
                     self.run_again(&tool);
                 }
@@ -487,11 +629,21 @@ impl eframe::App for App {
 impl App {
     pub fn draw(&mut self, ui: &mut egui::Ui) {
         self.pump();
+        if ui
+            .ctx()
+            .input_mut(|i| i.consume_key(egui::Modifiers::COMMAND, egui::Key::N))
+        {
+            self.new_chat(None);
+        }
         egui::Panel::left("places")
             .frame(egui::Frame::new().fill(views::WORKSHOP))
             .show_separator_line(false)
             .resizable(false)
-            .exact_size(216.0)
+            .exact_size(if ui.available_width() < NARROW {
+                64.0
+            } else {
+                216.0
+            })
             .show(ui, |ui| self.sidebar(ui));
         match self.view {
             View::Ask | View::Models => {
@@ -643,7 +795,8 @@ impl App {
                         answer = Some(Some(std::mem::take(&mut self.secret)));
                     }
                     let later = egui::Button::new("Not now").corner_radius(CornerRadius::same(16));
-                    if ui.add(later).clicked() {
+                    let escaped = ui.input(|i| i.key_pressed(egui::Key::Escape));
+                    if ui.add(later).clicked() || escaped {
                         answer = Some(None);
                     }
                 });
@@ -979,10 +1132,32 @@ fn rich(ui: &egui::Ui, text: &str) -> Vec<Piece> {
         match block {
             Block::Text(t) => {
                 let mut job = LayoutJob::default();
-                for (i, l) in t.lines().enumerate() {
+                let lines: Vec<&str> = t.lines().collect();
+                let mut i = 0;
+                while i < lines.len() {
+                    let l = lines[i];
                     if i > 0 {
                         job.append("\n", 0.0, format(14.0, TEXT));
                     }
+                    // A table: its rows in columns, the head in bold.
+                    let head = md::row(l).filter(|_| {
+                        lines
+                            .get(i + 1)
+                            .and_then(|n| md::row(n))
+                            .is_some_and(|r| md::rule(&r))
+                    });
+                    if let Some(head) = head {
+                        let mut rows = vec![head];
+                        let mut j = i + 2;
+                        while let Some(r) = lines.get(j).and_then(|n| md::row(n)) {
+                            rows.push(r);
+                            j += 1;
+                        }
+                        table_job(ui, &mut job, &rows);
+                        i = j;
+                        continue;
+                    }
+                    i += 1;
                     match md::line(l) {
                         Line::Heading(h) => inline_job(&mut job, h, 16.5, STRONG),
                         Line::Bullet(indent, item) => {
@@ -1015,14 +1190,79 @@ fn rich(ui: &egui::Ui, text: &str) -> Vec<Piece> {
     pieces
 }
 
+/// Lays a table's rows out in columns as wide as their widest cell.
+fn table_job(ui: &egui::Ui, job: &mut LayoutJob, rows: &[Vec<&str>]) {
+    const GAP: f32 = 28.0;
+    let cell = |text: &str, head: bool| {
+        let mut one = LayoutJob::default();
+        let text = if head {
+            format!("**{}**", text.trim_matches('*'))
+        } else {
+            text.to_string()
+        };
+        inline_job(&mut one, &text, 14.0, TEXT);
+        one
+    };
+    let cols = rows.iter().map(Vec::len).max().unwrap_or(0);
+    let mut wide = vec![0.0_f32; cols];
+    let mut sizes = Vec::new();
+    for (r, cells) in rows.iter().enumerate() {
+        let mut ws = Vec::new();
+        for (c, text) in cells.iter().enumerate() {
+            let w = ui.painter().layout_job(cell(text, r == 0)).size().x;
+            wide[c] = wide[c].max(w);
+            ws.push(w);
+        }
+        sizes.push(ws);
+    }
+    for (r, cells) in rows.iter().enumerate() {
+        if r > 0 {
+            job.append("\n", 0.0, format(14.0, TEXT));
+        }
+        let mut lead = 0.0;
+        for (c, text) in cells.iter().enumerate() {
+            let one = cell(text, r == 0);
+            for (k, sec) in one.sections.iter().enumerate() {
+                let at = if k == 0 { lead } else { 0.0 };
+                job.append(
+                    &one.text[sec.byte_range.start.0..sec.byte_range.end.0],
+                    at,
+                    sec.format.clone(),
+                );
+            }
+            if one.sections.is_empty() {
+                lead += wide[c] + GAP;
+            } else {
+                lead = wide[c] - sizes[r][c] + GAP;
+            }
+        }
+    }
+}
+
 fn inline_job(job: &mut LayoutJob, s: &str, size: f32, color: Color32) {
     for run in md::inline(s) {
         match run {
-            Inline::Plain(t) => job.append(t, 0.0, format(size, color)),
+            // A link reads as its text, in the accent and underlined.
+            Inline::Plain(t) => {
+                for (text, url) in md::links(t) {
+                    let mut f = format(size, color);
+                    if url.is_some() {
+                        f.color = ACCENT;
+                        f.underline = Stroke::new(1.0, ACCENT.gamma_multiply(0.5));
+                    }
+                    job.append(text, 0.0, f);
+                }
+            }
             Inline::Bold(t) => {
-                let mut f = face::sans(size, 600.0).format(STRONG);
-                f.line_height = Some((size * 1.5).round());
-                job.append(t, 0.0, f)
+                for (text, url) in md::links(t) {
+                    let mut f = face::sans(size, 600.0).format(STRONG);
+                    f.line_height = Some((size * 1.5).round());
+                    if url.is_some() {
+                        f.color = ACCENT;
+                        f.underline = Stroke::new(1.0, ACCENT.gamma_multiply(0.5));
+                    }
+                    job.append(text, 0.0, f);
+                }
             }
             Inline::Code(t) => job.append(
                 t,
@@ -1189,6 +1429,51 @@ fn tool_ui(ui: &mut egui::Ui, n: usize, row: &ToolRow) {
 }
 
 /// The serif the design sets titles in, or egui's own face without one.
+/// Under this window width the sidebar keeps only its icons.
+pub(crate) const NARROW: f32 = 900.0;
+/// A detail pane narrower than this takes the place of its list instead.
+pub(crate) const DETAIL_MIN: f32 = 460.0;
+
+/// "‹ label": back from a detail to its list, in a narrow window.
+pub(crate) fn back_link(ui: &mut egui::Ui, label: &str) -> bool {
+    let r = ui.add(
+        egui::Label::new(RichText::new(format!("‹  {label}")).size(13.0).color(MUTED))
+            .sense(egui::Sense::click()),
+    );
+    ui.add_space(8.0);
+    r.on_hover_cursor(egui::CursorIcon::PointingHand).clicked()
+}
+
+/// `n` cards in rows of equal columns, as many to a row as keep each at
+/// least `min` wide, so a narrow window stacks them rather than squeezing.
+/// Each column lays out from the left: justified, wrapped text would spread
+/// its letters apart.
+pub(crate) fn card_rows(
+    ui: &mut egui::Ui,
+    n: usize,
+    min: f32,
+    mut add: impl FnMut(&mut egui::Ui, usize),
+) {
+    if n == 0 {
+        return;
+    }
+    let gap = ui.spacing().item_spacing.x;
+    let per = (((ui.available_width() + gap) / (min + gap)).floor() as usize).clamp(1, n);
+    let mut i = 0;
+    while i < n {
+        let take = per.min(n - i);
+        ui.columns(per, |cols| {
+            for (k, col) in cols.iter_mut().enumerate().take(take) {
+                col.with_layout(Layout::top_down(Align::Min), |ui| add(ui, i + k));
+            }
+        });
+        i += take;
+        if i < n {
+            ui.add_space(gap);
+        }
+    }
+}
+
 pub(crate) fn serif(ui: &egui::Ui, size: f32) -> FontId {
     let family = egui::FontFamily::Name("serif".into());
     let bound = ui
@@ -1774,6 +2059,27 @@ mod tests {
             ],
         }))
         .unwrap();
+        // A site's icon as the node sends one: a small PNG, base64.
+        let png = {
+            use base64::Engine;
+            let img = image::RgbaImage::from_fn(32, 32, |x, y| {
+                let d = (x as f32 - 15.5).hypot(y as f32 - 15.5);
+                if d < 14.0 {
+                    image::Rgba([0x24, 0x29, 0x2f, 255])
+                } else {
+                    image::Rgba([0, 0, 0, 0])
+                }
+            });
+            let mut out = std::io::Cursor::new(Vec::new());
+            img.write_to(&mut out, image::ImageFormat::Png).unwrap();
+            base64::engine::general_purpose::STANDARD.encode(out.into_inner())
+        };
+        node.send(Incoming::Msg(ServerMsg::Icon {
+            host: "api.github.com".into(),
+            mime: "image/png".into(),
+            data: png,
+        }))
+        .unwrap();
         node.send(Incoming::Msg(ServerMsg::ToolSource {
             name: "github_user_public_activity_summary".into(),
             language: "lua".into(),
@@ -1815,6 +2121,33 @@ mod tests {
         });
         h.run_steps(4);
         shot(&mut h, "sessions-hover.png");
+
+        // Its first action copies, as a click on it would.
+        use egui_kittest::kittest::Queryable;
+        h.get_by_label("Copy as curl").click();
+        h.step();
+        let copied = h
+            .output()
+            .platform_output
+            .commands
+            .iter()
+            .any(|c| matches!(c, egui::OutputCommand::CopyText(t) if t.starts_with("curl")));
+        assert!(copied, "Copy as curl copied nothing");
+        h.step();
+        assert!(
+            h.query_by_label("Copied ✓").is_some(),
+            "no word that it copied"
+        );
+
+        // The turn's bubble opens on its waterfall.
+        h.ctx
+            .data_mut(|d| d.remove::<sessions::Hover>(sessions::hover_id()));
+        h.state_mut().go(View::Ask);
+        h.run_steps(4);
+        shot(&mut h, "turn.png");
+        h.get_all_by_label("Turn details").next().unwrap().click();
+        h.run_steps(20);
+        shot(&mut h, "turn-open.png");
     }
 
     /// The connect flow, driven as a user would, with each step drawn under
@@ -2026,6 +2359,26 @@ mod tests {
                 turns,
                 ms,
                 at: stamp(ago),
+                goals: if id == "soccer" {
+                    vec![
+                        thumbs_proto::GoalWork {
+                            title: "Next soccer game".into(),
+                            first_turn: 0,
+                            turns: 3,
+                            ms: 90_000,
+                            at: stamp(ago + 40 * 60_000),
+                        },
+                        thumbs_proto::GoalWork {
+                            title: "Carpool for Saturday".into(),
+                            first_turn: 3,
+                            turns: 1,
+                            ms: 22_000,
+                            at: stamp(ago),
+                        },
+                    ]
+                } else {
+                    Vec::new()
+                },
             }),
         })
         .collect();
@@ -2088,7 +2441,14 @@ mod tests {
         h.run_steps(5);
         let image = h.render().expect("a GPU adapter to render with");
         image
-            .save(std::path::PathBuf::from(dir).join("home.png"))
+            .save(std::path::PathBuf::from(&dir).join("home.png"))
+            .unwrap();
+        // The same sessions, listed goal by goal where the node named them.
+        h.state_mut().go(View::Sessions);
+        h.run_steps(4);
+        let image = h.render().expect("a GPU adapter to render with");
+        image
+            .save(std::path::PathBuf::from(dir).join("goals.png"))
             .unwrap();
     }
 
