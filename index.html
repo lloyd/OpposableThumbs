@@ -1,0 +1,187 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Opposable Thumbs</title>
+<meta name="description" content="A proof of concept: an assistant that builds its own tools as it goes, makes them faster while you use them, and stays reliable across tens of thousands of tools.">
+<link rel="icon" href="icon.svg" type="image/svg+xml">
+<style>
+  :root {
+    --paper: #f3f0e8; --card: #fbfaf6; --ink: #1c211e; --soft: #5d655f;
+    --line: #ddd8cb; --dark: #171d1a; --copper: #e8743b; --deep: #9b4524;
+    --serif: "Iowan Old Style", "Palatino Linotype", Palatino, Georgia, serif;
+    --sans: -apple-system, BlinkMacSystemFont, "Segoe UI", Inter, Helvetica, Arial, sans-serif;
+  }
+  * { box-sizing: border-box; }
+  html { scroll-behavior: smooth; }
+  body { margin: 0; background: var(--paper); color: var(--ink); font: 18px/1.6 var(--sans); -webkit-font-smoothing: antialiased; }
+  .wrap { max-width: 1040px; margin: 0 auto; padding: 0 28px; }
+  .narrow { max-width: 720px; }
+  h1, h2, h3 { font-family: var(--serif); font-weight: 600; line-height: 1.12; margin: 0; text-wrap: balance; }
+  a { color: var(--deep); }
+  .kicker { font-size: 13px; letter-spacing: .14em; text-transform: uppercase; color: var(--deep); font-weight: 600; }
+
+  header { padding: 84px 0 56px; }
+  header h1 { font-size: clamp(44px, 7vw, 76px); margin: 14px 0 22px; letter-spacing: -.01em; }
+  .lede { font-size: clamp(20px, 2.4vw, 25px); line-height: 1.45; max-width: 800px; margin: 0; }
+  .lede b { font-weight: 600; }
+  .actions { display: flex; flex-wrap: wrap; gap: 12px; margin-top: 34px; }
+  .btn { display: inline-block; padding: 13px 22px; border-radius: 999px; text-decoration: none; font-weight: 600; font-size: 16px; border: 1px solid var(--ink); color: var(--ink); }
+  .btn.main { background: var(--copper); border-color: var(--copper); color: #1c0f08; }
+  .btn:hover { filter: brightness(.96); }
+  .fine { font-size: 14px; color: var(--soft); margin-top: 12px; }
+
+  .three { display: grid; grid-template-columns: repeat(3, 1fr); gap: 16px; margin: 8px 0 72px; padding: 0; list-style: none; }
+  .three li { background: var(--card); border: 1px solid var(--line); border-radius: 16px; padding: 24px 24px 26px; }
+  .three .n { font-family: var(--serif); font-size: 30px; color: var(--copper); line-height: 1; }
+  .three h3 { font-size: 23px; margin: 12px 0 8px; }
+  .three p { margin: 0; font-size: 16px; color: var(--soft); line-height: 1.5; }
+
+  .band { background: var(--dark); color: #ece8dd; padding: 72px 0 80px; }
+  .band .kicker { color: var(--copper); }
+  .band h2 { font-size: clamp(30px, 4vw, 44px); margin: 12px 0 14px; }
+  .band p { color: #b9beb6; max-width: 720px; margin: 0 0 28px; }
+  .game { position: relative; aspect-ratio: 16 / 9; border-radius: 14px; overflow: hidden; background: #141414; border: 1px solid #2c3530; }
+  .game iframe { position: absolute; inset: 0; width: 100%; height: 100%; border: 0; }
+  .game button { position: absolute; inset: 0; width: 100%; border: 0; cursor: pointer; background: radial-gradient(circle at 50% 45%, #26302b, #141414 70%); color: #ece8dd; font: 600 20px var(--sans); }
+  .game button span { display: inline-block; padding: 16px 30px; border-radius: 999px; background: var(--copper); color: #1c0f08; }
+  .game button small { display: block; margin-top: 16px; font-weight: 400; font-size: 15px; color: #9aa29b; }
+  .band .fine { color: #8d958e; }
+  .band .fine a { color: #d9a183; }
+
+  section.walk { padding: 80px 0 24px; }
+  section.walk > .wrap > h2 { font-size: clamp(30px, 4vw, 44px); margin: 12px 0 14px; }
+  section.walk > .wrap > p { color: var(--soft); max-width: 720px; margin: 0 0 12px; }
+  .step { margin: 56px 0 0; }
+  .step .head { display: grid; grid-template-columns: 56px 1fr; gap: 0 18px; align-items: start; max-width: 820px; }
+  .step .num { font-family: var(--serif); font-size: 44px; line-height: 1; color: var(--copper); }
+  .step h3 { font-size: 28px; margin: 4px 0 8px; }
+  .step p { margin: 0; color: var(--soft); font-size: 17px; }
+  .step figure { margin: 22px 0 0; }
+  .step img { display: block; width: 100%; height: auto; border-radius: 14px; box-shadow: 0 18px 50px -18px rgba(23, 29, 26, .45), 0 0 0 1px rgba(23, 29, 26, .12); }
+
+  .close { padding: 88px 0 40px; }
+  .close blockquote { margin: 0; font-family: var(--serif); font-size: clamp(26px, 3.6vw, 40px); line-height: 1.25; text-wrap: balance; }
+  .close p { color: var(--soft); max-width: 720px; }
+  .limits { background: var(--card); border: 1px solid var(--line); border-radius: 16px; padding: 22px 26px; margin-top: 36px; font-size: 16px; color: var(--soft); }
+  .limits b { color: var(--ink); }
+  footer { padding: 36px 0 64px; font-size: 14px; color: var(--soft); }
+
+  @media (max-width: 760px) {
+    body { font-size: 17px; }
+    header { padding: 56px 0 40px; }
+    .three { grid-template-columns: 1fr; }
+    .step .head { grid-template-columns: 40px 1fr; }
+    .step .num { font-size: 34px; }
+    .step h3 { font-size: 23px; }
+  }
+</style>
+</head>
+<body>
+
+<header class="wrap">
+  <div class="kicker">A technology proof of concept</div>
+  <h1>Opposable Thumbs</h1>
+  <p class="lede">Once we can safely connect your agent to the world, <b>everyone will feel the watershed moment in AI capability that software developers felt in December 2025.</b></p>
+  <div class="actions">
+    <a class="btn main" href="https://github.com/lloyd/OpposableThumbs/releases/latest">Download the Mac app</a>
+    <a class="btn" href="#walkthrough">See it work in 7 screens</a>
+    <a class="btn" href="#game">Play the problem</a>
+  </div>
+  <p class="fine">Signed for macOS on Apple silicon. Source on <a href="https://github.com/lloyd/OpposableThumbs">GitHub</a>.</p>
+</header>
+
+<main>
+<div class="wrap">
+  <ul class="three">
+    <li><div class="n">1</div><h3>It builds its own tools as it goes</h3><p>Ask about a site it has never used. It works out how the site answers, writes a small tool for the job, and keeps it.</p></li>
+    <li><div class="n">2</div><h3>It makes its tools better on the fly</h3><p>Every run is timed. A slow tool gets rewritten and saved as a new version, and the next ask uses it.</p></li>
+    <li><div class="n">3</div><h3>It handles tens of thousands of tools</h3><p>The model never reads the whole list. It searches for what it needs, so the cost of an answer barely moves as the catalog grows.</p></li>
+  </ul>
+</div>
+
+<section class="band" id="game">
+  <div class="wrap">
+    <div class="kicker">Why this is hard</div>
+    <h2>Too Many Tools</h2>
+    <p>An assistant is only as useful as what it can reach, and every site you use is another pile of tools to choose from. Hand a model all of them at once and it slows down and picks wrong. This small game is that problem. Click to play.</p>
+    <div class="game" id="stage">
+      <button type="button" id="play"><div><span>Play Too Many Tools</span><small>Runs in your browser. Needs WebGL 2.</small></div></button>
+    </div>
+    <p class="fine" style="margin-top:14px">Prefer a full window? <a href="game/">Open the game on its own page.</a></p>
+  </div>
+</section>
+
+<section class="walk" id="walkthrough">
+  <div class="wrap">
+    <div class="kicker">The app, in 7 screens</div>
+    <h2>One question, start to finish</h2>
+    <p>These are screenshots of the app running on a Mac, on Claude Opus 5.5, against a real Strava account. Nothing here is staged: the tool it builds did not exist before the first question.</p>
+
+    <div class="step"><div class="head"><div class="num">1</div><div>
+      <h3>Ask for the outcome</h3>
+      <p>No setup, no picking an integration. You ask the question you actually have: how many miles did I run each month this year?</p>
+    </div></div><figure><img src="shots/1.png" alt="The app's home screen with the question typed in." loading="lazy" width="2000" height="1250"></figure></div>
+
+    <div class="step"><div class="head"><div class="num">2</div><div>
+      <h3>No tool for that, so it makes one</h3>
+      <p>Nothing it has answers this. It tries what it knows, finds that one saved sign-in has expired, switches to the session that works, and writes a script over the site's own building blocks. You can watch each step.</p>
+    </div></div><figure><img src="shots/2.png" alt="The app working: a script calling Strava's activity list." loading="lazy" width="2000" height="1250"></figure></div>
+
+    <div class="step"><div class="head"><div class="num">3</div><div>
+      <h3>The answer, and a tool that stays</h3>
+      <p>A minute later: the numbers, month by month. The script that produced them is saved as a tool that takes a year, so this question never has to be worked out again.</p>
+    </div></div><figure><img src="shots/3.png" alt="The answer as a table of miles per month, with a note that the tool was saved." loading="lazy" width="2000" height="1250"></figure></div>
+
+    <div class="step"><div class="head"><div class="num">4</div><div>
+      <h3>Ask again, and it just runs</h3>
+      <p>"And how about 2025?" This time there is nothing to build. It finds the tool it made, calls it once with a different year, and compares the two years for you.</p>
+    </div></div><figure><img src="shots/4.png" alt="The follow-up question answered with the saved tool." loading="lazy" width="2000" height="1250"></figure></div>
+
+    <div class="step"><div class="head"><div class="num">5</div><div>
+      <h3>Too slow? It fixes its own tool</h3>
+      <p>That run took 81 seconds. Asked to do better, it found the slow part, rewrote the tool to read pages at the same time, checked that the totals matched, and saved version 2. The same question now takes 9 seconds.</p>
+    </div></div><figure><img src="shots/5.png" alt="The app explaining how it made the tool faster: 9 seconds instead of over a minute." loading="lazy" width="2000" height="1250"></figure></div>
+
+    <div class="step"><div class="head"><div class="num">6</div><div>
+      <h3>Every tool is yours to read</h3>
+      <p>The tool it made is a short script, not a black box: what it takes, the one site it can reach, its versions, how long it runs, and every line of code. Tools are grouped by the sites you use, and found by search rather than by scrolling.</p>
+    </div></div><figure><img src="shots/6.png" alt="The Tools view showing the saved tool, its inputs, the site it reaches and its code." loading="lazy" width="2000" height="1250"></figure></div>
+
+    <div class="step"><div class="head"><div class="num">7</div><div>
+      <h3>Nothing happens off the record</h3>
+      <p>Every request the assistant made on your behalf is on a timeline: which tool, which site, how long, and whether it worked. This is what trusting an agent with your accounts has to look like.</p>
+    </div></div><figure><img src="shots/7.png" alt="The Sessions view: a waterfall of every model call, tool call and request." loading="lazy" width="2000" height="1250"></figure></div>
+  </div>
+</section>
+
+<section class="close">
+  <div class="wrap narrow">
+    <blockquote>Software engineers got their December. The rest of the world is still waiting for the moment an assistant can simply go and do the thing.</blockquote>
+    <p>What stands in the way is tools: the connections between a model and the sites where your life actually happens. Opposable Thumbs is a bet that the assistant should build those connections itself, one question at a time, for the services each person really uses, and that it can do so safely.</p>
+    <div class="limits">
+      <b>What this is, and is not.</b> It is a working prototype, not a product. Sign-in is the hard part and still needs you. It reads from your accounts; it has not been tested on changing anything. On a public benchmark of 31,232 tools it matched Claude Code's accuracy within noise while reading about 2% of the tokens, an early result that still needs confirming on tasks it has not seen.
+    </div>
+  </div>
+</section>
+</main>
+
+<footer class="wrap">
+  Built by Lloyd Hilaiel, December 2026. <a href="https://github.com/lloyd/OpposableThumbs">Source</a> · <a href="https://github.com/lloyd/OpposableThumbs/releases/latest">Download</a> · <a href="game/">Too Many Tools</a>
+</footer>
+
+<script>
+  document.getElementById('play').addEventListener('click', function () {
+    var f = document.createElement('iframe');
+    f.src = 'game/';
+    f.title = 'Too Many Tools';
+    f.allow = 'autoplay; fullscreen; gamepad';
+    var stage = document.getElementById('stage');
+    stage.innerHTML = '';
+    stage.appendChild(f);
+    f.focus();
+  });
+</script>
+</body>
+</html>
