@@ -365,9 +365,10 @@ impl AdapterWrite {
         let tmp = self.0.dir.join(format!(".{name}.new"));
         let _ = std::fs::remove_dir_all(&tmp);
         std::fs::create_dir_all(tmp.join("tools")).map_err(err)?;
-        std::fs::write(tmp.join("adapter.lua"), manifest).map_err(err)?;
+        std::fs::write(tmp.join("adapter.lua"), crate::tidy(manifest)).map_err(err)?;
         for (k, src) in &tools {
-            std::fs::write(tmp.join("tools").join(format!("{k}.lua")), src).map_err(err)?;
+            std::fs::write(tmp.join("tools").join(format!("{k}.lua")), crate::tidy(src))
+                .map_err(err)?;
         }
         // What api_map found outlives a manifest written over it.
         let mapped = self.0.dir.join(name).join(crate::api::FILE);

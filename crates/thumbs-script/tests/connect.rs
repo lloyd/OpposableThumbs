@@ -115,7 +115,7 @@ async fn an_adapter_answers_from_fixtures_with_no_network() {
     "#).await.unwrap();
     assert_eq!(
         r.value,
-        json!({"status": 200, "titles": ["vs Real Salt Lake", "Training"], "first": "1125899906842624"})
+        json!({"status": 200, "titles": ["vs Real Salt Lake", "Training"], "first": 1125899906842624u64})
     );
     let r = go(&s, r#"return json.decode(http.send{url = "https://api.example.com/old"}.body).events[2].title"#).await;
     assert_eq!(r.unwrap().value, json!("Training"));

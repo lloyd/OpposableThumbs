@@ -1,9 +1,8 @@
-//! JSON across the script boundary.  Lantern integers are 48-bit, so a JSON
-//! integer that doesn't fit arrives as its digits in a string, which keeps ids
-//! exact.  A table is an array when it carries the array metatable (what
+//! JSON across the script boundary.  A JSON integer arrives as a Lantern
+//! integer; one past 64 bits arrives as its digits in a string, which keeps
+//! ids exact.  A table is an array when it carries the array metatable (what
 //! `json.array` and decoding give it) or its keys are exactly 1..n.
 
-use lantern::value::{MAX_INT, MIN_INT};
 use lantern::{Error, Value, Vm};
 use serde_json::{Map, Number, Value as Json};
 
@@ -32,8 +31,8 @@ fn encode(vm: &mut Vm<State>, v: Value, depth: usize) -> Result<Json, String> {
     if let Some(b) = v.as_bool() {
         return Ok(Json::Bool(b));
     }
-    if v.is_int() {
-        return Ok(Json::Number(v.as_int().into()));
+    if let Some(i) = v.is_integer().then(|| vm.to_int(v)).flatten() {
+        return Ok(Json::Number(i.into()));
     }
     if v.is_float() {
         return Number::from_f64(v.as_float())
@@ -58,16 +57,21 @@ fn encode(vm: &mut Vm<State>, v: Value, depth: usize) -> Result<Json, String> {
     let n = entries.len() as i64;
     let marked = vm.metatable(v) == vm.host().array_mt;
     let dense = n > 0
-        && entries
-            .iter()
-            .all(|(key, _)| key.is_int() && (1..=n).contains(&key.as_int()));
+        && entries.iter().all(|(key, _)| {
+            key.is_integer() && vm.to_int(*key).is_some_and(|i| (1..=n).contains(&i))
+        });
     if marked || dense {
         let mut out = vec![Json::Null; entries.len()];
         for (key, val) in entries {
-            if !key.is_int() || !(1..=n).contains(&key.as_int()) {
+            let i = key
+                .is_integer()
+                .then(|| vm.to_int(key))
+                .flatten()
+                .filter(|i| (1..=n).contains(i));
+            let Some(i) = i else {
                 return Err("an array with keys other than 1..n has no JSON form".into());
-            }
-            out[(key.as_int() - 1) as usize] = encode(vm, val, depth + 1)?;
+            };
+            out[(i - 1) as usize] = encode(vm, val, depth + 1)?;
         }
         return Ok(Json::Array(out));
     }
@@ -101,8 +105,7 @@ fn decode(vm: &mut Vm<State>, j: &Json, depth: usize) -> Result<Value, Error> {
         Json::Null => Value::NIL,
         Json::Bool(b) => Value::bool(*b),
         Json::Number(n) => match n.as_i64() {
-            Some(i) if (MIN_INT..=MAX_INT).contains(&i) => Value::int(i),
-            Some(_) => vm.new_str(n.to_string().as_bytes())?,
+            Some(i) => vm.int(i),
             None if n.is_u64() => vm.new_str(n.to_string().as_bytes())?,
             None => Value::float(n.as_f64().unwrap_or(f64::NAN)),
         },
@@ -116,7 +119,8 @@ fn decode(vm: &mut Vm<State>, j: &Json, depth: usize) -> Result<Value, Error> {
             let r = (|| {
                 for (i, item) in items.iter().enumerate() {
                     let v = decode(vm, item, depth + 1)?;
-                    vm.raw_set(t, Value::int(i as i64 + 1), v)?;
+                    let k = vm.int(i as i64 + 1);
+                    vm.raw_set(t, k, v)?;
                 }
                 Ok(t)
             })();
