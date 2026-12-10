@@ -17,6 +17,7 @@ use crate::timeline::{SpanKind, ToolStat};
 
 const PARCHMENT: Color32 = Color32::from_rgb(0xef, 0xeb, 0xe1);
 const FIELD_LINE: Color32 = Color32::from_rgb(0xc9, 0xcf, 0xc3);
+const TRACK: Color32 = Color32::from_rgb(0xe3, 0xde, 0xd1);
 const SAGE: Color32 = Color32::from_rgb(0xa7, 0xc6, 0xa0);
 const GUTTER: Color32 = Color32::from_rgb(0x7f, 0x8b, 0x80);
 const SOURCE_HEAD: Color32 = Color32::from_rgb(0xa8, 0xb2, 0xa8);
@@ -40,15 +41,14 @@ pub fn is_saved(t: &ToolSpec) -> bool {
     matches!(t.source.as_str(), "lua" | "script")
 }
 
-/// The site a tool belongs to: its connection, else the host it reaches
-/// (api.github.com is github), else the node itself.
+/// The site a tool belongs to: the host it reaches (api.github.com is
+/// github), else its connection, else the node itself.  Several
+/// connections to one site are one group.
 pub fn group_of(t: &ToolSpec) -> String {
-    if let Some(c) = &t.chest {
-        return c.clone();
-    }
-    match t.domains.first() {
-        Some(host) => site_of(host),
-        None => BUILT_IN.into(),
+    match (t.domains.first(), &t.chest) {
+        (Some(host), _) => site_of(host),
+        (None, Some(c)) => c.clone(),
+        (None, None) => BUILT_IN.into(),
     }
 }
 
@@ -152,18 +152,21 @@ impl App {
             .iter()
             .filter(|t| !is_saved(t) && group_of(t) != BUILT_IN)
             .count();
-        ui.horizontal(|ui| {
-            ui.spacing_mut().item_spacing.x = 6.0;
-            for (f, label) in [
+        segmented(
+            ui,
+            &mut self.tool_filter,
+            &[
                 (Filter::All, "All".to_string()),
-                (Filter::Saved, format!("Saved {saved_n}")),
-                (Filter::Mapped, format!("Mapped {mapped_n}")),
-            ] {
-                if chip(ui, &label, self.tool_filter == f) {
-                    self.tool_filter = f;
-                }
-            }
-        });
+                (Filter::Saved, format!("Tools · {saved_n}")),
+                (Filter::Mapped, format!("Building blocks · {mapped_n}")),
+            ],
+        );
+        ui.add_space(6.0);
+        legend(ui);
+        ui.add_space(4.0);
+        let r = ui.available_rect_before_wrap();
+        ui.painter()
+            .hline(r.x_range(), r.top(), Stroke::new(1.0, BORDER));
         ui.add_space(6.0);
 
         let query = self.tool_query.trim().to_lowercase();
@@ -181,7 +184,7 @@ impl App {
                 groups.entry(group_of(t)).or_default().push(t);
             }
         }
-        // Sites with saved tools first, then the rest, the node's own last.
+        // Sites with tools first, then the rest, the node's own last.
         let mut names: Vec<String> = groups.keys().cloned().collect();
         names.sort_by_key(|n| {
             let saved = groups[n].iter().any(|t| is_saved(t));
@@ -195,93 +198,112 @@ impl App {
             .map(|s| (s.name.clone(), s))
             .collect();
         let mut picked = None;
-        let footer_h = 34.0;
-        let list_h = (ui.available_height() - footer_h).max(80.0);
         ScrollArea::vertical()
             .id_salt("tool_list")
-            .max_height(list_h)
             .auto_shrink([false, false])
             .show(ui, |ui| {
+                // Room at the right for the bar when it shows.
+                ui.set_max_width(ui.available_width() - 8.0);
+                ui.spacing_mut().item_spacing.y = 2.0;
                 if self.chat.tools.is_empty() {
                     ui.label(RichText::new("Asking the node for its tools…").color(MUTED));
                 }
                 for name in &names {
                     let tools = &groups[name];
+                    let (saved, rest): (Vec<&&ToolSpec>, Vec<&&ToolSpec>) =
+                        tools.iter().partition(|t| is_saved(t));
+                    let host = tools.iter().find_map(|t| t.domains.first()).cloned();
+                    let count = if name == BUILT_IN {
+                        format!("{} built in", rest.len())
+                    } else if saved.is_empty() {
+                        "no tools yet".into()
+                    } else {
+                        format!(
+                            "{} {}",
+                            saved.len(),
+                            if saved.len() == 1 { "tool" } else { "tools" }
+                        )
+                    };
                     let default_open = name != BUILT_IN || !query.is_empty();
                     let open = default_open != self.tool_flip.contains(name);
-                    if group_head(ui, name, tools.len(), open) && !self.tool_flip.remove(name) {
+                    if group_head(ui, name, host.as_deref(), &count, open)
+                        && !self.tool_flip.remove(name)
+                    {
                         self.tool_flip.insert(name.clone());
                     }
                     if !open {
                         continue;
                     }
-                    let (saved, rest): (Vec<&&ToolSpec>, Vec<&&ToolSpec>) =
-                        tools.iter().partition(|t| is_saved(t));
-                    for t in &saved {
-                        let sub = match stats.get(&t.name) {
-                            Some(s) => format!(
-                                "{} {} · {}",
-                                s.calls,
-                                if s.calls == 1 { "call" } else { "calls" },
-                                seconds(s.median_ms)
-                            ),
-                            None => "not run yet".into(),
-                        };
-                        let on = self.tool_pick.as_deref() == Some(t.name.as_str());
-                        if saved_row(ui, &title_of(t), &sub, on) {
-                            picked = Some(t.name.clone());
-                        }
-                    }
-                    if rest.is_empty() {
-                        continue;
-                    }
-                    if name == BUILT_IN {
-                        for t in &rest {
-                            let on = self.tool_pick.as_deref() == Some(t.name.as_str());
-                            if op_row(ui, &t.name, on) {
-                                picked = Some(t.name.clone());
+                    // The group's rows hang off a rule under its chevron.
+                    let body = egui::Frame::new()
+                        .inner_margin(Margin {
+                            left: 21,
+                            right: 0,
+                            top: 0,
+                            bottom: 6,
+                        })
+                        .show(ui, |ui| {
+                            ui.set_width(ui.available_width());
+                            for t in &saved {
+                                let sub = match stats.get(&t.name) {
+                                    Some(s) => format!(
+                                        "used {} {} · {}",
+                                        s.calls,
+                                        if s.calls == 1 { "time" } else { "times" },
+                                        seconds(s.median_ms)
+                                    ),
+                                    None => "not run yet".into(),
+                                };
+                                let on = self.tool_pick.as_deref() == Some(t.name.as_str());
+                                if saved_row(ui, &title_of(t), &sub, on) {
+                                    picked = Some(t.name.clone());
+                                }
                             }
-                        }
-                        continue;
-                    }
-                    let ops_open = !query.is_empty() || self.tool_ops_open.contains(name);
-                    if ops_head(ui, rest.len(), ops_open) && !self.tool_ops_open.remove(name) {
-                        self.tool_ops_open.insert(name.clone());
-                    }
-                    if ops_open {
-                        for t in rest.iter().take(OPS_SHOWN) {
-                            let on = self.tool_pick.as_deref() == Some(t.name.as_str());
-                            if op_row(ui, &title_of(t), on) {
-                                picked = Some(t.name.clone());
+                            if rest.is_empty() {
+                                return;
                             }
-                        }
-                        if rest.len() > OPS_SHOWN {
-                            ui.label(
-                                RichText::new(format!(
-                                    "      {} more: search to narrow",
-                                    rest.len() - OPS_SHOWN
-                                ))
-                                .size(12.0)
-                                .color(MUTED),
-                            );
-                        }
-                    }
+                            if name == BUILT_IN {
+                                for t in &rest {
+                                    let on = self.tool_pick.as_deref() == Some(t.name.as_str());
+                                    if op_row(ui, &t.name, on) {
+                                        picked = Some(t.name.clone());
+                                    }
+                                }
+                                return;
+                            }
+                            let ops_open = !query.is_empty() || self.tool_ops_open.contains(name);
+                            if blocks_row(ui, rest.len(), ops_open, !saved.is_empty())
+                                && !self.tool_ops_open.remove(name)
+                            {
+                                self.tool_ops_open.insert(name.clone());
+                            }
+                            if ops_open {
+                                for t in rest.iter().take(OPS_SHOWN) {
+                                    let on = self.tool_pick.as_deref() == Some(t.name.as_str());
+                                    if op_row(ui, &title_of(t), on) {
+                                        picked = Some(t.name.clone());
+                                    }
+                                }
+                                if rest.len() > OPS_SHOWN {
+                                    ui.label(
+                                        RichText::new(format!(
+                                            "{} more: search to narrow",
+                                            rest.len() - OPS_SHOWN
+                                        ))
+                                        .size(12.0)
+                                        .color(MUTED),
+                                    );
+                                }
+                            }
+                        });
+                    let r = body.response.rect;
+                    ui.painter().vline(
+                        r.left() + 13.0,
+                        r.top()..=r.bottom() - 6.0,
+                        Stroke::new(1.0, FIELD_LINE),
+                    );
                 }
             });
-        // The key under the list.
-        let r = ui.available_rect_before_wrap();
-        ui.painter()
-            .hline(r.x_range(), r.top() + 4.0, Stroke::new(1.0, BORDER));
-        ui.add_space(14.0);
-        ui.horizontal(|ui| {
-            ui.add_space(8.0);
-            dot(ui, COPPER, 3.5);
-            ui.label(
-                RichText::new("made by thumbs, kept and reused")
-                    .size(12.0)
-                    .color(MUTED),
-            );
-        });
         picked
     }
 
@@ -325,15 +347,27 @@ impl App {
                     ui.spacing_mut().item_spacing.x = 8.0;
                     outline_pill(ui, &group);
                     let kind = if saved {
-                        "SAVED TOOL"
+                        "TOOL · MADE BY THUMBS"
                     } else if group == BUILT_IN {
                         "BUILT IN"
                     } else {
-                        "MAPPED OPERATION"
+                        "BUILDING BLOCK"
                     };
-                    ui.label(RichText::new(kind).size(12.0).color(ACCENT));
+                    ui.spacing_mut().item_spacing.x = 6.0;
+                    if saved {
+                        let (r, _) = ui.allocate_exact_size(egui::vec2(8.0, 8.0), Sense::hover());
+                        ui.painter().circle_filled(r.center(), 4.0, COPPER);
+                    }
                     ui.label(
-                        RichText::new(format!("v{}", spec.version))
+                        RichText::new(kind)
+                            .size(11.5)
+                            .extra_letter_spacing(0.7)
+                            .family(egui::FontFamily::Name("semibold".into()))
+                            .color(ACCENT),
+                    );
+                    ui.add_space(4.0);
+                    ui.label(
+                        RichText::new(format!("Version {}", spec.version))
                             .size(12.0)
                             .color(MUTED),
                     );
@@ -370,11 +404,11 @@ impl App {
                 // The numbers: how often and how fast.
                 let last = runs.last().map(|r| r.1);
                 ui.columns(4, |cols| {
-                    stat(&mut cols[0], &runs.len().to_string(), "", "calls");
+                    stat(&mut cols[0], &runs.len().to_string(), "", "uses");
                     let (v, u) = split_ms(median);
-                    stat(&mut cols[1], &v, u, "median");
+                    stat(&mut cols[1], &v, u, "typical run");
                     let (v, u) = split_ms(p95(ms.clone()));
-                    stat(&mut cols[2], &v, u, "p95");
+                    stat(&mut cols[2], &v, u, "slow runs (p95)");
                     let (v, u) = split_ms(last);
                     stat(&mut cols[3], &v, u, "last run");
                 });
@@ -388,7 +422,12 @@ impl App {
                             ui.label(RichText::new("nothing outside the node").size(13.0));
                         } else {
                             for d in &spec.domains {
-                                ui.label(RichText::new(d).font(FontId::monospace(12.0)));
+                                ui.add(
+                                    egui::Label::new(
+                                        RichText::new(d).font(FontId::monospace(12.0)),
+                                    )
+                                    .truncate(),
+                                );
                             }
                         }
                         let ops = self
@@ -398,9 +437,10 @@ impl App {
                             .and_then(|(_, s)| s.as_ref())
                             .map(|s| s.matches("ops.").count());
                         let note = match ops {
+                            Some(0) if saved => "makes its own requests".into(),
                             Some(n) if saved => format!(
-                                "{n} {} · the harness signs in",
-                                if n == 1 { "operation" } else { "operations" }
+                                "made from {n} building {} · the harness signs in",
+                                if n == 1 { "block" } else { "blocks" }
                             ),
                             _ if group == BUILT_IN => "runs inside the node".into(),
                             _ => "one HTTP request a call".into(),
@@ -414,9 +454,14 @@ impl App {
                             });
                         let text = match lines {
                             Some((lang, n)) => {
-                                format!("v{} · {n} lines {}", spec.version, lang_name(&lang))
+                                format!(
+                                    "Version {} · {n} {} of {}",
+                                    spec.version,
+                                    if n == 1 { "line" } else { "lines" },
+                                    lang_name(&lang)
+                                )
                             }
-                            None => format!("v{}", spec.version),
+                            None => format!("Version {}", spec.version),
                         };
                         ui.label(RichText::new(text).size(13.0));
                         let errors = runs.iter().filter(|r| !r.2).count();
@@ -596,7 +641,7 @@ fn source_card(ui: &mut egui::Ui, lang: &str, src: &str) {
                     ui.set_width(ui.available_width());
                     ui.horizontal(|ui| {
                         ui.label(
-                            RichText::new(format!("Source · {}", lang_name(lang)))
+                            RichText::new(format!("The script · {}", lang_name(lang)))
                                 .size(12.0)
                                 .color(SOURCE_HEAD),
                         );
@@ -734,23 +779,215 @@ fn search(ui: &mut egui::Ui, query: &mut String, total: usize) {
         });
 }
 
-fn chip(ui: &mut egui::Ui, label: &str, on: bool) -> bool {
-    let (fill, text, line) = if on {
-        (TEXT, super::BONE, TEXT)
-    } else {
-        (Color32::TRANSPARENT, TEXT, FIELD_LINE)
+/// The design's segmented control: one track, the picked part on white.
+fn segmented(ui: &mut egui::Ui, value: &mut Filter, parts: &[(Filter, String)]) {
+    let w = ui.available_width();
+    let (track, _) = ui.allocate_exact_size(egui::vec2(w, 32.0), Sense::hover());
+    ui.painter()
+        .rect_filled(track, CornerRadius::same(9), TRACK);
+    let font = FontId::proportional(12.0);
+    let widths: Vec<f32> = parts
+        .iter()
+        .map(|(_, l)| {
+            ui.fonts_mut(|f| f.layout_no_wrap(l.clone(), font.clone(), TEXT).size().x) + 16.0
+        })
+        .collect();
+    let spare = ((track.width() - 4.0) - widths.iter().sum::<f32>()).max(0.0) / parts.len() as f32;
+    let mut x = track.left() + 2.0;
+    for ((f, label), w) in parts.iter().zip(widths) {
+        let r = egui::Rect::from_min_size(
+            egui::pos2(x, track.top() + 2.0),
+            egui::vec2(w + spare, 28.0),
+        );
+        x += w + spare;
+        let resp = ui.interact(r, ui.id().with(label), Sense::click());
+        let on = *value == *f;
+        if on {
+            ui.painter().add(
+                Shadow {
+                    offset: [0, 1],
+                    blur: 2,
+                    spread: 0,
+                    color: Color32::from_black_alpha(30),
+                }
+                .as_shape(r, CornerRadius::same(7)),
+            );
+            ui.painter()
+                .rect_filled(r, CornerRadius::same(7), Color32::WHITE);
+        } else if resp.hovered() {
+            ui.painter()
+                .rect_filled(r, CornerRadius::same(7), Color32::from_white_alpha(90));
+        }
+        ui.painter().text(
+            r.center(),
+            egui::Align2::CENTER_CENTER,
+            label,
+            font.clone(),
+            TEXT,
+        );
+        if resp.clicked() {
+            *value = *f;
+        }
+    }
+}
+
+/// What the two kinds are, once, above the list.
+fn legend(ui: &mut egui::Ui) {
+    let line = |ui: &mut egui::Ui, square: bool, head: &str, rest: &str| {
+        ui.horizontal_top(|ui| {
+            ui.spacing_mut().item_spacing.x = 8.0;
+            let (r, _) = ui.allocate_exact_size(egui::vec2(8.0, 16.0), Sense::hover());
+            let c = egui::pos2(r.center().x, r.top() + 9.0);
+            if square {
+                ui.painter().rect_stroke(
+                    egui::Rect::from_center_size(c, egui::vec2(7.0, 7.0)),
+                    CornerRadius::same(2),
+                    Stroke::new(1.5, MUTED),
+                    egui::StrokeKind::Inside,
+                );
+            } else {
+                ui.painter().circle_filled(c, 4.0, COPPER);
+            }
+            let mut job = egui::text::LayoutJob::default();
+            let fmt = |color| egui::TextFormat {
+                font_id: FontId::proportional(12.0),
+                color,
+                line_height: Some(17.0),
+                ..Default::default()
+            };
+            job.append(head, 0.0, fmt(TEXT));
+            job.append(rest, 0.0, fmt(MUTED));
+            job.wrap.max_width = ui.available_width();
+            ui.add(egui::Label::new(job).wrap());
+        });
     };
     egui::Frame::new()
-        .fill(fill)
-        .stroke(Stroke::new(1.0, line))
-        .corner_radius(CornerRadius::same(255))
-        .inner_margin(Margin::symmetric(10, 1))
+        .inner_margin(Margin::symmetric(8, 2))
         .show(ui, |ui| {
-            ui.label(RichText::new(label).size(12.0).color(text));
-        })
-        .response
-        .interact(Sense::click())
-        .clicked()
+            ui.spacing_mut().item_spacing.y = 4.0;
+            line(
+                ui,
+                false,
+                "Tools",
+                " do a whole job for you. thumbs makes them and keeps them.",
+            );
+            line(
+                ui,
+                true,
+                "Building blocks",
+                " are the single steps a site offers. Tools are made from them.",
+            );
+        });
+}
+
+/// A site: chevron, its name, the host it reaches, and how many tools.
+fn group_head(ui: &mut egui::Ui, name: &str, host: Option<&str>, count: &str, open: bool) -> bool {
+    let w = ui.available_width();
+    let (r, resp) = ui.allocate_exact_size(egui::vec2(w, 30.0), Sense::click());
+    let y = r.center().y;
+    let color = if resp.hovered() { TEXT } else { MUTED };
+    chevron(ui, egui::pos2(r.left() + 13.0, y), open, 7.0, color);
+    let p = ui.painter();
+    let count_w = p
+        .text(
+            egui::pos2(r.right() - 4.0, y),
+            egui::Align2::RIGHT_CENTER,
+            count,
+            FontId::proportional(12.0),
+            MUTED,
+        )
+        .width();
+    let room = r.width() - 26.0 - count_w - 16.0;
+    let title = one_line(ui, name, 13.0, room);
+    let title_w = ui
+        .painter()
+        .text(
+            egui::pos2(r.left() + 26.0, y),
+            egui::Align2::LEFT_CENTER,
+            &title,
+            FontId::new(13.0, egui::FontFamily::Name("semibold".into())),
+            TEXT,
+        )
+        .width();
+    if let Some(h) = host {
+        let left = room - title_w - 8.0;
+        if left > 40.0 {
+            let h = one_mono(ui, h, 11.0, left);
+            ui.painter().text(
+                egui::pos2(r.left() + 26.0 + title_w + 8.0, y),
+                egui::Align2::LEFT_CENTER,
+                h,
+                FontId::monospace(11.0),
+                MUTED,
+            );
+        }
+    }
+    resp.clicked()
+}
+
+/// The way to a site's building blocks: a square, how many, and Browse.
+/// Under the site's tools a dashed rule sets it off.
+fn blocks_row(ui: &mut egui::Ui, n: usize, open: bool, under_tools: bool) -> bool {
+    let w = ui.available_width();
+    let (r, resp) = ui.allocate_exact_size(egui::vec2(w, 30.0), Sense::click());
+    let p = ui.painter();
+    if under_tools {
+        p.extend(egui::Shape::dashed_line(
+            &[
+                r.left_top() + egui::vec2(4.0, 1.0),
+                r.right_top() + egui::vec2(-4.0, 1.0),
+            ],
+            Stroke::new(1.0, FIELD_LINE),
+            3.0,
+            3.0,
+        ));
+    }
+    if resp.hovered() {
+        p.rect_filled(
+            r.shrink2(egui::vec2(0.0, 2.0)),
+            CornerRadius::same(8),
+            Color32::from_white_alpha(120),
+        );
+    }
+    let y = r.center().y + 1.0;
+    p.rect_stroke(
+        egui::Rect::from_center_size(egui::pos2(r.left() + 14.5, y), egui::vec2(7.0, 7.0)),
+        CornerRadius::same(2),
+        Stroke::new(1.5, MUTED),
+        egui::StrokeKind::Inside,
+    );
+    let mut job = egui::text::LayoutJob::default();
+    let fmt = |color| egui::TextFormat {
+        font_id: FontId::proportional(12.0),
+        color,
+        ..Default::default()
+    };
+    job.append(&n.to_string(), 0.0, fmt(TEXT));
+    job.append(
+        if n == 1 {
+            " building block"
+        } else {
+            " building blocks"
+        },
+        0.0,
+        fmt(MUTED),
+    );
+    let galley = ui.fonts_mut(|f| f.layout_job(job));
+    ui.painter().galley(
+        egui::pos2(r.left() + 26.0, y - galley.size().y / 2.0),
+        galley,
+        TEXT,
+    );
+    let color = if resp.hovered() { TEXT } else { MUTED };
+    chevron(ui, egui::pos2(r.right() - 10.0, y), open, 7.0, color);
+    ui.painter().text(
+        egui::pos2(r.right() - 20.0, y),
+        egui::Align2::RIGHT_CENTER,
+        if open { "Hide" } else { "Browse" },
+        FontId::proportional(12.0),
+        color,
+    );
+    resp.clicked()
 }
 
 fn chevron(ui: &egui::Ui, at: egui::Pos2, open: bool, size: f32, color: Color32) {
@@ -770,34 +1007,6 @@ fn chevron(ui: &egui::Ui, at: egui::Pos2, open: bool, size: f32, color: Color32)
     };
     ui.painter()
         .add(egui::Shape::line(pts, Stroke::new(1.8, color)));
-}
-
-fn group_head(ui: &mut egui::Ui, name: &str, n: usize, open: bool) -> bool {
-    let w = ui.available_width();
-    let (r, resp) = ui.allocate_exact_size(egui::vec2(w, 30.0), Sense::click());
-    let y = r.bottom() - 10.0;
-    chevron(ui, egui::pos2(r.left() + 14.0, y), open, 8.0, MUTED);
-    let p = ui.painter();
-    p.text(
-        egui::pos2(r.left() + 26.0, y),
-        egui::Align2::LEFT_CENTER,
-        name,
-        FontId::proportional(12.5),
-        TEXT,
-    );
-    p.text(
-        egui::pos2(r.right() - 8.0, y),
-        egui::Align2::RIGHT_CENTER,
-        n.to_string(),
-        FontId::proportional(12.0),
-        MUTED,
-    );
-    resp.clicked()
-}
-
-fn dot(ui: &mut egui::Ui, color: Color32, radius: f32) {
-    let (r, _) = ui.allocate_exact_size(egui::vec2(radius * 2.0, radius * 2.0), Sense::hover());
-    ui.painter().circle_filled(r.center(), radius, color);
 }
 
 /// A saved tool: copper dot, its name, and how it has run.  The picked one
@@ -847,30 +1056,6 @@ fn saved_row(ui: &mut egui::Ui, title: &str, sub: &str, on: bool) -> bool {
     resp.clicked()
 }
 
-fn ops_head(ui: &mut egui::Ui, n: usize, open: bool) -> bool {
-    let w = ui.available_width();
-    let (r, resp) = ui.allocate_exact_size(egui::vec2(w, 26.0), Sense::click());
-    let y = r.center().y;
-    chevron(ui, egui::pos2(r.left() + 30.0, y), open, 7.0, MUTED);
-    let p = ui.painter();
-    let color = if resp.hovered() { TEXT } else { MUTED };
-    p.text(
-        egui::pos2(r.left() + 40.0, y),
-        egui::Align2::LEFT_CENTER,
-        format!("{n} {}", if n == 1 { "operation" } else { "operations" }),
-        FontId::proportional(12.0),
-        color,
-    );
-    p.text(
-        egui::pos2(r.right() - 8.0, y),
-        egui::Align2::RIGHT_CENTER,
-        "mapped",
-        FontId::monospace(11.0),
-        MUTED,
-    );
-    resp.clicked()
-}
-
 fn op_row(ui: &mut egui::Ui, label: &str, on: bool) -> bool {
     let w = ui.available_width();
     let (r, resp) = ui.allocate_exact_size(egui::vec2(w, 24.0), Sense::click());
@@ -906,6 +1091,24 @@ fn outline_pill(ui: &mut egui::Ui, text: &str) {
         .show(ui, |ui| {
             ui.label(RichText::new(text).size(12.0).color(TEXT));
         });
+}
+
+/// `text` in monospace, cut at the front so the end of a host shows.
+fn one_mono(ui: &egui::Ui, text: &str, size: f32, width: f32) -> String {
+    let font = FontId::monospace(size);
+    let w =
+        |s: &str| ui.fonts_mut(|f| f.layout_no_wrap(s.to_string(), font.clone(), TEXT).size().x);
+    if w(text) <= width {
+        return text.to_string();
+    }
+    let chars: Vec<char> = text.chars().collect();
+    for i in 1..chars.len() {
+        let s = format!("…{}", chars[i..].iter().collect::<String>());
+        if w(&s) <= width {
+            return s;
+        }
+    }
+    String::new()
 }
 
 /// `text` cut with an ellipsis to fit `width` at `size`.
@@ -959,7 +1162,15 @@ mod tests {
             &["api.weather.gov"],
             Some("weather"),
         );
-        assert_eq!(group_of(&saved), "weather");
+        assert_eq!(group_of(&saved), "weather.gov");
+        let other = spec(
+            "x",
+            "lua",
+            &["www.homeaglow.com"],
+            Some("homeaglow_recurring"),
+        );
+        assert_eq!(group_of(&other), "homeaglow");
+        assert_eq!(group_of(&spec("y", "lua", &[], Some("mine"))), "mine");
         assert!(is_saved(&saved));
         assert_eq!(site_of("api.weather.gov"), "weather.gov");
         assert_eq!(group_of(&spec("bash", "", &[], None)), BUILT_IN);

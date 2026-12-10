@@ -154,6 +154,20 @@ impl App {
         self.chat.offset = offset;
     }
 
+    /// Opens a destination by its name in the sidebar, picking `tool` in
+    /// Tools.  For pictures of the app taken without a pointer.
+    pub fn open(&mut self, view: &str, tool: Option<String>) {
+        self.view = match view {
+            "tools" => View::Tools,
+            "sessions" => View::Sessions,
+            "models" => View::Models,
+            _ => View::Ask,
+        };
+        if let Some(t) = tool {
+            self.pick_tool(t);
+        }
+    }
+
     pub fn set_launch(&mut self, launch: String) {
         self.launch = launch;
     }
@@ -1215,6 +1229,8 @@ fn mac_fonts(ctx: &egui::Context) {
     // SF's own defaults are its display cut; this is its text one.
     let text = VariationCoords::new([(b"wght", 400.0), (b"opsz", 17.0)]);
     let sans = load("sf", &system(&["SFNS.ttf", "SFNSText.ttf"]), text);
+    let semi = VariationCoords::new([(b"wght", 600.0), (b"opsz", 17.0)]);
+    let semibold = load("sf-semibold", &system(&["SFNS.ttf", "SFNSText.ttf"]), semi);
     let mono = load(
         "menlo",
         &system(&["Menlo.ttc", "SFNSMono.ttf"]),
@@ -1250,6 +1266,14 @@ fn mac_fonts(ctx: &egui::Context) {
         serif_list.insert(0, "serif".into());
     }
     families.insert(FontFamily::Name("serif".into()), serif_list);
+    let mut semi_list = families
+        .get(&FontFamily::Proportional)
+        .cloned()
+        .unwrap_or_default();
+    if semibold {
+        semi_list.insert(0, "sf-semibold".into());
+    }
+    families.insert(FontFamily::Name("semibold".into()), semi_list);
     ctx.set_fonts(fonts);
 }
 
@@ -1290,6 +1314,20 @@ pub fn style(ctx: &egui::Context) {
         s.visuals.window_fill = ASSISTANT_FILL;
         s.visuals.extreme_bg_color = ASSISTANT_FILL;
         s.visuals.hyperlink_color = ACCENT;
+        // A quiet floating bar in ink at low strength: egui's default draws
+        // its handle in full ink over whatever the list puts at its edge.
+        s.spacing.scroll = egui::style::ScrollStyle {
+            bar_width: 6.0,
+            floating_width: 3.0,
+            bar_inner_margin: 2.0,
+            dormant_background_opacity: 0.0,
+            active_background_opacity: 0.0,
+            interact_background_opacity: 0.0,
+            dormant_handle_opacity: 0.0,
+            active_handle_opacity: 0.22,
+            interact_handle_opacity: 0.4,
+            ..egui::style::ScrollStyle::floating()
+        };
     });
 }
 
