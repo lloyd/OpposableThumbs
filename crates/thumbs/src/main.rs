@@ -3,6 +3,7 @@
 //! `trace`, `tools` and `mcp` look at what's there, and `replay` tries
 //! tool designs at recorded decision points.
 
+mod accounts;
 mod attach;
 mod config;
 mod inspect;

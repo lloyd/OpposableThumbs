@@ -47,6 +47,17 @@ pub struct Learn {
     pub ask: Option<crate::research::Ask>,
 }
 
+impl Learn {
+    /// The public web, for the harness's own reading (rule 34).
+    pub(crate) fn web(&self) -> Arc<dyn Net> {
+        Arc::new(crate::packed::Web(self.net.clone()))
+    }
+
+    pub(crate) async fn load(&self, dir: &std::path::Path) -> Result<Adapter, String> {
+        Adapter::load_with(dir, self.net.clone(), self.vault.clone(), &self.sign_in).await
+    }
+}
+
 pub fn tools(learn: Arc<Learn>) -> Vec<Arc<dyn Tool>> {
     let base: Vec<Arc<dyn Tool>> = vec![
         Arc::new(LearnTool(learn.clone())),
@@ -55,6 +66,7 @@ pub fn tools(learn: Arc<Learn>) -> Vec<Arc<dyn Tool>> {
         Arc::new(AdapterTest(learn.clone())),
         Arc::new(crate::map::AdapterMap(learn.clone())),
         Arc::new(crate::map::AdapterOps(learn.clone())),
+        Arc::new(crate::api::ApiMap(learn.clone())),
         Arc::new(crate::map::ToolSave(learn.clone())),
         Arc::new(crate::map::SignIn(learn.clone())),
         Arc::new(crate::teach::BrowserTeach(learn.clone())),
@@ -90,6 +102,7 @@ pub(crate) fn builder_budget() -> Json {
 /// What the builder is told.  The capture and the goal go at the end.
 const TASK: &str = r#"You build an adapter: Lua that answers questions from a site's private JSON API, learned from a browser session someone captured.
 
+0. Call api_map with the capture's name and the web app's page. In one call it finds every REST and GraphQL call in the app's code and the capture, as operations with the exact query text. adapter_ops finds the ones for the goal; call them as ops.<operation>{...} instead of writing requests by hand. Never make up a GraphQL query: many servers refuse any the app doesn't send. adapter_write keeps the operations api_map found.
 1. Read the capture with capture_read. Find the login, how the token or cookie is sent afterwards, and the calls that answer the goal. If capture_read says the user's signed-in session is kept, use the auth it gives and write no login. Values like {{cred:password}} and {{secret:body.auth.access_token}} are placeholders for secrets you will never see; the name says where the value first appeared.
 2. Write the adapter with adapter_write. Its name is the capture's name. The manifest is Lua that returns a table:
 
@@ -114,6 +127,7 @@ const TASK: &str = r#"You build an adapter: Lua that answers questions from a si
    }
 
    A tool script reads the global `args` and returns its answer. It calls http.send{method, url, headers, body}, which returns {status, headers, body}; json.decode and json.encode; parallel{f, g} to fetch at once (results in order); now() in milliseconds; log(level, msg). There is no os or io. Never put a credential, token or placeholder in a script: auth is the manifest's job.
+   A site may answer with HTML pages and forms instead of JSON. That's fine: an operation or http.send returns the page as body, and a script picks values out with string.match and string.gmatch. Pages in the capture have their code, styles and hidden fields' values ({{hidden}}) taken out; the live page has them. To submit a form, http.send the page first, read its hidden fields from the body, then POST them urlencoded to its action.
 3. Test with adapter_test, first on the capture's fixtures (the default), then once with live = true. Fix and write again until the goal's tool gives the right answer live.
 4. Reply with the tools you made, what each answers, and the live answer to the goal. Then stop.
 "#;
@@ -147,6 +161,9 @@ impl Tool for LearnTool {
         }
         let n = match self.0.captures.read(capture) {
             Ok(x) if !x.is_empty() => x.len(),
+            Err(e) if !e.contains("No such file") => {
+                return ToolResult::err(format!("can't read capture {capture}: {e}"));
+            }
             _ => {
                 return ToolResult::err(format!(
                     "no capture {capture}: start one in the extension first"
@@ -155,7 +172,7 @@ impl Tool for LearnTool {
         };
         let task = format!("{TASK}\nThe capture is {capture} ({n} exchanges). The goal: {goal}\n");
         let tools = json!({
-            "tools": {"start": ["capture_read", "adapter_write", "adapter_test", "run"]},
+            "tools": {"start": ["api_map", "adapter_ops", "capture_read", "adapter_write", "adapter_test", "run"]},
             "budget": builder_budget(),
         });
         match cx
@@ -202,7 +219,7 @@ impl Tool for CaptureRead {
         let page = input["page"].as_u64().unwrap_or(1).max(1) as usize;
         let all = match self.0.captures.read(name) {
             Ok(x) => x,
-            Err(_) => return ToolResult::err(format!("no capture {name}")),
+            Err(e) => return ToolResult::err(format!("no capture {name}: {e}")),
         };
         let pages = all.len().div_ceil(PAGE).max(1);
         let mut out = format!("{name}: {} exchanges, page {page} of {pages}\n", all.len());
@@ -254,14 +271,21 @@ fn show(n: usize, ex: &Exchange) -> String {
 /// The capture as fixtures: matched by method and url, bodies left out so
 /// a login written differently from the browser's still matches.
 pub fn fixtures(capture: &[Exchange]) -> Vec<Fixture> {
-    capture
-        .iter()
+    // The first match answers, so what worked goes before what was refused:
+    // a 401 is often just the page finding out its token is old.
+    let (good, bad): (Vec<_>, Vec<_>) = capture.iter().partition(|ex| ex.status < 400);
+    good.into_iter()
+        .chain(bad)
         .map(|ex| Fixture {
             request: HttpRequest {
                 method: ex.method.clone(),
                 url: ex.url.clone(),
                 headers: vec![],
-                body: None,
+                // GraphQL sends everything to one URL: only the body tells.
+                body: ex
+                    .request_body
+                    .clone()
+                    .filter(|b| crate::fake::graphql(b).is_some()),
             },
             response: HttpResponse {
                 status: ex.status,
@@ -311,6 +335,11 @@ impl AdapterWrite {
         if !word(name) {
             return Err("an adapter's name is letters, digits and _".into());
         }
+        if crate::packed::reserved(name) {
+            return Err(format!(
+                "{name} is a connector that ships with thumbs: add to it with tool_save, or pick another name"
+            ));
+        }
         let mut tools = BTreeMap::new();
         if let Some(m) = input["tools"].as_object() {
             for (k, v) in m {
@@ -339,12 +368,17 @@ impl AdapterWrite {
         for (k, src) in &tools {
             std::fs::write(tmp.join("tools").join(format!("{k}.lua")), src).map_err(err)?;
         }
+        // What api_map found outlives a manifest written over it.
+        let mapped = self.0.dir.join(name).join(crate::api::FILE);
+        if mapped.exists() {
+            std::fs::copy(&mapped, tmp.join(crate::api::FILE)).map_err(err)?;
+        }
         if let Ok(capture) = self.0.captures.read(name) {
             let fx =
                 serde_json::to_string_pretty(&fixtures(&capture)).map_err(|e| e.to_string())?;
             std::fs::write(tmp.join("fixtures.json"), fx).map_err(err)?;
         }
-        let adapter = match Adapter::load(&tmp, self.0.net.clone(), self.0.vault.clone()).await {
+        let adapter = match self.0.load(&tmp).await {
             Ok(a) if a.spec.name == name => a,
             Ok(a) => {
                 let _ = std::fs::remove_dir_all(&tmp);
@@ -454,7 +488,12 @@ impl Tool for AdapterTest {
             crate::map::status(&cx, &format!("Trying {what} on {name}"));
         }
         let mut c: Connect = if live {
-            a.connect.clone()
+            let mut c = a.connect_for(&cx.session);
+            c.signed_out |= input["source"].is_null()
+                && input["tool"]
+                    .as_str()
+                    .is_some_and(|t| a.public(t) || a.public(&format!("{name}_{t}")));
+            c
         } else {
             match self.offline(&a) {
                 Ok(c) => c,

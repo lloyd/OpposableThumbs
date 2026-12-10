@@ -7,6 +7,7 @@ mod anthropic;
 mod http;
 mod key;
 mod openai;
+mod responses;
 pub mod sse;
 
 use std::collections::BTreeMap;
@@ -18,6 +19,7 @@ use thumbs_core::Model;
 
 pub use anthropic::AnthropicModel;
 pub use openai::OpenAiModel;
+pub use responses::{Responses, Token};
 
 use key::api_key;
 
@@ -43,6 +45,9 @@ pub struct ModelSettings {
     pub api_key_env: Option<String>,
     #[serde(default)]
     pub api_key_cmd: Option<String>,
+    /// The key itself, from a vault.  It wins, and is never written anywhere.
+    #[serde(skip)]
+    pub api_key: Option<thumbs_proto::Hidden>,
     #[serde(default)]
     pub proxy: Option<String>,
     #[serde(default)]
@@ -76,6 +81,7 @@ impl Default for ModelSettings {
             model: "default".into(),
             api_key_env: None,
             api_key_cmd: None,
+            api_key: None,
             proxy: None,
             temperature: None,
             max_tokens: None,

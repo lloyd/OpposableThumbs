@@ -296,7 +296,16 @@ async fn site(State(app): State<App>, req: axum::extract::Request) -> Response {
     resp
 }
 
-async fn ws(State(app): State<App>, upgrade: WebSocketUpgrade) -> Response {
+/// A browser says which page opened a socket and lets any page open one to
+/// this machine, where it could drive the agent.  No page of ours does.
+async fn ws(
+    State(app): State<App>,
+    headers: axum::http::HeaderMap,
+    upgrade: WebSocketUpgrade,
+) -> Response {
+    if headers.contains_key(header::ORIGIN) {
+        return (StatusCode::FORBIDDEN, "not from a web page").into_response();
+    }
     upgrade.on_upgrade(move |socket| bridge(socket, app.connect))
 }
 

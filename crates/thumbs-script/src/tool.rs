@@ -42,12 +42,14 @@ impl Adapters {
         self.0.read().unwrap().values().cloned().collect()
     }
     /// Adds or replaces an adapter, returning it.
-    pub fn insert(&self, a: Adapter) -> Arc<Adapter> {
+    pub fn insert(&self, mut a: Adapter) -> Arc<Adapter> {
+        let mut all = self.0.write().unwrap();
+        // Its store outlives a new version of it.
+        if let Some(old) = all.get(&a.spec.name) {
+            a.connect.kv = old.connect.kv.clone();
+        }
         let a = Arc::new(a);
-        self.0
-            .write()
-            .unwrap()
-            .insert(a.spec.name.clone(), a.clone());
+        all.insert(a.spec.name.clone(), a.clone());
         a
     }
 }
@@ -66,7 +68,7 @@ pub fn tools(adapters: Adapters) -> Vec<Arc<dyn Tool>> {
 pub fn adapter_tools(a: &Arc<Adapter>) -> Vec<Arc<dyn Tool>> {
     let mut out: Vec<Arc<dyn Tool>> = Vec::new();
     {
-        for (name, op) in &a.spec.operations {
+        for (name, op) in a.spec.operations.iter().filter(|(_, op)| !op.hidden) {
             let description = if op.description.is_empty() {
                 format!("{} {} on {}", op.method, op.path, a.spec.name)
             } else {
@@ -156,7 +158,9 @@ impl Tool for ScriptTool {
     }
     async fn call(&self, cx: ToolCx, input: Json) -> ToolResult {
         let src = self.adapter.with_ops(&self.source);
-        traced_run(&cx, &self.adapter.connect, &src, input).await
+        let mut connect = self.adapter.connect_for(&cx.session);
+        connect.signed_out |= self.adapter.public(&self.spec.name);
+        traced_run(&cx, connect, &src, input).await
     }
 }
 
@@ -216,13 +220,12 @@ impl Tool for RunTool {
             return ToolResult::err("run needs a Lua `source`");
         };
         let args = input.get("args").cloned().unwrap_or(Json::Null);
-        traced_run(&cx, &a.connect, &a.with_ops(src), args).await
+        traced_run(&cx, a.connect_for(&cx.session), &a.with_ops(src), args).await
     }
 }
 
 /// Runs `src` with `connect`'s host functions, each step an event under the call.
-async fn traced_run(cx: &ToolCx, connect: &Connect, src: &str, args: Json) -> ToolResult {
-    let mut c = connect.clone();
+async fn traced_run(cx: &ToolCx, mut c: Connect, src: &str, args: Json) -> ToolResult {
     let tcx = cx.clone();
     c.sink = Arc::new(move |e| {
         step(&tcx, e);

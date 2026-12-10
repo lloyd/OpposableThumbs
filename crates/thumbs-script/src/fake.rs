@@ -19,8 +19,33 @@ pub struct Fixture {
     pub response: HttpResponse,
 }
 
+/// The operation a GraphQL request's body asks for.
+pub fn graphql(body: &str) -> Option<String> {
+    let v: serde_json::Value = serde_json::from_str(body).ok()?;
+    if let Some(n) = v["operationName"].as_str() {
+        return Some(n.to_string());
+    }
+    let q = v["query"].as_str()?.trim_start();
+    let rest = q
+        .strip_prefix("query")
+        .or_else(|| q.strip_prefix("mutation"))?;
+    let name: String = rest
+        .trim_start()
+        .chars()
+        .take_while(|c| c.is_ascii_alphanumeric() || *c == '_')
+        .collect();
+    (!name.is_empty()).then_some(name)
+}
+
+fn same_body(fixture: &Option<String>, sent: &Option<String>) -> bool {
+    let (Some(f), Some(s)) = (fixture, sent) else {
+        return fixture.is_none();
+    };
+    f == s || graphql(f).is_some_and(|n| graphql(s) == Some(n))
+}
+
 /// Answers each request with the first fixture of the same method and url
-/// (and body, when the fixture has one).
+/// (and body or GraphQL operation, when the fixture has one).
 pub struct FakeNet {
     pub fixtures: Vec<Fixture>,
 }
@@ -45,7 +70,7 @@ impl Net for FakeNet {
             .find(|f| {
                 f.request.method == req.method
                     && f.request.url == req.url
-                    && (f.request.body.is_none() || f.request.body == req.body)
+                    && same_body(&f.request.body, &req.body)
             })
             .map(|f| f.response.clone())
             .ok_or_else(|| format!("no fixture for {} {}", req.method, req.url))

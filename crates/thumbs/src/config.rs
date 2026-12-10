@@ -243,6 +243,10 @@ pub fn resolve(
             eprintln!("thumbs: ignoring unknown config key {k:?}");
         }
     }
+    let named = table.contains_key("model")
+        || [&mf.kind, &mf.base_url, &mf.model]
+            .iter()
+            .any(|f| f.is_some());
     let json = serde_json::to_value(&table)?;
     let mut session = SessionConfig::default().merged(Some(&json))?;
     let m = &mut session.model;
@@ -254,6 +258,9 @@ pub fn resolve(
         if let Some(v) = flag {
             *field = v.clone();
         }
+    }
+    if !named {
+        crate::accounts::mark(m);
     }
     if let Some(v) = &mf.api_key_env {
         m.api_key_env = Some(v.clone());
@@ -494,7 +501,9 @@ text = "pi"
     #[test]
     fn an_empty_config_is_the_defaults() {
         let s = settings("", None, ModelFlags::default()).unwrap();
-        assert_eq!(s.session, SessionConfig::default());
+        let mut defaults = SessionConfig::default();
+        crate::accounts::mark(&mut defaults.model);
+        assert_eq!(s.session, defaults);
         assert!(s.trace_dir.ends_with(".thumbs/traces"));
         assert!(s.mcp.is_empty());
     }

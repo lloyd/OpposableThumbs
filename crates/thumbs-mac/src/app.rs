@@ -10,6 +10,7 @@ use eframe::egui::{
 };
 use thumbs_proto::{ClientMsg, ToolSpec};
 
+mod connect;
 mod face;
 mod home;
 mod sessions;
@@ -81,6 +82,10 @@ pub struct App {
     latency: Option<u64>,
     /// The height of the window's own buttons, which sit over the sidebar.
     titlebar: f32,
+    /// The sheet connecting a model, when it's up.
+    sheet: Option<connect::Sheet>,
+    /// How a page opens in the browser.
+    browse: fn(&str),
 }
 
 impl App {
@@ -97,6 +102,7 @@ impl App {
         app.chat.offset = crate::clock::local_offset();
         app.launch = launch;
         app.home = true;
+        app.browse = connect::browse;
         if cfg!(target_os = "macos") {
             app.titlebar = 28.0;
         }
@@ -128,6 +134,8 @@ impl App {
             asked_runs: Default::default(),
             latency: None,
             titlebar: 0.0,
+            sheet: None,
+            browse: |_| {},
         }
     }
 
@@ -158,6 +166,8 @@ impl App {
                     self.chat.connected = true;
                     self.status = "connected".into();
                     self.conn.send(ClientMsg::Tools);
+                    self.conn
+                        .send(ClientMsg::Account(thumbs_proto::AccountAsk::Status));
                 }
                 Incoming::Disconnected { reason } => {
                     self.chat.connected = false;
@@ -402,7 +412,8 @@ impl App {
                     .chat
                     .items
                     .iter()
-                    .rposition(|i| matches!(i, Item::Status { .. }))
+                    .rposition(|i| matches!(i, Item::Status { .. } | Item::User { .. }))
+                    .filter(|n| matches!(self.chat.items[*n], Item::Status { .. }))
                     .filter(|_| self.chat.busy());
                 let idle = self.chat.connected && !self.chat.busy();
                 let mut again = None;
@@ -469,7 +480,19 @@ impl App {
             .exact_size(216.0)
             .show(ui, |ui| self.sidebar(ui));
         match self.view {
-            View::Ask => self.ask(ui),
+            View::Ask | View::Models => {
+                let connect = self.view == View::Ask && self.needs_model();
+                if self.view == View::Ask && !connect {
+                    self.ask(ui);
+                } else {
+                    egui::CentralPanel::default_margins()
+                        .frame(egui::Frame::new().fill(BONE))
+                        .show(ui, |ui| match connect {
+                            true => self.connect(ui),
+                            false => self.models_view(ui),
+                        });
+                }
+            }
             View::Tools | View::Sessions => {
                 let pad = 0;
                 let body = egui::Frame::new()
@@ -487,6 +510,7 @@ impl App {
             }
         }
         self.secret_sheet(ui.ctx());
+        self.connect_sheet(ui.ctx());
     }
 
     /// Which place the window shows.
@@ -570,9 +594,12 @@ impl App {
                 if !p.why.is_empty() {
                     ui.label(RichText::new(&p.why).color(TEXT));
                 }
+                if let Some(url) = p.why.split_whitespace().find(|w| w.starts_with("https://")) {
+                    ui.hyperlink_to("Open the page", url);
+                }
                 ui.label(
                     RichText::new(
-                        "thumbs keeps it in your Keychain and signs in for the tool. \
+                        "thumbs keeps it encrypted on this Mac and signs in for the tool. \
                          The model never sees it.",
                     )
                     .color(MUTED),
@@ -1747,6 +1774,146 @@ mod tests {
         });
         h.run_steps(4);
         shot(&mut h, "sessions-hover.png");
+    }
+
+    /// The connect flow, driven as a user would, with each step drawn under
+    /// `THUMBS_VIEWS_DIR` to lay over the design's boards.
+    #[test]
+    fn a_first_run_connects_a_key() {
+        use egui_kittest::kittest::Queryable;
+        use thumbs_proto::{Account, AccountAsk, Accounts, Attempt, FoundKey, ModelChoice};
+        let dir = std::env::var_os("THUMBS_VIEWS_DIR").map(std::path::PathBuf::from);
+        let (commands, sent) = mpsc::channel();
+        let (node, incoming) = mpsc::channel();
+        let app = App::with_conn(
+            Conn::from_channels(commands, incoming),
+            "ws://127.0.0.1:7878".into(),
+            "main".into(),
+        );
+        let tell = |a: &Accounts| {
+            let msg = ServerMsg::Accounts(Box::new(a.clone()));
+            node.send(Incoming::Msg(msg)).unwrap();
+        };
+        let asked = || -> Vec<AccountAsk> {
+            let mut all = Vec::new();
+            while let Ok(c) = sent.try_recv() {
+                if let Command::Send(ClientMsg::Account(a)) = c {
+                    all.push(a);
+                }
+            }
+            all
+        };
+        node.send(Incoming::Connected {
+            session: "main".into(),
+        })
+        .unwrap();
+        node.send(Incoming::Answered { ms: 12 }).unwrap();
+        let mut a = Accounts {
+            managed: true,
+            found: vec![FoundKey {
+                provider: "anthropic".into(),
+                var: "ANTHROPIC_API_KEY".into(),
+                ends: "AbQx".into(),
+            }],
+            ..Accounts::default()
+        };
+        tell(&a);
+        let mut h = Harness::builder()
+            .with_size(egui::vec2(1296.0, 816.0))
+            .with_pixels_per_point(2.0)
+            .build_ui_state(
+                |ui, app: &mut App| {
+                    style(ui.ctx());
+                    app.draw(ui)
+                },
+                app,
+            );
+        h.run_steps(4);
+        let shot = |h: &mut Harness<'_, App>, name: &str| {
+            if let Some(dir) = &dir {
+                let image = h.render().expect("a GPU adapter to render with");
+                image.save(dir.join(name)).unwrap();
+            }
+        };
+        shot(&mut h, "connect.png");
+        assert_eq!(asked(), [AccountAsk::Status]);
+
+        h.get_by_label("I already have a key").click();
+        h.run_steps(4);
+        let key = format!("sk-ant-api03-{}", "x".repeat(60));
+        h.state_mut().sheet.as_mut().unwrap().type_key(&key);
+        h.run_steps(2);
+        shot(&mut h, "key.png");
+        h.get_by_label("Check key").click();
+        h.run_steps(2);
+        assert_eq!(
+            asked(),
+            [AccountAsk::Key {
+                provider: "anthropic".into(),
+                key: thumbs_proto::Hidden(key),
+            }]
+        );
+        a.attempt = Some(Attempt {
+            id: 1,
+            provider: "anthropic".into(),
+            state: "failed".into(),
+            error: Some("Anthropic didn't accept that key.".into()),
+            ..Attempt::default()
+        });
+        tell(&a);
+        h.run_steps(2);
+        h.get_by_label("Anthropic didn't accept that key.");
+        shot(&mut h, "key-failed.png");
+        h.get_by_label("Check key").click();
+        h.run_steps(2);
+        assert_eq!(asked().len(), 1);
+
+        let models = ["Opus 5.5", "Sonnet 5.5", "Haiku 5.5"].map(|n| ModelChoice {
+            id: format!("claude-{}", n.to_lowercase()),
+            name: n.into(),
+        });
+        a.connected.push(Account {
+            provider: "anthropic".into(),
+            label: "key ends AbQx".into(),
+            model: models[0].id.clone(),
+            models: models.to_vec(),
+        });
+        a.active = "anthropic".into();
+        a.found.clear();
+        a.attempt = Some(Attempt {
+            id: 2,
+            provider: "anthropic".into(),
+            state: "done".into(),
+            ms: Some(400),
+            ..Attempt::default()
+        });
+        tell(&a);
+        h.run_steps(4);
+        shot(&mut h, "key-done.png");
+        h.get_by_label("Start asking").click();
+        h.run_steps(4);
+        assert!(h.state().sheet.is_none() && h.state().at_home());
+        assert_eq!(h.state().model_line(), "Claude \u{b7} Opus 5.5");
+        h.state_mut().go(View::Models);
+        h.run_steps(4);
+        shot(&mut h, "models.png");
+        h.get_by_label("Continue with ChatGPT").click();
+        h.run_steps(2);
+        assert!(asked().contains(&AccountAsk::SignIn));
+        a.attempt = Some(Attempt {
+            id: 3,
+            provider: "chatgpt".into(),
+            state: "browser".into(),
+            url: Some("https://auth.openai.com/x".into()),
+            ..Attempt::default()
+        });
+        tell(&a);
+        h.run_steps(3);
+        shot(&mut h, "chatgpt.png");
+        h.get_by_label("Cancel").click();
+        h.run_steps(2);
+        assert!(h.state().sheet.is_none());
+        assert!(asked().contains(&AccountAsk::Stop));
     }
 
     /// Home with the design's own words on it, to `home.png` under

@@ -30,6 +30,7 @@ pub struct Scan {
     pub foreign: Vec<String>,
     pub markers: Vec<String>,
     pub heavy: Vec<String>,
+    pub network: Vec<String>,
 }
 
 /// The files a commit could pick up: tracked plus untracked-but-not-ignored.
@@ -107,6 +108,9 @@ pub fn scan(root: &Path, rels: &[String]) -> Scan {
             s.docs
                 .push("CLAUDE.md (must say only `Read README.md.`)".into());
         }
+        if own_network(rel, &String::from_utf8_lossy(&bytes)) {
+            s.network.push(rel.clone());
+        }
         if !is_doc(rel) && rel != "Cargo.lock" {
             let text = String::from_utf8_lossy(&bytes);
             for (n, line) in marker_lines(&text) {
@@ -160,6 +164,28 @@ pub fn foreign_code(rel: &str, bytes: &[u8]) -> bool {
         Some(e) if e == "rs" => false,
         _ => bytes.starts_with(b"#!"),
     }
+}
+
+/// Rule 34: the only code with an HTTP client is what connectors go out on,
+/// the models, MCP and a ChatGPT sign-in.
+const NETWORK: &[&str] = &[
+    "crates/thumbs-script/src/net.rs",
+    "crates/thumbs-model/src/",
+    "crates/thumbs-mcp/src/",
+    "crates/thumbs/src/accounts.rs",
+];
+
+pub fn own_network(rel: &str, text: &str) -> bool {
+    let code = rel.starts_with("crates/")
+        && rel.ends_with(".rs")
+        && !rel.contains("/tests/")
+        && !rel.ends_with("/tests.rs");
+    let client = ["reqwest::Client", "reqwest::get", "reqwest::blocking"];
+    let imported = text.lines().any(|l| {
+        l.trim_start().starts_with("use reqwest") && (l.contains("Client") || l.contains("get"))
+    });
+    code && !NETWORK.iter().any(|n| rel.starts_with(n))
+        && (imported || client.iter().any(|c| text.contains(c)))
 }
 
 pub fn is_binary(bytes: &[u8]) -> bool {
@@ -242,6 +268,22 @@ mod tests {
         assert!(foreign_code("lua/init.lua", b""));
         assert!(foreign_code("adapters/strava/run.sh", b""));
         assert!(foreign_code("adapters/x/main.lua", b"#!/usr/bin/env lua\n"));
+    }
+
+    #[test]
+    fn only_a_few_places_reach_the_network() {
+        let client = "let c = reqwest::Client::new();";
+        assert!(own_network("crates/thumbs-tools/src/lib.rs", client));
+        assert!(own_network(
+            "crates/thumbs-web/src/lib.rs",
+            "use reqwest::{Client, Url};"
+        ));
+        assert!(!own_network("crates/thumbs-script/src/net.rs", client));
+        assert!(!own_network("crates/thumbs/tests/e2e.rs", client));
+        assert!(!own_network(
+            "crates/thumbs-script/src/connect.rs",
+            "use reqwest::Url;"
+        ));
     }
 
     #[test]

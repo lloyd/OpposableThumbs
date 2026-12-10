@@ -138,7 +138,7 @@ fn describe(op: &Json) -> String {
 }
 
 /// `raw` as letters, digits and _, lowercased, at most `max` bytes.
-fn ident(raw: &str, max: usize) -> String {
+pub(crate) fn ident(raw: &str, max: usize) -> String {
     let mut s = String::new();
     for c in raw.chars() {
         if c.is_ascii_alphanumeric() {

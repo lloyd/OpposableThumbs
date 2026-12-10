@@ -23,7 +23,7 @@ use tokio::sync::Notify;
 use crate::auth::Vault;
 use crate::capture::{Exchange, Store};
 use crate::learn::{Learn, spec, word};
-use crate::map::{open_browser, status};
+use crate::map::{open_chrome, status};
 
 /// How long a lesson waits for Done.
 const LONGEST: Duration = Duration::from_secs(20 * 60);
@@ -113,9 +113,12 @@ impl Desk {
 
     /// The user clicked Done.
     pub fn finish(&self, capture: &str) -> Result<String, String> {
+        // A card left from an earlier lesson on this site can't end one the
+        // extension hasn't begun.
         let l = self
-            .update(capture, |l| l.done = true)
-            .ok_or_else(|| format!("no lesson {capture}"))?;
+            .update(capture, |l| l.done = l.begun)
+            .filter(|l| l.done)
+            .ok_or_else(|| format!("no lesson {capture} under way"))?;
         Ok(format!(
             "thumbs has {} requests from {}; it builds the tool now",
             l.seen,
@@ -153,11 +156,16 @@ pub fn keep_session(
     store: &Store,
     vault: &dyn Vault,
     capture: &str,
+    site: Option<&str>,
     ex: &Exchange,
 ) -> Result<bool, String> {
     let Some((header, value)) = session_of(ex) else {
         return Ok(false);
     };
+    // Cookies are for the site that set them, not the analytics in its pages.
+    if header == "Cookie" && site.is_some_and(|s| !same_site(s, &ex.url)) {
+        return Ok(false);
+    }
     // A bearer token is better than cookies once seen; cookies don't
     // replace it.
     if header == "Cookie" && store.session(capture).as_deref() == Some("Authorization") {
@@ -166,6 +174,24 @@ pub fn keep_session(
     vault.set(capture, "token", &value)?;
     store.set_session(capture, header)?;
     Ok(true)
+}
+
+/// Whether two urls are of one registered domain, near enough: the last two
+/// labels, or three under the likes of co.uk.
+fn same_site(a: &str, b: &str) -> bool {
+    let base = |url: &str| {
+        let host = host_of(url).to_ascii_lowercase();
+        let host = host.split(':').next().unwrap_or("").to_string();
+        let parts: Vec<&str> = host.split('.').collect();
+        let n = parts.len();
+        let keep = match n {
+            n if n >= 3 && parts[n - 1].len() == 2 && parts[n - 2].len() <= 3 => 3,
+            n if host.parse::<std::net::IpAddr>().is_ok() => n,
+            _ => 2,
+        };
+        parts[n.saturating_sub(keep)..].join(".")
+    };
+    base(a) == base(b)
 }
 
 /// What `capture_read` says about the kept session, so the builder writes
@@ -286,7 +312,15 @@ impl Tool for BrowserTeach {
         });
         let page = format!("{base}/teach?c={capture}");
         status(&cx, &format!("Opening {site} in Chrome"));
-        open_browser(&page);
+        let at = page.clone();
+        let opened = tokio::task::spawn_blocking(move || open_chrome(&at)).await;
+        if !opened.unwrap_or(false) {
+            desk.close(&capture);
+            return ToolResult::err(
+                "Chrome isn't on this Mac, and the thumbs extension needs it; ask the user to \
+                 install Chrome",
+            );
+        }
 
         let outcome = watch(&cx, &desk, &capture, &site).await;
         let lesson = desk.get(&capture);
@@ -421,29 +455,48 @@ pub fn page(capture: &str, extension_dir: &str) -> String {
     } else {
         format!("Opening {}", esc(&site))
     };
-    PAGE.replace("{{heading}}", &heading)
+    // Cut to its tile, whose margin is for a Mac's Dock.
+    let cut = |svg: &str| svg.replace("0 0 1024 1024", "100 100 824 824");
+    let small = cut(SMALL);
+    let favicon = small
+        .replace('#', "%23")
+        .replace('"', "'")
+        .replace('<', "%3C")
+        .replace('>', "%3E")
+        .replace('\n', " ");
+    PAGE.replace("{{icon}}", &cut(ICON))
+        .replace("{{small}}", &small)
+        .replace("{{favicon}}", &format!("data:image/svg+xml,{favicon}"))
+        .replace("{{heading}}", &heading)
         .replace("{{goal}}", &esc(&goal))
         .replace("{{dir}}", &esc(extension_dir))
 }
 
+const ICON: &str = include_str!("../../../extension/icon.svg");
+const SMALL: &str = include_str!("../../../extension/icon-small.svg");
+
 const PAGE: &str = r##"<!doctype html>
 <html lang="en"><head><meta charset="utf-8"><title>thumbs</title>
+<link rel="icon" href="{{favicon}}">
 <style>
-body{margin:0;background:#171D1A;color:#F4F1E9;font:14px/21px -apple-system,BlinkMacSystemFont,"SF Pro Text",system-ui,sans-serif;display:flex;min-height:100vh;align-items:center;justify-content:center}
+body{margin:0;background:#F4F1E9;color:#202722;font:15px/23px -apple-system,BlinkMacSystemFont,"SF Pro Text",system-ui,sans-serif;display:flex;min-height:100vh;align-items:center;justify-content:center}
 main{width:520px;padding:32px}
-.mark{display:flex;align-items:center;gap:10px;margin-bottom:28px}
-.mark span{font:600 22px Georgia,"New York",serif}
-h1{font:500 28px/34px Georgia,"New York",serif;margin:0 0 6px}
-p{color:#C9D0C6;margin:0 0 14px}
-.goal{color:#A8B2A8;font-size:13px}
-.card{background:#222B25;border-radius:14px;padding:18px 20px;margin-top:22px;display:none}
-.card h2{font-size:11px;letter-spacing:.08em;text-transform:uppercase;color:#F28B54;margin:0 0 10px;font-weight:500}
-ol{margin:0;padding-left:20px;color:#F4F1E9}
+.mark{position:fixed;left:24px;top:20px;display:flex;align-items:center;gap:10px}
+.mark svg{width:32px;height:32px}
+.mark span{font:600 22px Fraunces,"New York",Georgia,serif;letter-spacing:-.01em}
+.hero svg{display:block;width:220px;height:220px;margin:0 0 8px -24px}
+h1{font:500 40px/46px Fraunces,"New York",Georgia,serif;letter-spacing:-.02em;margin:0 0 10px;overflow-wrap:anywhere}
+p{color:#626E63;margin:0 0 14px}
+.goal{color:#202722}
+.card{background:#FFF;border:1px solid #D6DCD1;border-radius:18px;padding:20px 24px;margin-top:22px;display:none}
+.card h2{font-size:12px;letter-spacing:.06em;text-transform:uppercase;color:#626E63;margin:0 0 10px;font-weight:500}
+ol{margin:0;padding-left:20px}
 li{margin:6px 0}
-code{font:12px "SF Mono",ui-monospace,Menlo,monospace;background:#171D1A;border-radius:6px;padding:2px 6px;color:#F4F1E9;word-break:break-all}
-.dot{display:inline-block;width:8px;height:8px;border-radius:99px;background:#A7C6A0;box-shadow:0 0 0 3px rgba(167,198,160,.18);margin-right:8px}
+code{font:12px "SF Mono",ui-monospace,Menlo,monospace;background:#F4F1E9;border-radius:6px;padding:2px 6px;word-break:break-all}
+.dot{display:inline-block;width:8px;height:8px;border-radius:99px;background:#355C3D;box-shadow:0 0 0 3px rgba(53,92,61,.15);margin-right:10px}
 </style></head><body><main>
-<div class="mark"><svg width="28" height="28" viewBox="0 0 24 24"><rect width="24" height="24" rx="7" fill="#2E3830"/><path d="M15.5 5.5a3.6 3.6 0 0 0-3.3 4.9l-5.4 5.4 1.9 1.9 5.4-5.4a3.6 3.6 0 0 0 4.9-3.3l-2.1 2.1-1.9-.6-.6-1.9z" fill="#F28B54"/></svg><span>thumbs</span></div>
+<div class="mark">{{small}}<span>thumbs</span></div>
+<div class="hero">{{icon}}</div>
 <h1>{{heading}}</h1>
 <p><span class="dot"></span>thumbs will watch this tab while you click through the site. You stay signed in as you; your password and cookies go to your keychain, never to the model.</p>
 <p class="goal">{{goal}}</p>
@@ -479,11 +532,53 @@ mod tests {
     }
 
     #[test]
+    fn a_card_left_from_before_cannot_end_a_lesson() {
+        let desk = Desk::default();
+        desk.open(Lesson {
+            capture: "club".into(),
+            url: "https://club.example".into(),
+            goal: String::new(),
+            steps: vec![],
+            seen: 0,
+            begun: false,
+            done: false,
+        });
+        assert!(desk.finish("club").is_err());
+        assert!(!desk.get("club").unwrap().done);
+        desk.take("club").unwrap();
+        assert!(desk.finish("club").is_ok());
+    }
+
+    #[test]
+    fn cookies_are_kept_only_for_the_site() {
+        assert!(same_site("https://www.a.com/x", "https://api.a.com"));
+        assert!(!same_site(
+            "https://www.a.com",
+            "https://us.i.posthog.com/e"
+        ));
+        assert!(!same_site("https://a.co.uk", "https://b.co.uk"));
+        assert!(!same_site("http://127.0.0.1:1", "http://10.0.0.1:1"));
+    }
+
+    /// Chrome loads only what's in the extension's own folder, so it has a
+    /// copy of the app's icons.
+    #[test]
+    fn the_extension_wears_the_apps_icon() {
+        assert_eq!(ICON, include_str!("../../thumbs-mac/assets/icon.svg"));
+        assert_eq!(
+            SMALL,
+            include_str!("../../thumbs-mac/assets/icon-small.svg")
+        );
+    }
+
+    #[test]
     fn a_signed_in_request_leaves_its_session_in_the_vault() {
         let dir = std::env::temp_dir().join(format!("thumbs-teach-{}", std::process::id()));
         let store = Store::new(&dir);
         let v = MemVault::default();
-        let keep = |e: &Exchange| keep_session(&store, &v, "club", e).unwrap();
+        let keep = |e: &Exchange| {
+            keep_session(&store, &v, "club", Some("https://www.example.com"), e).unwrap()
+        };
         assert!(!keep(&ex(401, &[("Cookie", "sid=old")])));
         assert!(keep(&ex(200, &[("Cookie", "sid=abc; theme=dark")])));
         assert_eq!(

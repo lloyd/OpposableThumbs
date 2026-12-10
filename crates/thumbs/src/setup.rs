@@ -10,7 +10,10 @@ use thumbs_core::sources::{prompt_tool, text_schema};
 use thumbs_core::{ModelConfig, ModelFactory, Node, NodeOptions, Tool};
 use thumbs_model::ModelSettings;
 use thumbs_proto::ToolSource;
+use thumbs_script::adapter::Adapter;
+use thumbs_script::packed;
 
+use crate::accounts::{self, Accounts};
 use crate::config::{Preset, Settings};
 
 /// Core's model config to the model crate's settings.  They share field
@@ -20,14 +23,27 @@ pub fn model_settings(cfg: &ModelConfig) -> anyhow::Result<ModelSettings> {
     serde_json::from_value(serde_json::to_value(cfg)?).context("bad [model] config")
 }
 
-pub fn model_factory() -> ModelFactory {
-    Arc::new(|cfg: &ModelConfig| thumbs_model::from_settings(&model_settings(cfg)?))
+/// Models as configured, or the connected account's where none was.
+fn model_factory(accounts: Arc<Accounts>) -> ModelFactory {
+    Arc::new(move |cfg: &ModelConfig| {
+        let model = thumbs_model::from_settings(&model_settings(cfg)?)?;
+        Ok(if accounts::marked(cfg) {
+            accounts.model(model)
+        } else {
+            model
+        })
+    })
 }
 
 /// Builds a node with every tool registered.  `main` is opened after the
 /// tools, when asked for, so its tool list has them (rule 11).
 pub async fn node(s: &Settings, cwd: PathBuf, main: bool) -> anyhow::Result<Arc<Node>> {
-    let factory = model_factory();
+    let accounts = Accounts::new(
+        s.home.join(".thumbs"),
+        vault(s),
+        accounts::marked(&s.session.model),
+    )?;
+    let factory = model_factory(accounts.clone());
     let mut all = tools(s).await;
     let mut defaults = s.session.clone();
     if let Some(by) = defaults.tools.chests.clone() {
@@ -47,10 +63,19 @@ pub async fn node(s: &Settings, cwd: PathBuf, main: bool) -> anyhow::Result<Arc<
         model_factory: factory.clone(),
         main_session: false,
     })?;
+    let asked = accounts.clone();
+    node.set_account_hook(Arc::new(move |ask, client| asked.ask(ask, client)));
     for t in all {
         node.register(t);
     }
     let adapters = adapters(s).await;
+    let spend = adapters.clone();
+    accounts.on_keys(Box::new(move |provider, ends| {
+        if let Some(a) = spend.get(provider) {
+            let key = format!("{provider}/key_ends");
+            a.connect.kv.set(&key, ends.into());
+        }
+    }));
     if s.preset != Some(Preset::Pi) {
         for t in thumbs_script::tool::tools(adapters.clone()) {
             node.register(t);
@@ -110,8 +135,7 @@ pub async fn node(s: &Settings, cwd: PathBuf, main: bool) -> anyhow::Result<Arc<
     Ok(node)
 }
 
-/// Where adapters' secrets live: the keychain on macOS, else a file only
-/// the user can read.  One per process, so writes don't race.
+/// Where adapters' secrets live: a file only the user can read.  One per process, so writes don't race.
 pub fn vault(s: &Settings) -> Arc<dyn thumbs_script::auth::Vault> {
     static VAULT: std::sync::OnceLock<Arc<dyn thumbs_script::auth::Vault>> =
         std::sync::OnceLock::new();
@@ -129,7 +153,7 @@ pub fn captures(s: &Settings) -> Arc<thumbs_script::capture::Store> {
         .clone()
 }
 
-/// Every adapter under the configured dirs, none for Pi's baseline.  One that won't load is
+/// Every adapter under the configured dirs, and the connectors that ship with thumbs, none for Pi's baseline.  One that won't load is
 /// reported and skipped, like a bad MCP server.  A name seen twice keeps
 /// the first.
 pub async fn adapters(s: &Settings) -> thumbs_script::tool::Adapters {
@@ -147,16 +171,32 @@ pub async fn adapters(s: &Settings) -> thumbs_script::tool::Adapters {
         let mut dirs: Vec<PathBuf> = entries
             .flatten()
             .map(|e| e.path())
-            .filter(|p| p.join("adapter.lua").is_file())
+            .filter(|p| {
+                let name = p.file_name().and_then(|n| n.to_str()).unwrap_or("");
+                p.join("adapter.lua").is_file() || packed::find(name).is_some()
+            })
             .collect();
         dirs.sort();
         for d in dirs {
-            match thumbs_script::adapter::Adapter::load(&d, net.clone(), vault(s)).await {
+            match Adapter::load_with(&d, net.clone(), vault(s), &s.sign_in).await {
+                // The harness's own, which no script may run on.
+                Ok(a) if a.spec.name == packed::WEB => {}
                 Ok(a) => {
                     out.entry(a.spec.name.clone()).or_insert(a);
                 }
                 Err(e) => eprintln!("thumbs: skipping adapter {e}"),
             }
+        }
+    }
+    for p in packed::ALL {
+        if out.contains_key(p.name) {
+            continue;
+        }
+        match Adapter::packed(p.name, net.clone(), vault(s), &s.sign_in).await {
+            Ok(a) => {
+                out.insert(p.name.to_string(), a);
+            }
+            Err(e) => eprintln!("thumbs: skipping connector {e}"),
         }
     }
     thumbs_script::tool::Adapters::new(out.into_values())

@@ -135,7 +135,14 @@ async fn learning_starts_a_builder_with_the_capture_the_goal_and_its_tools() {
     );
     assert_eq!(
         cfg["tools"]["start"],
-        json!(["capture_read", "adapter_write", "adapter_test", "run"])
+        json!([
+            "api_map",
+            "adapter_ops",
+            "capture_read",
+            "adapter_write",
+            "adapter_test",
+            "run"
+        ])
     );
     assert_eq!(cfg["budget"]["turns"], 3, "the builder can't run forever");
     let r = s

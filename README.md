@@ -80,7 +80,7 @@ Each rule must always hold.  Changing one is an amendment, and Lloyd rules on am
 23. **Commit messages are in Lloyd's voice.**  `[area] lowercase imperative` titles (`[SOW <id>]` counts as the area), no em dashes, no agent attribution.  Why: one voice for everything someone reads.
 24. **Numbers come with the command that made them,** in this README, SOWs and commits.  Why: a claim about a harness is a measurement.
 25. **A new dependency says in its commit why it's worth carrying.**  Why: rule 2 is easier to keep one crate at a time.
-26. **The gate runs before every commit.**  `cargo xtask check` runs format, clippy with warnings as errors, tests, the line budget (rule 2), non-Rust code outside `bench/`, except Lua in `adapters/` and JavaScript and HTML in `extension/` (rule 1), stray docs (rule 20), TODOs (rule 21) and the commit title (rule 23).  A Claude Code hook in `.claude/settings.json` runs it, so no session can skip it.  Why: a rule an agent can break without noticing is a wish.
+26. **The gate runs before every commit.**  `cargo xtask check` runs format, clippy with warnings as errors, tests, the line budget (rule 2), non-Rust code outside `bench/`, except Lua in `adapters/` and JavaScript and HTML in `extension/` (rule 1), HTTP clients outside the few places that may have one (rule 34), stray docs (rule 20), TODOs (rule 21) and the commit title (rule 23).  A Claude Code hook in `.claude/settings.json` runs it, so no session can skip it.  Why: a rule an agent can break without noticing is a wish.
 
 ### Extensions
 
@@ -97,6 +97,10 @@ Made to make tools.  Ask for the outcome, keep the tool.  The mark is an ink gor
 32. **Secrets are asked for by the harness, in its own sheet,** never in the chat, and the sheet says the model never sees them (rule 28).  Why: where you type a password is how you know who gets it.
 33. **One palette, two appearances.**  Bone (light, the default) and Workshop (dark).  Copper `#F28B54` is making and the primary action, always with ink text on it; as text on bone it is `#9B4524`.  Sage `#A7C6A0` is ready, `#355C3D` as text.  Ink `#202722`, muted `#626E63`, divider `#D6DCD1`; Workshop `#171D1A` with `#222B25` raised.  Native system sans; a serif (Fraunces) only for the wordmark and one headline per screen; monospace only in Inspect.  Space on 4 px; radii 8 buttons (pills where they stand alone), 14 cards, 20 tool cards.  Motion 120, 180 and 240 ms, none under reduced motion.  Color never carries state alone.  Why: a small system kept in one place doesn't drift.
 
+### Connections
+
+34. **Other sites are reached only through Lua connectors.**  A connection to a third-party site is made by a connector (an adapter) in Lua, and its manifest says which hosts, how to sign in and, where a key is powerful, which requests.  That goes for the harness's own reading too: public pages are fetched through the `web` connector.  A sign-in the manifest describes is the connector's, though the harness runs it (rule 28).  Three things aren't connections to a site in this sense: the model that answers (rule 18) and signing in to it, MCP servers the user configures, and what the user's own shell runs.  A connector signs in only when the user asks for something from their account there; looking for another site's API is never a reason, so research uses GitHub signed out even when the vault holds a token.  Why: one place to see, limit and trace everything that leaves the machine.
+
 ## How it works
 
 The first version is on master: a node with sessions, inboxes and a live registry, Pi's tools plus search, MCP, traces you can read and draw, three UIs and a Python driver for benchmarks.  [`wip/20261204-first-node.md`](wip/20261204-first-node.md) tracks what's left of the first SOW.
@@ -107,10 +111,11 @@ The first version is on master: a node with sessions, inboxes and a live registr
 |---|---|
 | `thumbs-proto` | The wire types.  serde and nothing else |
 | `thumbs-core` | The node: sessions, the loop, inboxes, the registry, `tool_search` and `tool_call`, the trace writer, config.  It defines the `Tool`, `Host`, `Model` and `Searcher` traits |
-| `thumbs-model` | Streaming clients for OpenAI-compatible servers and the Anthropic Messages API |
+| `thumbs-model` | Streaming clients for OpenAI-compatible servers, OpenAI's Responses API and the Anthropic Messages API |
 | `thumbs-tools` | read, write, edit, bash, grep, find, ls (Pi's set, in pure Rust), the edit designs (`edit_lines`, `edit_anchor`, `apply_patch`), the agent tools and `tool_put` |
 | `thumbs-mcp` | MCP servers as tools, over stdio or streamable HTTP |
-| `thumbs-script` | Lua extensions on Lantern: a thread per run, a scheduler that turns host yields into async host calls, `parallel` and `deadline`, JSON across the boundary, and budgets for fuel, wall time, memory and requests.  `Connect` is an adapter's host functions (`http.send`, `sleep`, `now`, `kv`, `log`) behind its manifest's hosts, with secrets redacted and every step an event.  `FakeNet` answers from fixtures, `Recorder` makes them, and `replay` delivers replies in a recorded run's order.  `capture` cleans what the teaching extension sends |
+| `thumbs-script` | Lua extensions on Lantern: a thread per run, a scheduler that turns host yields into async host calls, `parallel` and `deadline`, JSON across the boundary, and budgets for fuel, wall time, memory and requests.  `Connect` is an adapter's host functions (`http.send`, `sleep`, `now`, `kv`, `log`) behind its manifest's hosts, with secrets redacted and every step an event.  `FakeNet` answers from fixtures, `Recorder` makes them, and `replay` delivers replies in a recorded run's order.  `capture` cleans what the teaching extension sends.  `api_map` reads a whole web app through the `web` connector and turns what `thumbs-map` finds, and any recordings, into a connector's operations |
+| `thumbs-map` | Finds a web app's API in its code: parses its JavaScript, follows each request back through its wrappers to the path, and pulls out GraphQL operations to the letter.  No network |
 | `thumbs-trace` | Reading, searching and analysing traces, the HTML pages and the `trace_*` tools the agent uses on itself |
 | `thumbs-web` | The node's HTTP endpoint: the WebSocket transport, a live web UI with no JavaScript, and `/capture` for the teaching extension |
 | `thumbs-tui` | The terminal client |
@@ -143,6 +148,38 @@ target/release/thumbs attach --say "hi"   # a plain line client
 ```
 
 Typing while the agent works steers it, and urgent cuts off the model call in flight.  `thumbs run --cwd DIR --json "prompt"` runs one turn headless, and `--continue --session ID` picks a session back up from its trace.
+
+### Connecting a model
+
+With no `[model]` in the config, the Mac app opens on Connect a model: a ChatGPT plan (you approve it in your browser), an Anthropic API key or an OpenAI one.  The node lists its models through the `anthropic` or `openai` connector, checks it with a real request, keeps it in the vault (rule 28) and answers with it from the next message on, in sessions already open too.  Which account and model answer is in `~/.thumbs/accounts.json`; the sidebar's foot opens Models, to change it.  With nothing connected, a node uses the local reference model.  A config or flag that names a model wins over all of this.
+
+A key the user's shell exports is offered, and not used until they say so.  Claude's Pro and Max plans only sign in to Anthropic's own apps, so Claude takes a key.
+
+### Credentials
+
+Every secret (a model's API key, a site's token or password, a session learned in Chrome) is in one vault, which only the harness reads (rule 28).  Nothing else keeps one: not `accounts.json`, the config, a trace or a connector.  What the vault is depends on the build:
+
+| Build | Secrets | Key to them |
+|---|---|---|
+| Development: anything not signed with a Developer ID, such as `cargo run` and the app as bundled by default | `~/.thumbs/vault-dev.sealed` | In the source.  This is obfuscation: it stops a glance or a `grep`, not someone who has the file.  It never touches the Keychain |
+| Release: signed with a Developer ID | `~/.thumbs/vault.sealed`, AES-256-GCM | One item in the login Keychain, `dev.opposablethumbs.vault` |
+| Not a Mac | `~/.thumbs/vault.json`, in the clear | None |
+
+All are readable only by their owner, and `THUMBS_VAULT=<file>` uses a plain file instead, for tests.  The node picks by checking its own signature, so there is no switch to get wrong, and the two Mac vaults never mix: moving from one build to the other means connecting accounts again.
+
+A development build stays out of the Keychain because the Keychain gives an item to the app that made it without asking, and knows that app by its signature.  An ad hoc signature is a hash of one build, so to the Keychain every rebuild is a stranger, and it asks.  A Developer ID is the same in every version, so a released app should never ask.  To keep it that way:
+
+- **One item.**  The Keychain asks per item, so it holds the vault's key and never a secret.
+- **One program.**  Only the `thumbs` node opens it; the app asks the node.  A second program reading the item would be asked about.
+- **One identity.**  Every release is signed with the same team and identifier.  Changing either asks every user again.
+- **Only when needed.**  Nothing is read until there's a vault file to open, then once a launch, and everyone who needs it waits on that one read.
+- **A no is final.**  If the Keychain is locked or the user declines, thumbs says the vault is locked and doesn't ask for the secrets again, or write over them.
+
+To build a release (notarizing it is a step of its own):
+
+```sh
+target/release/thumbs-mac-bundle --sign "Developer ID Application: NAME (TEAM)"
+```
 
 ### Config
 
@@ -267,6 +304,14 @@ The placeholders are filled from the vault, escaped for the body's type, and onl
 
 Operations and saved tools are registry tools named `<adapter>_<name>`, with the manifest's hosts as their domains, so `tool_search` finds them like any other.  `run {connection, source, args}` runs a script the model writes against any loaded adapter, and `tools.put` with the source `{"type": "script", "adapter": "demo", "source": "..."}` saves one as a tool.  Each request, store write and log line is a `script.step` event under the call, with bodies in blobs, and the last step says what the run used.  `thumbs tools` lists them all.
 
+### Connectors that ship with thumbs
+
+Four are in the binary, from `adapters/` (rule 34).  What's saved under the same name, by `tool_save` or by mapping the whole GitHub API with `adapter_map`, adds operations and tools, and can't change their hosts or sign-in.
+
+- **`github`** has two paths.  Signed out, always: `github_find_repos`, `github_find_files`, `github_find_in_files` and `github_read_file`, which are what a researcher gets.  They're marked `public = true` in the manifest, so they never carry a token.  As the user, after `sign_in`: `github_search_code` and `github_get`.  A researcher for another site can't sign in to GitHub or use a token already in the vault.
+- **`anthropic`** and **`openai`** check a model's key, and answer what the API has cost: `anthropic_spend` and `openai_spend {days}` or `{since}` give the total, each key's share, and the key thumbs uses by model.  Only an admin key can read spend, so `sign_in` asks for one, tries it, and keeps it only if it works.  It's apart from the key that answers, which no script can use.  A manifest's `only` lists the requests its scripts can make, here a few GETs.  Anthropic gives admin keys to organizations, not individual accounts, and a ChatGPT plan has no spend to show.
+- **`web`** reads public pages for the harness's own tools: `fetch`, `site_scan` and `adapter_map`.  It reaches any host, so it only GETs, has no sign-in, and isn't one a script can run on.
+
 ### Connecting a site with a published API
 
 A site that publishes an OpenAPI description needs no capture.  `adapter_map {name, spec_url}` reads the description and writes `~/.thumbs/adapters/<name>/adapter.lua` with one operation per method and path, every one a registry tool: GitHub's is 1,288 tools, a 356 KB manifest Lantern loads in about 10 ms.  Mapping again keeps the tools saved on top.  `adapter_ops {adapter, query}` searches a connection's operations, `adapter_test {adapter, source, live}` runs a script against them, where `ops.pulls_list{owner = "lloyd", repo = "lantern"}` calls an operation, and `tool_save {adapter, name, description, input, source}` keeps a script as `<adapter>_<name>`, the tier a model writes on top of the operations, in the same Lua.  Operations that need no account, such as public data, work before anyone signs in.
@@ -283,7 +328,7 @@ client_id = "Ov23li..."          # a GitHub OAuth app with device flow enabled
 scope = "repo read:org"
 ```
 
-With no OAuth app, a token you already have works too: give the host a sign-in that only says how to send it, and put the token in the vault yourself.  On macOS, `security add-generic-password -s thumbs:github -a token -w` asks for it without it landing in your shell history.  The harness sends it on each request and never runs the device flow:
+With no OAuth app, a token you already have works too: give the host a sign-in that only says how to send it, and put the token in the vault yourself.  On macOS the app asks for it when a tool signs in; elsewhere it goes in `~/.thumbs/vault.json`.  The harness sends it on each request and never runs the device flow:
 
 ```toml
 [sign_in."api.github.com".send]
@@ -311,9 +356,9 @@ start = ["adapter_map", "adapter_ops", "adapter_test", "tool_save", "sign_in", "
 
 A site with no API description gets a researcher.  `adapter_research {site, name, goal}` starts a subagent on a model that can search and read the web (Anthropic's server-side `web_search` and `web_fetch`, which an Anthropic model gets from `server_tools`).  It looks for a description on the site or on GitHub and hands it to `adapter_map`, else writes a manifest from the docs, else from an open source client that already calls the site's private API, and as a last resort says what to capture with the extension.  It tests its tools live, then reports to the inbox of the session that started it.  Its `note` lines, statuses and requests show in that session too, so a client watching one session sees the research go by.
 
-Besides the model's own search, it has two tools the harness runs.  `github_search` searches code across public GitHub with the user's GitHub token (the `github` connection's, from the vault), which is where unofficial clients of a private API turn up, and gives each hit's raw URL.  `fetch` reads any public https page or file, with no cookies or tokens, HTML as text, where the model's web fetch only opens URLs already in the conversation.
+Besides the model's own search, it has the `github` connector's signed-out tools, since public GitHub is where unofficial clients of a private API turn up, and `fetch`, which reads any public https page or file, with no cookies or tokens, HTML as text, where the model's web fetch only opens URLs already in the conversation.
 
-It never asks for a secret in words.  `credential_ask {connection, name, why, url}` opens the page where the user makes a token and asks for it outside the chat, then puts the answer in the vault under `token` or `cred:<field>`; the model learns only whether it was saved.  The node asks the client watching the session, or the nearest session above it that someone watches, with a `secret.asked` event (no value in it), and the client answers with a `secret` message the node hands to the waiting tool and never records; the value's type prints as stars.  The Mac app shows it as a sheet.  With no client attached, a native dialog asks on macOS; elsewhere the answer says how to store it with `security add-generic-password` or in `~/.thumbs/vault.json`.
+It never asks for a secret in words.  `credential_ask {connection, name, why, url}` asks for it outside the chat, with a link to the page where the user makes it, then puts the answer in the vault under `token` or `cred:<field>`; the model learns only whether it was saved.  The node asks the client watching the session, or the nearest session above it that someone watches, with a `secret.asked` event (no value in it), and the client answers with a `secret` message the node hands to the waiting tool and never records; the value's type prints as stars.  The Mac app shows it as a sheet.  With no client attached, a native dialog asks on macOS; elsewhere the answer says how to store it in `~/.thumbs/vault.json`.
 
 The researcher's model is merged over the session's, so it keeps the key and endpoint:
 
@@ -330,11 +375,11 @@ A paused server-tool turn (`pause_turn`) is sent back and resumed inside the cli
 
 `extension/` is a Chrome extension that shows a node a site's API.  Load it unpacked (`chrome://extensions`, developer mode, "Load unpacked"), open the site, and press Start in its popup with a capture name and the node's address (`http://127.0.0.1:7878` by default).  Then sign in fresh and use the site as usual.  It attaches Chrome's debugger to that tab alone, so Chrome shows a bar saying so, and closing the bar ends the capture.
 
-It sends each fetch, XHR and form post, with its response, to the node's `/capture` as a `capture.put`.  The node takes these only over loopback and only from an extension's origin, so a page in another tab can't feed it.  It takes every secret out before it stores anything (rule 28): a login's email and password become `{{cred:email}}` and `{{cred:password}}`, and auth headers, cookies, tokens in bodies and queries, and anything shaped like a JWT become `{{secret:NAME}}`, named for where the value first appeared.  The values go to the vault, under the capture's name: the macOS keychain, or `~/.thumbs/vault.json`, readable only by its owner, where there's no keychain.  Browser boilerplate headers are dropped too.  What's left goes to `~/.thumbs/captures/<name>.jsonl`, one exchange a line.  Captures of real accounts stay out of the tree (rule 19).
+It sends each fetch, XHR and form post, with its response, to the node's `/capture` as a `capture.put`.  The node takes these only over loopback and only from an extension's origin, so a page in another tab can't feed it.  It takes every secret out before it stores anything (rule 28): a login's email and password become `{{cred:email}}` and `{{cred:password}}`, and auth headers, cookies, tokens in bodies and queries, and anything shaped like a JWT become `{{secret:NAME}}`, named for where the value first appeared.  The values go to the vault (Credentials, above), under the capture's name.  Browser boilerplate headers are dropped too.  What's left goes to `~/.thumbs/captures/<name>.jsonl`, one exchange a line.  Captures of real accounts stay out of the tree (rule 19).
 
 Then ask for tools: `adapter_learn {capture, goal}` starts a builder subagent (rule 13) and returns at once.  The builder reads the capture with `capture_read`, writes `adapter.lua` and its tools with `adapter_write`, and tests them with `adapter_test`, first on fixtures made from the capture with no network, then live, until the goal's tool gives the right answer.  It reports to your inbox, and closes after three turns, 120 model calls, 4 million tokens or 30 minutes, whichever comes first.  Learned adapters go to `~/.thumbs/adapters/<capture>/` with their fixtures, outside the tree (rule 19), and their tools are registered as they're written.  A session that opened before them reaches them through `tool_search` and `tool_call` (rule 11), so a session that will learn tools should start in search mode or with a start list, which keeps both.  An `adapter_write` that doesn't load leaves the last one that did.
 
-`thumbs node --test-site` also serves a made-up club schedule site at `/site/`, with a JSON login (the account and password are printed, since they're test data), a bearer token and a session cookie, team events by date, and `POST /site/api/expire` to make every token stale.  A manifest reaches it as `127.0.0.1:PORT`: plain http is allowed only to a loopback host and port the manifest names.  `crates/thumbs/tests/learn.rs` runs the whole flow against it.  A second app at `/site/hub/` is built like many real ones: a webpack bundle with an OAuth client config, the schedule's calls only in a chunk loaded on demand, and an identity provider's sign-in of four requests (password check, authorize redirect with PKCE, token, exchange), for the researcher to find from the app's own code.  `THUMBS_VAULT=<file>` makes a node keep secrets in that file instead of the keychain, for tests and for a node that can't reach the keychain.
+`thumbs node --test-site` also serves a made-up club schedule site at `/site/`, with a JSON login (the account and password are printed, since they're test data), a bearer token and a session cookie, team events by date, and `POST /site/api/expire` to make every token stale.  A manifest reaches it as `127.0.0.1:PORT`: plain http is allowed only to a loopback host and port the manifest names.  `crates/thumbs/tests/learn.rs` runs the whole flow against it.  A second app at `/site/hub/` is built like many real ones: a webpack bundle with an OAuth client config, the schedule's calls only in a chunk loaded on demand, and an identity provider's sign-in of four requests (password check, authorize redirect with PKCE, token, exchange), for the researcher to find from the app's own code.  
 
 ### Traces
 

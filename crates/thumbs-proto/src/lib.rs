@@ -78,6 +78,110 @@ pub enum ClientMsg {
         #[serde(default)]
         value: Option<Hidden>,
     },
+    /// Connects, checks or drops a model account.  Every ask is answered
+    /// with `accounts`, and one that takes a while with several.
+    Account(AccountAsk),
+}
+
+/// What a client asks of the node's model accounts.  A provider is
+/// `anthropic`, `openai` (both API keys) or `chatgpt` (a plan).
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
+#[serde(tag = "ask", rename_all = "snake_case")]
+pub enum AccountAsk {
+    Status,
+    /// Checks an API key with a real request, and keeps it when it works.
+    Key {
+        provider: String,
+        key: Hidden,
+    },
+    /// Starts a ChatGPT sign-in: `accounts` comes back with a url to open.
+    SignIn,
+    /// Gives up on the check or sign-in under way, or clears how it ended.
+    Stop,
+    /// Checks the key found in the user's shell, and keeps it when it works.
+    Found {
+        provider: String,
+    },
+    /// Stops offering the key found in the user's shell.
+    Ignore {
+        provider: String,
+    },
+    /// Answers with this account, and this model of it.
+    Use {
+        provider: String,
+        model: String,
+    },
+    Remove {
+        provider: String,
+    },
+}
+
+/// The node's model accounts, without their keys.
+#[derive(Serialize, Deserialize, Clone, Debug, Default, PartialEq)]
+pub struct Accounts {
+    /// Whether the node answers with these.  False when its config names a
+    /// model, which wins.
+    #[serde(default)]
+    pub managed: bool,
+    /// Whether a local model answers, so nothing has to be connected.
+    #[serde(default)]
+    pub local: bool,
+    /// The provider that answers; empty when none is connected.
+    #[serde(default)]
+    pub active: String,
+    #[serde(default)]
+    pub connected: Vec<Account>,
+    /// Keys found in the user's shell and not connected.
+    #[serde(default)]
+    pub found: Vec<FoundKey>,
+    /// The check or sign-in under way, or how the last one ended.
+    #[serde(default)]
+    pub attempt: Option<Attempt>,
+}
+
+#[derive(Serialize, Deserialize, Clone, Debug, Default, PartialEq)]
+pub struct Account {
+    pub provider: String,
+    /// How a person tells it apart: an email, or a key's last characters.
+    #[serde(default)]
+    pub label: String,
+    pub model: String,
+    #[serde(default)]
+    pub models: Vec<ModelChoice>,
+}
+
+#[derive(Serialize, Deserialize, Clone, Debug, Default, PartialEq)]
+pub struct ModelChoice {
+    pub id: String,
+    pub name: String,
+}
+
+#[derive(Serialize, Deserialize, Clone, Debug, Default, PartialEq)]
+pub struct FoundKey {
+    pub provider: String,
+    /// The env var that holds it.
+    pub var: String,
+    /// Its last four characters.
+    pub ends: String,
+}
+
+#[derive(Serialize, Deserialize, Clone, Debug, Default, PartialEq)]
+pub struct Attempt {
+    /// Counts up, so a client opens each attempt's url once.
+    #[serde(default)]
+    pub id: u64,
+    pub provider: String,
+    /// `browser`, `checking`, `done` or `failed`.
+    pub state: String,
+    /// What the user opens to sign in.
+    #[serde(default)]
+    pub url: Option<String>,
+    /// Why it failed.
+    #[serde(default)]
+    pub error: Option<String>,
+    /// How long the test request took.
+    #[serde(default)]
+    pub ms: Option<u64>,
 }
 
 /// A secret on the wire.  It prints as stars, so a log of client messages
@@ -133,6 +237,8 @@ pub enum ServerMsg {
     Error {
         message: String,
     },
+    /// The answer to `account`, sent again whenever it changes.
+    Accounts(Box<Accounts>),
 }
 
 /// One call of a tool, as a trace recorded it.

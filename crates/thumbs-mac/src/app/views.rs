@@ -30,6 +30,8 @@ pub enum View {
     Ask,
     Tools,
     Sessions,
+    /// The model accounts, reached from the sidebar's foot.
+    Models,
 }
 
 /// The build panel's track, in order, and the tools whose calls each step is.
@@ -108,7 +110,7 @@ impl App {
             ),
         ];
         for (view, name, svg, count) in places {
-            let on = self.view == view;
+            let on = self.view == view && !(view == View::Ask && self.needs_model());
             let r = Rect::from_min_max(pos2(left, y), pos2(right, y + 36.0));
             let resp = super::home::clickable(ui, r, name, WidgetType::Button);
             let mut x = left + 12.0;
@@ -165,12 +167,9 @@ impl App {
             _ => "connecting…".into(),
         };
         small.line(&p, &state, pos2(x, top + 21.0), Side::Left, 17.0, FAINT);
-        let model = match self.chat.model.as_str() {
-            "" => "no model yet",
-            m => m,
-        };
+        let model = self.model_line();
         let at = pos2(x, top + 42.0);
-        mono(11.0).fit(&p, model, at, Side::Left, 17.0, FAINT, right - 12.0 - x);
+        mono(11.0).fit(&p, &model, at, Side::Left, 17.0, FAINT, right - 12.0 - x);
         let mut about = format!("{} ({})", self.status, self.url);
         for more in [&self.chat.endpoint, &self.launch] {
             if !more.is_empty() {
@@ -178,8 +177,10 @@ impl App {
             }
         }
         let r = Rect::from_min_max(pos2(left, foot), pos2(right, full.bottom()));
-        ui.interact(r, ui.id().with("node"), Sense::hover())
-            .on_hover_text(about);
+        let resp = super::home::clickable(ui, r, "Models", WidgetType::Button);
+        if resp.on_hover_text(about).clicked() {
+            self.go(View::Models);
+        }
 
         // What was asked lately.
         let recent = self.recent();

@@ -148,6 +148,14 @@ impl Net for FakeGitHub {
     }
 }
 
+/// The device flow opens its page in the browser; a fake GitHub's page
+/// must not open the real one.
+fn no_browser() {
+    static ONCE: std::sync::Once = std::sync::Once::new();
+    // SAFETY: set once, through std, before any sign-in in this binary reads it.
+    ONCE.call_once(|| unsafe { std::env::set_var("THUMBS_NO_BROWSER", "1") });
+}
+
 fn cx(host: Arc<Rec>) -> ToolCx {
     ToolCx {
         session: "main".into(),
@@ -183,6 +191,7 @@ return out
 
 #[tokio::test]
 async fn map_sign_in_write_a_tool_and_use_it() {
+    no_browser();
     let dir = tempfile::tempdir().unwrap();
     let net = Arc::new(FakeGitHub::default());
     let adapters = Adapters::default();
@@ -387,6 +396,7 @@ fn githubs_real_description_maps() {
 /// operations, save it, and call the saved tool.
 #[tokio::test]
 async fn live_github_maps_and_a_saved_tool_runs() {
+    no_browser();
     let Ok(repo) = std::env::var("THUMBS_LIVE_GITHUB") else {
         return;
     };
@@ -477,6 +487,7 @@ return {recent_commits = commits, open_pulls = #got[2], open_issues = #got[3]}
 
 #[tokio::test]
 async fn a_token_already_in_the_vault_signs_in_without_the_device_flow() {
+    no_browser();
     let dir = tempfile::tempdir().unwrap();
     let net = Arc::new(FakeGitHub::default());
     let vault = Arc::new(MemVault::default());
@@ -528,6 +539,7 @@ async fn a_token_already_in_the_vault_signs_in_without_the_device_flow() {
 
 #[tokio::test]
 async fn sign_in_asks_for_a_token_made_by_hand_where_there_is_no_device_flow() {
+    no_browser();
     let dir = tempfile::tempdir().unwrap();
     let net = Arc::new(FakeGitHub::default());
     let vault = Arc::new(MemVault::default());
@@ -616,6 +628,7 @@ impl Net for FakeSites {
 
 #[tokio::test]
 async fn a_site_name_finds_its_published_description() {
+    no_browser();
     let dir = tempfile::tempdir().unwrap();
     let learn = Learn {
         adapters: Adapters::default(),
@@ -679,6 +692,7 @@ async fn a_site_name_finds_its_published_description() {
 /// `THUMBS_LIVE_SITES=stripe.com,spotify.com` maps each from its name alone.
 #[tokio::test]
 async fn live_sites_map_from_their_names() {
+    no_browser();
     let Ok(sites) = std::env::var("THUMBS_LIVE_SITES") else {
         return;
     };
@@ -729,6 +743,7 @@ async fn live_sites_map_from_their_names() {
 
 #[tokio::test]
 async fn a_researcher_runs_on_its_model_asks_for_a_key_outside_the_chat_and_shows_its_progress() {
+    no_browser();
     let dir = tempfile::tempdir().unwrap();
     let vault = Arc::new(MemVault::default());
     let asked = Arc::new(Mutex::new(Vec::new()));
@@ -867,7 +882,7 @@ async fn a_researcher_runs_on_its_model_asks_for_a_key_outside_the_chat_and_show
     assert_eq!(asked.lock().unwrap().len(), before, "not asked");
 }
 
-/// GitHub's code search and two pages, for the researcher's own tools.
+/// A page, for the researcher's own tools.
 #[derive(Default)]
 struct FakeWeb {
     sent: Mutex<Vec<HttpRequest>>,
@@ -882,37 +897,25 @@ impl Net for FakeWeb {
             headers: vec![("Content-Type".into(), ct.into())],
             body: body.into(),
         };
-        Ok(
-            if req.url.starts_with("https://api.github.com/search/code?") {
-                page(
-                "application/json",
-                &json!({"total_count": 3, "items": [{
-                    "path": "teamworks/client.py",
-                    "repository": {"full_name": "someone/teamworks-unofficial"},
-                    "html_url": "https://github.com/someone/teamworks-unofficial/blob/abc123/teamworks/client.py",
-                    "text_matches": [{"fragment": "BASE = \"https://app.teamworks.example/api\"\n  def login(self, email,"}]
-                }]})
-                .to_string(),
-            )
-            } else if req.url == "https://docs.example/start" {
-                page(
-                    "text/html; charset=utf-8",
-                    "<html><head><style>p{color:red}</style><script>var k = 1;</script></head>\
+        Ok(if req.url == "https://docs.example/start" {
+            page(
+                "text/html; charset=utf-8",
+                "<html><head><style>p{color:red}</style><script>var k = 1;</script></head>\
                  <body><h1>Getting  started</h1><p>POST /api/login with email.</p></body></html>",
-                )
-            } else {
-                HttpResponse {
-                    status: 404,
-                    headers: vec![],
-                    body: String::new(),
-                }
-            },
-        )
+            )
+        } else {
+            HttpResponse {
+                status: 404,
+                headers: vec![],
+                body: String::new(),
+            }
+        })
     }
 }
 
 #[tokio::test]
-async fn the_researcher_searches_github_code_signed_in_and_reads_pages_as_text() {
+async fn the_researcher_reads_pages_as_text_and_sends_nothing_of_the_users() {
+    no_browser();
     let dir = tempfile::tempdir().unwrap();
     let net = Arc::new(FakeWeb::default());
     let vault = Arc::new(MemVault::default());
@@ -928,40 +931,6 @@ async fn the_researcher_searches_github_code_signed_in_and_reads_pages_as_text()
     };
     let all = tools(Arc::new(learn));
     let host = Arc::new(Rec::default());
-    let q = json!({"query": "app.teamworks.example/api"});
-
-    let r = call(&all, &host, "github_search", q.clone()).await;
-    assert!(
-        !r.ok && r.content.contains("credential_ask"),
-        "{}",
-        r.content
-    );
-
-    vault.set("github", "token", TOKEN).unwrap();
-    let r = call(&all, &host, "github_search", q).await;
-    assert!(r.ok, "{}", r.content);
-    assert!(
-        r.content
-            .contains("someone/teamworks-unofficial  teamworks/client.py")
-    );
-    assert!(r.content.contains(
-        "raw: https://raw.githubusercontent.com/someone/teamworks-unofficial/abc123/teamworks/client.py"
-    ));
-    assert!(r.content.contains("def login(self, email,"));
-    let sent = net.sent.lock().unwrap().last().cloned().unwrap();
-    assert!(
-        sent.url.contains("q=app.teamworks.example%2Fapi"),
-        "{}",
-        sent.url
-    );
-    assert!(
-        sent.headers
-            .iter()
-            .any(|(k, v)| k == "Authorization" && v.ends_with(TOKEN))
-    );
-    let shown = host.events.lock().unwrap().join("\n");
-    assert!(!shown.contains(TOKEN) && !r.content.contains(TOKEN));
-
     let r = call(
         &all,
         &host,
@@ -1141,6 +1110,7 @@ return {opponent = g.opponent, start = g.start}
 
 #[tokio::test]
 async fn an_app_with_no_api_is_read_from_its_code_signed_in_through_oauth_and_used() {
+    no_browser();
     let dir = tempfile::tempdir().unwrap();
     let net = Arc::new(FakeApp::default());
     let vault = Arc::new(MemVault::default());
@@ -1251,6 +1221,7 @@ impl Net for Served {
 
 #[tokio::test]
 async fn the_test_sites_hub_is_found_in_its_code_and_signed_in_through_its_identity_provider() {
+    no_browser();
     use thumbs_script::testsite::{EMAIL, HUB_CLIENT, PASSWORD};
     let dir = tempfile::tempdir().unwrap();
     let vault = Arc::new(MemVault::default());

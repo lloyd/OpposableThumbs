@@ -137,6 +137,7 @@ impl Scratch {
             .arg(self.root.join("config.toml"))
             .arg("--trace-dir")
             .arg(self.traces())
+            .env("HOME", &self.root)
             .env("THUMBS_VAULT", self.root.join("vault.json"));
         let mut model = vec![];
         if let Some(f) = fake {
@@ -496,11 +497,12 @@ async fn node_stdio_speaks_the_protocol_and_exits_when_stdin_closes() {
         assert!(kinds.contains(&k), "no {k} in {kinds:?}");
     }
     // The built-ins, the trace tools, `run`, the four builder tools and the
-    // four for a published API: adapter_map, adapter_ops, tool_save, sign_in,
+    // five for an API: adapter_map, api_map, adapter_ops, tool_save, sign_in,
     // code mode's code_run and code_save, the researcher's five:
-    // adapter_research, credential_ask, note, github_search, fetch,
-    // site_scan, and browser_teach.
-    assert_eq!(tool_names(&fake.requests()[0]).len(), 35);
+    // adapter_research, credential_ask, note, fetch, site_scan,
+    // browser_teach, and the packed connectors' eight: six for GitHub and
+    // what Anthropic and OpenAI have cost.
+    assert_eq!(tool_names(&fake.requests()[0]).len(), 43);
     drop(stdin);
     let status = timeout(WAIT, child.wait()).await.unwrap().unwrap();
     assert!(status.success());
@@ -870,15 +872,15 @@ async fn the_connect_profile_maps_a_site_saves_a_tool_and_reuses_it() {
         ),
         Reply::Call(
             "adapter_map".into(),
-            json!({"name": "github", "spec_url": format!("{site}/openapi.json")}),
+            json!({"name": "hub", "spec_url": format!("{site}/openapi.json")}),
         ),
         Reply::Call(
             "adapter_test".into(),
-            json!({"adapter": "github", "source": PULSE, "live": true, "args": args}),
+            json!({"adapter": "hub", "source": PULSE, "live": true, "args": args}),
         ),
         Reply::Call(
             "tool_save".into(),
-            json!({"adapter": "github", "name": "repo_pulse",
+            json!({"adapter": "hub", "name": "repo_pulse",
                    "description": "A repository's latest commit and how many pull requests are open",
                    "input": {"type": "object", "properties": {"owner": {"type": "string"}, "repo": {"type": "string"}}},
                    "source": PULSE}),
@@ -890,7 +892,7 @@ async fn the_connect_profile_maps_a_site_saves_a_tool_and_reuses_it() {
         ),
         Reply::Call(
             "tool_call".into(),
-            json!({"name": "github_repo_pulse", "input": args}),
+            json!({"name": "hub_repo_pulse", "input": args}),
         ),
         Reply::Text("Still one open."),
     ])
@@ -922,7 +924,7 @@ async fn the_connect_profile_maps_a_site_saves_a_tool_and_reuses_it() {
     // The start list, not the site's tools, is what the model is shown.
     let first = tool_names(&reqs[0]);
     assert!(first.contains(&"adapter_map".to_string()), "{first:?}");
-    assert!(!first.iter().any(|n| n.starts_with("github_")), "{first:?}");
+    assert!(!first.iter().any(|n| n.starts_with("hub_")), "{first:?}");
     assert!(
         reqs[0]["messages"][0]["content"]
             .as_str()
@@ -939,13 +941,13 @@ async fn the_connect_profile_maps_a_site_saves_a_tool_and_reuses_it() {
     assert!(result(2).contains("2 operations"), "{}", result(2));
     assert!(result(3).contains("\"open_pulls\": 1"), "{}", result(3));
     assert!(
-        result(6).contains("github_repo_pulse"),
+        result(6).contains("hub_repo_pulse"),
         "search: {}",
         result(6)
     );
     assert!(result(7).contains("40be13b0"), "saved tool: {}", result(7));
     assert!(
-        home.join(".thumbs/adapters/github/tools/repo_pulse.lua")
+        home.join(".thumbs/adapters/hub/tools/repo_pulse.lua")
             .exists()
     );
 }
