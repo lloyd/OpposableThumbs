@@ -5,6 +5,7 @@
 mod budget;
 mod commit;
 mod hook;
+mod lua;
 mod tree;
 
 use std::env;
@@ -12,7 +13,7 @@ use std::io::{self, Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Command, ExitCode};
 
-const USAGE: &str = "usage: cargo xtask check [--quick] | cargo xtask hook";
+const USAGE: &str = "usage: cargo xtask check [--quick] | cargo xtask lua | cargo xtask hook";
 
 /// How much of a failing run the hook shows Claude.  Enough to act on, short
 /// enough to read.
@@ -27,6 +28,19 @@ fn main() -> ExitCode {
         ["check"] => exit(check(&mut io::stdout(), false, None)),
         ["check", "--quick"] => exit(check(&mut io::stdout(), true, None)),
         ["hook"] => run_hook(),
+        ["lua"] => {
+            let root = root();
+            match lua::format_all(&root, &tree::files(&root)) {
+                Ok(n) => {
+                    println!("{n} Lua files rewritten");
+                    ExitCode::SUCCESS
+                }
+                Err(e) => {
+                    eprintln!("{e}");
+                    ExitCode::FAILURE
+                }
+            }
+        }
         _ => {
             eprintln!("{USAGE}");
             ExitCode::from(2)
@@ -111,7 +125,8 @@ fn check(out: &mut dyn Write, quick: bool, message: Option<&str>) -> bool {
         failed: Vec::new(),
     };
 
-    let scan = tree::scan(&root, &tree::files(&root));
+    let files = tree::files(&root);
+    let scan = tree::scan(&root, &files);
     g.report(
         20,
         "docs only in README.md, CLAUDE.md and wip/*.md",
@@ -141,6 +156,12 @@ fn check(out: &mut dyn Write, quick: bool, message: Option<&str>) -> bool {
         "other sites are reached only through connectors",
         &scan.network,
         "make the request from a Lua connector in adapters/",
+    );
+    g.report(
+        26,
+        "Lua in Lantern's layout",
+        &lua::unformatted(&root, &files),
+        "run `cargo xtask lua` and look over the diff",
     );
     let (what, items) = match budget::core_lines(&root) {
         Ok(n) if n < budget::BUDGET => (

@@ -12,9 +12,7 @@ return {
     why = "A GitHub token, because you asked for something from your GitHub account. Read-only is enough to look things up.",
     check = "me",
   },
-  operations = {
-    me = {path = "/user", hidden = true},
-  },
+  operations = {me = {path = "/user", hidden = true}},
   tools = {
     find_repos = {
       public = true,
@@ -22,7 +20,10 @@ return {
       input = {
         type = "object",
         properties = {
-          query = {type = "string", description = "Words, plus GitHub's qualifiers such as language:python or in:readme"},
+          query = {
+            type = "string",
+            description = "Words, plus GitHub's qualifiers such as language:python or in:readme",
+          },
           limit = {type = "integer", description = "How many, 10 if not given"},
         },
         required = {"query"},
@@ -81,7 +82,9 @@ return {
       description = "Read anything from the user's GitHub account through its REST API: their repositories (/user/repos), pull requests (/search/issues?q=is:pr+author:@me), notifications (/notifications). Needs sign_in, so only when the user asked for something from their account.",
       input = {
         type = "object",
-        properties = {path = {type = "string", description = "From api.github.com, with its query, such as /user/repos?sort=pushed"}},
+        properties = {
+          path = {type = "string", description = "From api.github.com, with its query, such as /user/repos?sort=pushed"},
+        },
         required = {"path"},
       },
     },

@@ -6,3 +6,4 @@ publish = false
 
 [dependencies]
 serde_json = { workspace = true }
+lantern-fmt = { git = "https://github.com/lloyd/lantern", rev = "1964feccd272bba98dd538a1c37989b1ab71eea2" }
