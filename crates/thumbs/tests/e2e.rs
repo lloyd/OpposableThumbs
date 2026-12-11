@@ -650,8 +650,8 @@ async fn two_websocket_clients_see_the_same_events_in_the_same_order() {
     assert_eq!(shout.source, "script");
 }
 
-/// The echo MCP server, built once for every test here: two builds at
-/// once can relink it while another test is starting it.
+/// The echo MCP server, built once for every test here: a build relinks
+/// it, which leaves it missing for a moment under a test starting it.
 fn mcp_echo() -> PathBuf {
     static BUILT: std::sync::OnceLock<PathBuf> = std::sync::OnceLock::new();
     BUILT.get_or_init(build_mcp_echo).clone()
@@ -669,7 +669,18 @@ fn build_mcp_echo() -> PathBuf {
     }
     let status = c.status().unwrap();
     assert!(status.success(), "building mcp_echo failed");
-    profile_dir.join("examples/mcp_echo")
+    // Every build, even one with nothing to do, links the example anew, so
+    // a test in another process building it can leave the path missing for
+    // a moment.  Each process runs a copy of its own.
+    let built = profile_dir.join("examples/mcp_echo");
+    let mine = std::env::temp_dir().join(format!("thumbs-mcp-echo-{}", std::process::id()));
+    for _ in 0..50 {
+        if std::fs::copy(&built, &mine).is_ok() {
+            return mine;
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    panic!("couldn't copy {}", built.display())
 }
 
 #[tokio::test]
