@@ -11,8 +11,14 @@ use serde_json::Value;
 
 use crate::sse::{SseEvent, SseParser};
 
+/// A server that refuses connections is usually not running, so it gets a
+/// few quick tries.
 const RETRIES: u32 = 3;
 const BACKOFF: Duration = Duration::from_millis(500);
+/// A 429 or 5xx gets six tries over about a minute, since providers limit by
+/// the minute and a busy shared limit stays full for longer than a few seconds.
+const BUSY_RETRIES: u32 = 6;
+const BUSY_BACKOFF: Duration = Duration::from_secs(1);
 const MAX_WAIT: Duration = Duration::from_secs(30);
 
 /// `proxy`, when set, carries every request, whatever the env's proxy vars
@@ -61,7 +67,7 @@ pub(crate) async fn post(
     server: &str,
 ) -> anyhow::Result<Response> {
     let body = serde_json::to_vec(body).context("encoding the model request")?;
-    let mut attempt = 0;
+    let (mut attempt, mut busy) = (0, 0);
     loop {
         let wait = BACKOFF * 2u32.pow(attempt);
         let sent = client
@@ -91,8 +97,9 @@ pub(crate) async fn post(
         if status.is_success() {
             return Ok(resp);
         }
-        if retryable(status) && attempt < RETRIES {
-            attempt += 1;
+        if retryable(status) && busy < BUSY_RETRIES {
+            let wait = BUSY_BACKOFF * 2u32.pow(busy);
+            busy += 1;
             tokio::time::sleep(retry_after(&resp).unwrap_or(wait).min(MAX_WAIT)).await;
             continue;
         }
