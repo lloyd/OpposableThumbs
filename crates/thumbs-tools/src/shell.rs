@@ -259,6 +259,8 @@ pub struct Spec<'a> {
     pub merge_stderr: bool,
     pub timeout: Option<Duration>,
     pub env: Vec<(&'static str, String)>,
+    /// The client's whole environment, in place of the node's, before `env`.
+    pub base: Option<std::sync::Arc<std::collections::BTreeMap<String, String>>>,
     pub output: BashOutput,
     /// `builtins.text = "pi"`.
     pub pi: bool,
@@ -304,6 +306,9 @@ pub async fn run(spec: Spec<'_>, cancel: &CancellationToken) -> Result<Run, Stri
         .stderr(Stdio::piped())
         .process_group(0)
         .kill_on_drop(true);
+    if let Some(base) = &spec.base {
+        cmd.env_clear().envs(base.iter());
+    }
     for (k, v) in &spec.env {
         cmd.env(k, v);
     }
@@ -377,6 +382,7 @@ mod tests {
             merge_stderr: true,
             timeout: None,
             env: Vec::new(),
+            base: None,
             output: BashOutput::HeadTail,
             pi: false,
         }

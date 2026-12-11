@@ -1,13 +1,9 @@
 [package]
 name = "thumbs-tui"
-description = "Terminal client for an opposablethumbs node"
+description = "The terminal client for an opposablethumbs node, which the thumbs binary runs"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
-
-[[bin]]
-name = "thumbs-tui"
-path = "src/main.rs"
 
 [dependencies]
 thumbs-proto.workspace = true

@@ -1,26 +1,48 @@
-//! A terminal client for an opposablethumbs node.  It speaks `thumbs-proto`
-//! over WebSocket, and reaches the node through `thumbs-client` (README
-//! rule 3).
+//! A terminal client for an opposablethumbs node, after Claude Code: a
+//! session in the terminal's own scrollback, the prompt under it, and
+//! `-p` for one job and out.  It speaks `thumbs-proto` over WebSocket, and
+//! reaches the node through `thumbs-client` (README rule 3).
 
 pub mod app;
 pub mod clock;
 pub mod md;
 pub mod net;
+pub mod oneoff;
+mod tty;
 pub mod ui;
 
+use std::collections::BTreeMap;
+use std::io::{Write, stdout};
+use std::time::Duration;
+
 use anyhow::bail;
-use app::{App, NetEvent, transcript_text};
-use thumbs_proto::ServerMsg;
+use app::{Action, App, NetEvent, transcript_text};
+use crossterm::event::{
+    DisableBracketedPaste, EnableBracketedPaste, Event, EventStream, KeyEventKind,
+};
+use crossterm::{cursor, execute, terminal};
+use futures_util::StreamExt;
+use ratatui::buffer::Buffer;
+use ratatui::{Terminal, TerminalOptions, Viewport};
+use serde_json::Value;
+use thumbs_proto::{ClientMsg, ServerMsg, SessionState};
 use tokio::sync::mpsc::unbounded_channel;
 
 pub const DEFAULT_URL: &str = thumbs_client::LOCAL;
 
 /// Connects once, replays `session` and returns its transcript as plain
-/// text, with tool previews, once the node says the replay is live.
+/// text, with tool output, once the node says the replay is live.
 pub async fn print(url: &str, session: &str) -> anyhow::Result<String> {
     let (out_tx, out_rx) = unbounded_channel();
     let (tx, mut rx) = unbounded_channel();
-    tokio::spawn(net::run(url.into(), session.into(), false, out_rx, tx));
+    tokio::spawn(net::run(
+        url.into(),
+        None,
+        session.into(),
+        false,
+        out_rx,
+        tx,
+    ));
     let mut app = App::new(session);
     app.expanded = true;
     while let Some(ev) = rx.recv().await {
@@ -38,6 +60,194 @@ pub async fn print(url: &str, session: &str) -> anyhow::Result<String> {
         }
     }
     bail!("lost {url} before the replay finished")
+}
+
+/// Where and how a session starts.
+#[derive(Clone, Debug, Default)]
+pub struct Options {
+    /// A `ws://` URL, or [`thumbs_client::LOCAL`] for this machine's node.
+    pub url: String,
+    pub cwd: String,
+    /// The environment the session's commands run in.
+    pub env: Option<BTreeMap<String, String>>,
+    /// Session config, such as `{"model": {"pick": "opus"}}`.
+    pub config: Option<Value>,
+    /// A session to pick back up, or a new one when `None`.
+    pub session: Option<String>,
+    /// The first thing to say.
+    pub prompt: Option<String>,
+    /// Open on the list of sessions to resume.
+    pub picker: bool,
+}
+
+impl Options {
+    pub fn open(&self) -> ClientMsg {
+        ClientMsg::Open {
+            session: self.session.clone(),
+            cwd: Some(self.cwd.clone()),
+            config: self.config.clone(),
+            env: self.env.clone(),
+        }
+    }
+}
+
+type Term = Terminal<tty::Tty>;
+
+/// An inline viewport `height` tall, from the cursor, which is asked of
+/// the terminal only when `at` doesn't say.
+fn inline(height: u16, at: Option<ratatui::layout::Position>) -> std::io::Result<Term> {
+    Terminal::with_options(
+        tty::Tty::new(at),
+        TerminalOptions {
+            viewport: Viewport::Inline(height),
+        },
+    )
+}
+
+/// The live area at a new height.  Ratatui can't resize an inline viewport,
+/// so this clears it and makes another where it started.
+fn reshape(term: &mut Term, height: u16) -> std::io::Result<()> {
+    let top = term.get_frame().area().top();
+    execute!(
+        stdout(),
+        cursor::MoveTo(0, top),
+        terminal::Clear(terminal::ClearType::FromCursorDown)
+    )?;
+    *term = inline(height, Some(ratatui::layout::Position::new(0, top)))?;
+    Ok(())
+}
+
+/// Moves finished entries into the scrollback, in order, stopping at the
+/// first one still changing.
+fn flush(term: &mut Term, app: &mut App) -> std::io::Result<()> {
+    let end = app.entries[app.printed..]
+        .iter()
+        .position(|e| !e.done())
+        .map_or(app.entries.len(), |i| app.printed + i);
+    if end == app.printed {
+        return Ok(());
+    }
+    let width = term.size()?.width;
+    let buf = ui::history(app, app.printed, end, width);
+    let screen = term.size()?.height;
+    let live = term.get_frame().area().height;
+    let step = screen.saturating_sub(live).max(1);
+    let mut row = 0;
+    while row < buf.area.height {
+        let n = step.min(buf.area.height - row);
+        term.insert_before(n, |dest: &mut Buffer| {
+            for y in 0..n {
+                for x in 0..width.min(dest.area.width) {
+                    if let (Some(to), Some(from)) = (dest.cell_mut((x, y)), buf.cell((x, row + y)))
+                    {
+                        *to = from.clone();
+                    }
+                }
+            }
+        })?;
+        row += n;
+    }
+    app.printed = end;
+    Ok(())
+}
+
+/// The interactive client, until the person exits.
+pub async fn interactive(o: Options) -> anyhow::Result<()> {
+    let (out_tx, out_rx) = unbounded_channel();
+    let (net_tx, mut net_rx) = unbounded_channel();
+    tokio::spawn(net::run(
+        o.url.clone(),
+        Some(o.open()),
+        String::new(),
+        true,
+        out_rx,
+        net_tx,
+    ));
+    let mut app = App::new("");
+    app.cwd = o.cwd.clone();
+    app.env = o.env.clone();
+    app.config = o.config.clone();
+    app.pending = o.prompt.clone();
+    if o.picker {
+        for action in app.command("/resume") {
+            if let Action::Send(msg) = action {
+                let _ = out_tx.send(msg);
+            }
+        }
+    }
+    terminal::enable_raw_mode()?;
+    execute!(stdout(), EnableBracketedPaste)?;
+    let width = terminal::size()?.0;
+    let mut height = ui::live_height(&app, width);
+    let mut term = inline(height, None)?;
+    let result = run_loop(&mut term, &mut app, &mut height, &out_tx, &mut net_rx).await;
+    // Leave the transcript, and the cursor under it.
+    let _ = reshape(&mut term, 1);
+    let _ = execute!(stdout(), DisableBracketedPaste);
+    let _ = terminal::disable_raw_mode();
+    let _ = stdout().flush();
+    result
+}
+
+async fn run_loop(
+    term: &mut Term,
+    app: &mut App,
+    height: &mut u16,
+    out: &tokio::sync::mpsc::UnboundedSender<ClientMsg>,
+    net_rx: &mut tokio::sync::mpsc::UnboundedReceiver<NetEvent>,
+) -> anyhow::Result<()> {
+    let mut keys = EventStream::new();
+    let mut tick = tokio::time::interval(Duration::from_millis(500));
+    loop {
+        flush(term, app)?;
+        if let Some(text) = app.ready_prompt() {
+            let session = app.session.clone();
+            let _ = out.send(ClientMsg::Say { session, text });
+        }
+        let size = term.size()?;
+        let want = ui::live_height(app, size.width)
+            .min(size.height.saturating_sub(1))
+            .max(1);
+        if want != *height {
+            reshape(term, want)?;
+            *height = want;
+        }
+        term.draw(|f| ui::render(app, f))?;
+        tokio::select! {
+            _ = tick.tick(), if app.state == SessionState::Working || app.quit_armed.is_some() => {
+                if app.quit_armed.is_some_and(|t| t.elapsed() > Duration::from_secs(2)) {
+                    app.quit_armed = None;
+                }
+            }
+            ev = net_rx.recv() => {
+                let Some(ev) = ev else { return Ok(()) };
+                app.net(ev);
+                // Replays arrive in bursts; draw once per burst, not per event.
+                while let Ok(ev) = net_rx.try_recv() {
+                    app.net(ev);
+                }
+            }
+            input = keys.next() => match input {
+                Some(Ok(Event::Key(k))) if k.kind != KeyEventKind::Release => {
+                    for action in app.key(k) {
+                        match action {
+                            Action::Send(msg) => {
+                                let _ = out.send(msg);
+                            }
+                            Action::Quit => return Ok(()),
+                        }
+                    }
+                }
+                Some(Ok(Event::Paste(text))) => app.paste(&text),
+                Some(Ok(Event::Resize(..))) => {
+                    term.autoresize()?;
+                }
+                Some(Ok(_)) => {}
+                Some(Err(e)) => return Err(e.into()),
+                None => return Ok(()),
+            },
+        }
+    }
 }
 
 #[cfg(test)]
@@ -100,7 +310,7 @@ mod tests {
         let (l, url) = listen().await;
         let (out_tx, out_rx) = unbounded_channel();
         let (tx, mut rx) = unbounded_channel();
-        tokio::spawn(net::run(url, "main".into(), true, out_rx, tx));
+        tokio::spawn(net::run(url, None, "main".into(), true, out_rx, tx));
 
         let mut ws = accept(&l).await;
         assert_eq!(
@@ -124,7 +334,7 @@ mod tests {
 
         let mut app = App::new("main");
         until_live(&mut rx, &mut app).await;
-        assert_eq!(app.entries.len(), 5);
+        assert_eq!(app.entries.len(), 4, "the turn's stats aren't an entry");
         assert_eq!(app.conn, app::Conn::Connected);
 
         let say = ClientMsg::Say {
@@ -196,12 +406,13 @@ mod tests {
         until_live(&mut rx, &mut app).await;
         assert_eq!(
             app.entries.len(),
-            6,
+            5,
             "the replayed seq 9 is dropped, seq 10 lands"
         );
-        assert!(transcript_text(&app).contains("✉ client:mac: hello from the mac"));
+        assert!(transcript_text(&app).contains("> hello from the mac"));
 
-        // A node that comes back with fewer events restarted: start over.
+        // A node that comes back with fewer events restarted.  What it
+        // replays is already in the scrollback, so nothing is added twice.
         drop(ws);
         while app.live {
             app.net(
@@ -234,7 +445,8 @@ mod tests {
         )
         .await;
         until_live(&mut rx, &mut app).await;
-        assert!(app.entries.is_empty(), "{:?}", app.entries);
+        assert_eq!(app.entries.len(), 5, "{:?}", app.entries);
+        assert_eq!(app.printed, 5);
         assert_eq!(app.state, thumbs_proto::SessionState::Working);
     }
 
@@ -261,10 +473,9 @@ mod tests {
         });
         let text = print(&url, "main").await.unwrap();
         assert!(
-            text.contains("▸ bash  cargo test  ok 1.2s\n    test result: ok. 3 passed"),
+            text.contains("⏺ bash(cargo test)\n  ⎿  test result: ok. 3 passed"),
             "{text}"
         );
-        assert!(text.contains("── done · 2 steps"));
         server.await.unwrap();
     }
 

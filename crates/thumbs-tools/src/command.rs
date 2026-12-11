@@ -61,6 +61,7 @@ impl Tool for CommandTool {
                 ("THUMBS_SESSION", cx.session.clone()),
                 ("THUMBS_TOOL", self.spec.name.clone()),
             ],
+            base: cx.host.session_env(&cx.session),
             output: thumbs_core::BashOutput::HeadTail,
             pi: false,
         };

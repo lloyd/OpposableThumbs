@@ -806,22 +806,36 @@ impl Model for Connected {
         if provider == CHATGPT && !configured {
             self.accounts.renew().await?;
         }
-        let built = self.built.lock().unwrap_or_else(|e| e.into_inner()).clone();
-        let m = match built {
-            Some((t, m)) if t == turn => m,
-            _ if configured => {
-                let m = self.accounts.build_configured(&provider, &model)?;
-                *self.built.lock().unwrap_or_else(|e| e.into_inner()) = Some((turn, m.clone()));
-                m
-            }
-            _ => {
-                let token = match provider.as_str() {
-                    CHATGPT => self.accounts.plan.clone(),
-                    _ => Arc::new(RwLock::new(self.accounts.key(&provider).await?)),
+        let cached = || {
+            let built = self.built.lock().unwrap_or_else(|e| e.into_inner());
+            built
+                .as_ref()
+                .filter(|(t, _)| *t == turn)
+                .map(|(_, m)| m.clone())
+        };
+        let m = match cached() {
+            Some(m) => m,
+            None => {
+                let token = match (configured, provider.as_str()) {
+                    (true, _) => None,
+                    (false, CHATGPT) => Some(self.accounts.plan.clone()),
+                    (false, _) => Some(Arc::new(RwLock::new(self.accounts.key(&provider).await?))),
                 };
-                let m = self.accounts.build(&provider, &model, token, None)?;
-                *self.built.lock().unwrap_or_else(|e| e.into_inner()) = Some((turn, m.clone()));
-                m
+                // Calls run at once (a goal beside the turn's first step), and
+                // the client holds the session's thinking and signatures, so
+                // the first one built is the one every call uses.
+                let mut built = self.built.lock().unwrap_or_else(|e| e.into_inner());
+                match built.as_ref().filter(|(t, _)| *t == turn) {
+                    Some((_, m)) => m.clone(),
+                    None => {
+                        let m = match token {
+                            None => self.accounts.build_configured(&provider, &model)?,
+                            Some(token) => self.accounts.build(&provider, &model, token, None)?,
+                        };
+                        *built = Some((turn, m.clone()));
+                        m
+                    }
+                }
             }
         };
         m.complete(req, on_delta)

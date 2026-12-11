@@ -74,6 +74,8 @@ pub async fn node(s: &Settings, cwd: PathBuf, main: bool) -> anyhow::Result<Arc<
     }
     let asked = accounts.clone();
     node.set_account_hook(Arc::new(move |ask, client| asked.ask(ask, client)));
+    let traces = s.trace_dir.clone();
+    node.set_history_hook(Arc::new(move || history(&traces)));
     if let Some(net) = net(s) {
         let icons = crate::icons::Icons::new(net, s.home.join(".thumbs").join("icons"));
         node.set_icon_hook(Arc::new(move |host, client| icons.ask(host, client)));
@@ -289,6 +291,30 @@ pub async fn tools_and_about(s: &Settings) -> (Vec<Arc<dyn Tool>>, Vec<(String, 
         }
     }
     (tools, about)
+}
+
+/// The newest sessions in the trace dir, for `/resume`, as the node lists
+/// open ones.  Subagents stay out.
+fn history(dir: &std::path::Path) -> Vec<thumbs_proto::SessionInfo> {
+    thumbs_trace::list(dir)
+        .into_iter()
+        .filter(|s| s.parent.is_none() && s.turns > 0)
+        .take(50)
+        .map(|s| thumbs_proto::SessionInfo {
+            id: s.session,
+            cwd: s.cwd,
+            model: s.model,
+            state: thumbs_proto::SessionState::Idle,
+            parent: None,
+            name: None,
+            created_at: s.started,
+            last_seq: 0,
+            work: Box::new(thumbs_proto::Work {
+                asked: Some(s.title).filter(|t| !t.is_empty()),
+                ..Default::default()
+            }),
+        })
+        .collect()
 }
 
 #[cfg(test)]

@@ -119,16 +119,16 @@ The first version is on master: a node with sessions, inboxes and a live registr
 | `thumbs-map` | Finds a web app's API in its code: parses its JavaScript, follows each request back through its wrappers to the path, and pulls out GraphQL operations to the letter.  No network |
 | `thumbs-trace` | Reading, searching and analysing traces, the HTML pages and the `trace_*` tools the agent uses on itself |
 | `thumbs-web` | The node's HTTP endpoint: the WebSocket transport, a live web UI with no JavaScript, and `/capture` for the teaching extension |
-| `thumbs-tui` | The terminal client |
+| `thumbs-tui` | The terminal client, after Claude Code's, and the one-off runner behind `thumbs -p` |
 | `thumbs-mac` | The Mac app (egui), and the bundler that builds `OpposableThumbs.app` |
-| `thumbs` | The binary: `node`, `run`, `attach`, `tools`, `trace`, `mcp`, `replay` |
+| `thumbs` | The binary: the session (alone, `-p` or `exec`), `node`, `run`, `attach`, `tools`, `trace`, `mcp`, `replay` |
 | `xtask` | The gate (rule 26) |
 | `bench/` | Python: the Polyglot runner, the replay scorer, the token-counting proxy, the Harbor adapter and the `opposablethumbs` driver package |
 
 ### Running it
 
 ```sh
-cargo build --release -p thumbs -p thumbs-tui -p thumbs-mac
+cargo build --release -p thumbs -p thumbs-mac
 target/release/thumbs-mac-bundle          # target/OpposableThumbs.app, with the node inside
 ```
 
@@ -142,7 +142,7 @@ Then any mix of these, all on the same session (`main`), in lock step:
 
 ```sh
 open target/OpposableThumbs.app           # starts the node if none is running
-target/release/thumbs-tui                 # the terminal client, which does too
+target/release/thumbs                     # the terminal client, which does too
 open http://127.0.0.1:7878/               # the web UI
 target/release/thumbs attach --say "hi"   # a plain line client
 target/release/thumbs node                # or start a node yourself
@@ -153,6 +153,24 @@ Nobody has to start or stop the node.  There's one per user, on the Unix socket 
 The app starts its node with `--assistant`: unless the config has a `system_prompt` of its own, the session works as an assistant for the person's sites, which searches for a tool, writes one with `code_run` when none fits, and saves what worked with `code_save` (with `site`, so the tool sits with that site's others) before it answers.  A node the terminal client or a hand starts keeps the coding prompt, so for now the first client to start the node picks for everyone.  `--view tools|sessions|models` and `--tool NAME` open the app's window there.
 
 The demo and a seven-screen walkthrough are at <https://lloyd.github.io/OpposableThumbs/>, served from the `gh-pages` branch; the Mac app is on the releases page.
+
+### The terminal
+
+`thumbs` works like `claude`: run it in a project for a session, or pass `-p` for one job.  Both start the node when it isn't running, and the session runs in your directory with your environment, which goes to the node with `open` and never into a trace.
+
+```sh
+thumbs                                     # a session here
+thumbs "fix the failing test"              # one that starts with that
+thumbs -p "what does this repo do?"        # the answer on stdout, then exit
+git diff | thumbs -p "review this"         # piped input goes before the prompt
+thumbs -p --output-format json "..."       # one result in Claude's fields; stream-json is every event
+thumbs exec "..."                          # Codex's name for -p
+thumbs -c                                  # the newest session in this directory
+thumbs -r                                  # pick one to resume; -r ID or --session-id ID for one
+thumbs --model gemini                      # a model by name, for this session
+```
+
+It draws into the terminal's own scrollback, so scrolling, search and copy are the terminal's: finished messages print above, and only the prompt, the working line and pickers redraw.  A tool call shows as `⏺ Bash(cargo test)` with the first lines of its output under `⎿`.  Enter sends, and queues while the agent works; Esc interrupts; Shift+Enter, Ctrl+J or `\` then Enter make a new line; Up and Down walk history; Ctrl+O shows tool output in full; Ctrl+C clears the prompt and twice exits.  `/help`, `/clear`, `/resume`, `/model`, `/login`, `/logout`, `/status`, `/cost`, `/mcp` and `/exit` are Claude Code's commands, and a picker narrows as you type.  A secret a tool asks for is typed into the prompt as stars, and goes to the node alone.
 
 Typing while the agent works steers it, and urgent cuts off the model call in flight.  A model call whose stream breaks partway is kept as an `error` event and asked again, at most twice in a turn, since the request itself was fine; one the server refuses ends the turn.  `thumbs run --cwd DIR --json "prompt"` runs one turn headless, and `--continue --session ID` picks a session back up from its trace.
 

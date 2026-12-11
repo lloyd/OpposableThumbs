@@ -15,6 +15,7 @@ thumbs-mcp.workspace = true
 thumbs-trace.workspace = true
 thumbs-web.workspace = true
 thumbs-client.workspace = true
+thumbs-tui.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 tokio.workspace = true
@@ -31,5 +32,4 @@ futures-util = { version = "0.3.34", features = ["sink"] }
 
 [dev-dependencies]
 tempfile = "3.20.0"
-thumbs-client.workspace = true
 reqwest = { version = "0.12.28", default-features = false, features = ["json"] }

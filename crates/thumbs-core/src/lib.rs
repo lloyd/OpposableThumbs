@@ -24,7 +24,7 @@ pub use config::{
 pub use model::{
     ChatMessage, ChatRequest, ChatResponse, Model, Role, StreamBroke, ToolCall, Usage,
 };
-pub use node::{AccountHook, ModelFactory, Node, NodeOptions, PutHook, TurnSummary};
+pub use node::{AccountHook, HistoryHook, ModelFactory, Node, NodeOptions, PutHook, TurnSummary};
 pub use search::{SearchRequest, SearchResult, Searcher};
 pub use session::{preview, truncate};
 pub use sources::text_tool;

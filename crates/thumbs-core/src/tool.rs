@@ -1,6 +1,7 @@
 //! The one tool interface (README rule 6).  Frozen: tool crates build against
 //! this, so changes are additive only.
 
+use std::collections::BTreeMap;
 use std::path::PathBuf;
 use std::sync::Arc;
 
@@ -166,6 +167,12 @@ pub trait Host: Send + Sync {
     async fn put_tool(&self, spec: ToolSpec, source: ToolSource) -> anyhow::Result<u32>;
     /// Where traces live, for tools that read them.
     fn trace_dir(&self) -> PathBuf;
+    /// The environment the client that opened `session` (or the session
+    /// above it) runs in, for its commands.  `None` leaves them the node's.
+    fn session_env(&self, session: &SessionId) -> Option<Arc<BTreeMap<String, String>>> {
+        let _ = session;
+        None
+    }
     /// Stores a big payload beside the trace (rule 14), for an event to name.
     fn put_blob(&self, bytes: &[u8]) -> BlobRef {
         let _ = bytes;
