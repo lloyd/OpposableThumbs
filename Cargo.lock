@@ -4823,6 +4823,7 @@ dependencies = [
  "thumbs-script",
  "thumbs-tools",
  "thumbs-trace",
+ "thumbs-tui",
  "thumbs-web",
  "tokio",
  "tokio-tungstenite 0.28.0",

@@ -1,13 +1,40 @@
 //! Everything the screen shows, as plain data.  The network and the keyboard
 //! both feed [`App`], and rendering only reads it, so the whole client can be
-//! tested without a terminal or a node.
+//! tested without a terminal or a node.  The keys, the slash commands and
+//! the transcript's shape copy Claude Code's.
+
+use std::collections::BTreeMap;
+use std::time::{Duration, Instant};
 
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
-use thumbs_proto::{ClientMsg, EventKind, Seq, ServerMsg, SessionInfo, SessionState};
+use serde_json::Value;
+use thumbs_proto::{
+    AccountAsk, Accounts, ClientMsg, EventKind, Hidden, Seq, ServerMsg, SessionInfo, SessionState,
+};
 
 /// The client name sent in `hello`, and the prefix of the node's `from` tag
 /// for messages typed here.
 pub const CLIENT: &str = "tui";
+
+/// The slash commands, as Claude Code names them.
+pub const COMMANDS: &[(&str, &str)] = &[
+    ("/clear", "Start a new session"),
+    ("/cost", "Show the tokens and time this session has used"),
+    ("/exit", "Exit"),
+    ("/help", "Show help"),
+    (
+        "/login",
+        "Connect an Anthropic or OpenAI key, or a ChatGPT plan",
+    ),
+    ("/logout", "Remove a connected account"),
+    ("/mcp", "Show the MCP servers and their tools"),
+    ("/model", "Pick the model that answers"),
+    ("/resume", "Resume a session"),
+    ("/status", "Show the session, model and node"),
+];
+
+/// How long a first Ctrl-C waits for a second before it's forgotten.
+const QUIT_WINDOW: Duration = Duration::from_secs(2);
 
 #[derive(Clone, Debug, PartialEq)]
 pub enum Conn {
@@ -22,8 +49,8 @@ pub enum NetEvent {
     Connecting,
     Connected,
     Disconnected(String),
-    /// The node no longer has the events we saw (it restarted), so the
-    /// transcript starts over from its replay.
+    /// The node no longer has the events we saw (it restarted), so what it
+    /// replays is already on screen.
     Reset,
     Msg(ServerMsg),
 }
@@ -37,13 +64,16 @@ pub struct ToolOutcome {
 
 #[derive(Clone, Debug, PartialEq)]
 pub enum Entry {
+    /// The box a session starts with.
+    Welcome {
+        cwd: String,
+    },
     /// What a person typed.  `tag` says how it reached the session
-    /// (`steer`, `urgent`), `at` is local wall-clock time.
+    /// (`queued` while the agent works, `urgent`).
     User {
         from: Option<String>,
         text: String,
         tag: Option<String>,
-        at: Option<String>,
     },
     Assistant {
         text: String,
@@ -63,14 +93,9 @@ pub enum Entry {
     Ask {
         text: String,
     },
-    Stats {
-        reason: String,
-        ms: u64,
-        steps: u32,
-        tokens_in: u64,
-        tokens_out: u64,
-        cached: u64,
-        at: Option<String>,
+    /// Lines a slash command printed.
+    Info {
+        lines: Vec<String>,
     },
     Note {
         text: String,
@@ -78,11 +103,165 @@ pub enum Entry {
     },
 }
 
-/// The Ctrl-S overlay.  `sessions` is empty until the node answers.
-#[derive(Clone, Debug, PartialEq, Default)]
-pub struct Picker {
-    pub sessions: Vec<SessionInfo>,
+impl Entry {
+    /// Whether it can go into the terminal's scrollback, where it can't
+    /// change any more.
+    pub fn done(&self) -> bool {
+        match self {
+            Entry::Assistant { streaming, .. } => !streaming,
+            Entry::Tool { outcome, .. } => outcome.is_some(),
+            _ => true,
+        }
+    }
+}
+
+/// A list to pick from, in place of the hints under the prompt.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Menu {
+    pub kind: MenuKind,
+    pub title: String,
+    pub items: Vec<Item>,
+    /// Which of the shown items is picked.
     pub selected: usize,
+    /// What's typed to narrow the list.
+    pub filter: String,
+}
+
+impl Menu {
+    /// The items the filter keeps, every word of it in the label or detail.
+    pub fn shown(&self) -> Vec<&Item> {
+        let words: Vec<String> = self
+            .filter
+            .split_whitespace()
+            .map(str::to_lowercase)
+            .collect();
+        self.items
+            .iter()
+            .filter(|i| {
+                let hay = format!("{} {}", i.label, i.detail).to_lowercase();
+                words.iter().all(|w| hay.contains(w))
+            })
+            .collect()
+    }
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub enum MenuKind {
+    Sessions,
+    Models,
+    Login,
+    Logout,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct Item {
+    pub label: String,
+    pub detail: String,
+    /// What choosing it means, for its menu: a session id, `provider/model`,
+    /// a provider.
+    pub value: String,
+    pub current: bool,
+}
+
+/// A secret typed into the prompt, shown as stars and sent to the node
+/// alone (README rule 32).
+#[derive(Clone, Debug, PartialEq)]
+pub struct Secret {
+    /// The node's ask, or `None` for a key `/login` is connecting.
+    pub ask: Option<String>,
+    pub provider: String,
+    pub title: String,
+    pub why: String,
+    pub value: String,
+}
+
+/// The prompt's text and where the cursor is in it, in bytes.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Input {
+    pub text: String,
+    pub cursor: usize,
+}
+
+impl Input {
+    pub fn insert(&mut self, s: &str) {
+        self.text.insert_str(self.cursor, s);
+        self.cursor += s.len();
+    }
+
+    pub fn set(&mut self, s: String) {
+        self.cursor = s.len();
+        self.text = s;
+    }
+
+    fn take(&mut self) -> String {
+        self.cursor = 0;
+        std::mem::take(&mut self.text)
+    }
+
+    fn prev(&self, at: usize) -> usize {
+        self.text[..at].char_indices().last().map_or(0, |(i, _)| i)
+    }
+
+    fn next(&self, at: usize) -> usize {
+        self.text[at..]
+            .chars()
+            .next()
+            .map_or(at, |c| at + c.len_utf8())
+    }
+
+    fn line_start(&self) -> usize {
+        self.text[..self.cursor].rfind('\n').map_or(0, |i| i + 1)
+    }
+
+    fn line_end(&self) -> usize {
+        self.text[self.cursor..]
+            .find('\n')
+            .map_or(self.text.len(), |i| self.cursor + i)
+    }
+
+    fn edit(&mut self, code: KeyCode, ctrl: bool, alt: bool) -> bool {
+        match code {
+            KeyCode::Left => self.cursor = self.prev(self.cursor),
+            KeyCode::Right => self.cursor = self.next(self.cursor),
+            KeyCode::Home => self.cursor = self.line_start(),
+            KeyCode::End => self.cursor = self.line_end(),
+            KeyCode::Char('a') if ctrl => self.cursor = self.line_start(),
+            KeyCode::Char('e') if ctrl => self.cursor = self.line_end(),
+            KeyCode::Char('b') if ctrl => self.cursor = self.prev(self.cursor),
+            KeyCode::Char('f') if ctrl => self.cursor = self.next(self.cursor),
+            KeyCode::Char('u') if ctrl => {
+                let start = self.line_start();
+                self.text.replace_range(start..self.cursor, "");
+                self.cursor = start;
+            }
+            KeyCode::Char('k') if ctrl => {
+                let end = self.line_end();
+                self.text.replace_range(self.cursor..end, "");
+            }
+            KeyCode::Char('w') if ctrl => self.delete_word(),
+            KeyCode::Backspace if alt => self.delete_word(),
+            KeyCode::Backspace if self.cursor > 0 => {
+                let at = self.prev(self.cursor);
+                self.text.replace_range(at..self.cursor, "");
+                self.cursor = at;
+            }
+            KeyCode::Delete if self.cursor < self.text.len() => {
+                let to = self.next(self.cursor);
+                self.text.replace_range(self.cursor..to, "");
+            }
+            KeyCode::Char(c) if !ctrl => self.insert(c.encode_utf8(&mut [0; 4])),
+            _ => return false,
+        }
+        true
+    }
+
+    fn delete_word(&mut self) {
+        let before = &self.text[..self.cursor];
+        let trimmed = before.trim_end();
+        let start = trimmed.rfind(char::is_whitespace).map_or(0, |i| i + 1);
+        self.text.replace_range(start..self.cursor, "");
+        self.cursor = start;
+    }
 }
 
 /// Lives for one keypress, so its size doesn't matter.
@@ -96,9 +275,12 @@ pub enum Action {
 #[derive(Clone, Debug)]
 pub struct App {
     pub session: String,
+    /// Where new sessions open, and the environment their commands get.
+    pub cwd: String,
+    pub env: Option<BTreeMap<String, String>>,
+    /// The session config `/clear` opens with, such as a picked model.
+    pub config: Option<Value>,
     pub model: String,
-    /// Where the model runs, from the session's config: profile, client kind, host.
-    pub endpoint: String,
     pub state: SessionState,
     pub conn: Conn,
     /// True once the node said the replay caught up.
@@ -106,16 +288,33 @@ pub struct App {
     pub tokens_in: u64,
     pub tokens_out: u64,
     pub cached: u64,
+    pub turns: u64,
+    pub turn_ms: u64,
     pub entries: Vec<Entry>,
-    pub input: String,
-    /// Lines scrolled up from the bottom of the transcript.
-    pub scroll: u16,
+    /// How many of `entries` are in the terminal's scrollback already.
+    pub printed: usize,
+    pub input: Input,
+    pub history: Vec<String>,
+    history_at: Option<usize>,
+    /// Which slash command the popup has picked.
+    pub slash: usize,
     pub expanded: bool,
-    pub picker: Option<Picker>,
-    /// Seconds east of UTC, for the times beside messages.
-    pub offset: i64,
-    /// Advances while the session works, to animate the spinner.
-    pub tick: u64,
+    pub menu: Option<Menu>,
+    pub secret: Option<Secret>,
+    pub accounts: Option<Accounts>,
+    /// When the turn running now started, and its tokens so far.
+    pub working_since: Option<Instant>,
+    pub turn_tokens: u64,
+    /// The first Ctrl-C, waiting for a second.
+    pub quit_armed: Option<Instant>,
+    /// A prompt to send once the session is live.
+    pub pending: Option<String>,
+    /// Waiting on `opened` for a new or resumed session.
+    pub switching: bool,
+    /// While a reset's replay runs, what it adds is on screen already.
+    replaying: bool,
+    want_mcp: bool,
+    last_attempt: u64,
     last_seq: Option<Seq>,
 }
 
@@ -123,21 +322,36 @@ impl App {
     pub fn new(session: impl Into<String>) -> App {
         App {
             session: session.into(),
+            cwd: String::new(),
+            env: None,
+            config: None,
             model: String::new(),
-            endpoint: String::new(),
             state: SessionState::Idle,
             conn: Conn::Connecting,
             live: false,
             tokens_in: 0,
             tokens_out: 0,
             cached: 0,
+            turns: 0,
+            turn_ms: 0,
             entries: Vec::new(),
-            input: String::new(),
-            scroll: 0,
+            printed: 0,
+            input: Input::default(),
+            history: Vec::new(),
+            history_at: None,
+            slash: 0,
             expanded: false,
-            picker: None,
-            offset: 0,
-            tick: 0,
+            menu: None,
+            secret: None,
+            accounts: None,
+            working_since: None,
+            turn_tokens: 0,
+            quit_armed: None,
+            pending: None,
+            switching: false,
+            replaying: false,
+            want_mcp: false,
+            last_attempt: 0,
             last_seq: None,
         }
     }
@@ -145,6 +359,27 @@ impl App {
     /// Share of prompt tokens the model served from its cache, 0 to 100.
     pub fn cached_pct(&self) -> u64 {
         (self.cached * 100).checked_div(self.tokens_in).unwrap_or(0)
+    }
+
+    /// The slash commands matching what's typed, when the prompt is one.
+    pub fn slash_matches(&self) -> Vec<(&'static str, &'static str)> {
+        let t = self.input.text.as_str();
+        if !t.starts_with('/') || t.contains(char::is_whitespace) || self.secret.is_some() {
+            return vec![];
+        }
+        COMMANDS
+            .iter()
+            .copied()
+            .filter(|(name, _)| name.starts_with(t))
+            .collect()
+    }
+
+    /// The prompt to send now the session is live, once.
+    pub fn ready_prompt(&mut self) -> Option<String> {
+        if !self.live || self.session.is_empty() {
+            return None;
+        }
+        self.pending.take()
     }
 
     pub fn net(&mut self, ev: NetEvent) {
@@ -156,38 +391,72 @@ impl App {
                 self.live = false;
             }
             NetEvent::Reset => {
-                let fresh = App::new(self.session.clone());
-                let old = std::mem::replace(self, fresh);
-                self.conn = old.conn;
-                self.input = old.input;
-                self.expanded = old.expanded;
-                self.offset = old.offset;
+                self.replaying = true;
+                self.last_seq = None;
             }
             NetEvent::Msg(msg) => self.apply(msg),
+        }
+        if self.replaying {
+            self.printed = self.entries.len();
         }
     }
 
     pub fn apply(&mut self, msg: ServerMsg) {
         match msg {
-            ServerMsg::Icon { .. } => {}
-            ServerMsg::Welcome { sessions, .. } | ServerMsg::Sessions { sessions } => {
+            ServerMsg::Icon { .. } | ServerMsg::ToolSource { .. } => {}
+            ServerMsg::Welcome { sessions, .. } => self.adopt_session_info(&sessions),
+            ServerMsg::Sessions { sessions } => {
                 self.adopt_session_info(&sessions);
-                if let Some(p) = &mut self.picker {
-                    p.selected = sessions
-                        .iter()
-                        .position(|s| s.id == self.session)
-                        .unwrap_or(0);
-                    p.sessions = sessions;
+                if let Some(m) = self.menu.as_mut().filter(|m| m.kind == MenuKind::Sessions) {
+                    m.items = session_items(&sessions, &self.session);
+                    m.selected = m.items.iter().position(|i| i.current).unwrap_or(0);
                 }
             }
             ServerMsg::Opened { session } => {
-                self.adopt_session_info(std::slice::from_ref(&session))
+                if self.switching || self.session.is_empty() {
+                    if self.switching {
+                        self.entries.push(Entry::Note {
+                            text: format!("Session {}", session.id),
+                            error: false,
+                        });
+                    }
+                    self.switching = false;
+                    self.session = session.id.clone();
+                    self.last_seq = None;
+                    self.live = false;
+                    self.state = SessionState::Idle;
+                    self.tokens_in = 0;
+                    self.tokens_out = 0;
+                    self.cached = 0;
+                    self.turns = 0;
+                    self.turn_ms = 0;
+                }
+                self.adopt_session_info(std::slice::from_ref(&session));
             }
-            ServerMsg::Live { session, .. } if session == self.session => self.live = true,
-            ServerMsg::Live { .. }
-            | ServerMsg::Tools { .. }
-            | ServerMsg::ToolSource { .. }
-            | ServerMsg::Accounts(_) => {}
+            ServerMsg::Live { session, .. } if session == self.session => {
+                self.live = true;
+                self.replaying = false;
+            }
+            ServerMsg::Live { .. } => {}
+            ServerMsg::Tools { tools } if self.want_mcp => {
+                self.want_mcp = false;
+                let mut by: BTreeMap<String, Vec<String>> = BTreeMap::new();
+                for t in tools.iter().filter(|t| t.source.starts_with("mcp")) {
+                    by.entry(t.source.clone()).or_default().push(t.name.clone());
+                }
+                let lines = if by.is_empty() {
+                    vec!["No MCP servers.  Add one with [[mcp]] in ~/.thumbs/config.toml.".into()]
+                } else {
+                    by.into_iter()
+                        .map(|(s, names)| {
+                            format!("{s}: {} tools ({})", names.len(), names.join(", "))
+                        })
+                        .collect()
+                };
+                self.entries.push(Entry::Info { lines });
+            }
+            ServerMsg::Tools { .. } => {}
+            ServerMsg::Accounts(a) => self.adopt_accounts(*a),
             ServerMsg::Error { message } => self.note(message, true),
             ServerMsg::Event(e) if e.session == self.session => {
                 if e.kind.traced() {
@@ -197,8 +466,7 @@ impl App {
                     }
                     self.last_seq = Some(e.seq);
                 }
-                let at = crate::clock::clock(&e.at, self.offset);
-                self.event(e.kind, at);
+                self.event(e.kind);
             }
             ServerMsg::Event(_) => {}
         }
@@ -215,33 +483,84 @@ impl App {
         }
     }
 
-    fn event(&mut self, kind: EventKind, at: Option<String>) {
-        match kind {
-            EventKind::SessionOpened { model, config, .. } => {
-                self.model = model;
-                self.endpoint = endpoint(&config);
+    fn adopt_accounts(&mut self, a: Accounts) {
+        if let Some(t) = &a.attempt
+            && t.id != self.last_attempt
+            && matches!(t.state.as_str(), "browser" | "done" | "failed")
+        {
+            let text = match (t.state.as_str(), &t.url, &t.error) {
+                ("browser", Some(url), _) => format!("Open {url} to sign in."),
+                ("failed", _, Some(e)) => format!("Couldn't connect {}: {e}", t.provider),
+                ("done", _, _) => format!("Connected {}.", t.provider),
+                _ => String::new(),
+            };
+            if t.state != "browser" {
+                self.last_attempt = t.id;
             }
-            EventKind::TurnStarted {} => self.state = SessionState::Working,
+            if !text.is_empty() {
+                self.note(text, t.state == "failed");
+            }
+        }
+        if let Some(m) = self.menu.as_mut() {
+            match m.kind {
+                MenuKind::Models => {
+                    m.items = model_items(&a);
+                    m.selected = m.items.iter().position(|i| i.current).unwrap_or(0);
+                }
+                MenuKind::Logout => {
+                    m.items = a
+                        .connected
+                        .iter()
+                        .filter(|c| c.label != "from your config")
+                        .map(|c| Item {
+                            label: c.provider.clone(),
+                            detail: c.label.clone(),
+                            value: c.provider.clone(),
+                            current: false,
+                        })
+                        .collect();
+                }
+                _ => {}
+            }
+        }
+        self.accounts = Some(a);
+    }
+
+    fn event(&mut self, kind: EventKind) {
+        match kind {
+            EventKind::SessionOpened { model, cwd, .. } => {
+                if !model.is_empty() {
+                    self.model = model;
+                }
+                if self.entries.is_empty() || self.switching {
+                    self.entries.push(Entry::Welcome { cwd });
+                }
+            }
+            EventKind::TurnStarted {} => {
+                self.state = SessionState::Working;
+                self.working_since = Some(Instant::now());
+                self.turn_tokens = 0;
+            }
             EventKind::Goal { .. } => {}
-            EventKind::TurnEnded {
-                reason,
-                ms,
-                steps,
-                tokens_in,
-                tokens_out,
-                cached,
-            } => {
+            EventKind::TurnEnded { ms, .. } => {
                 self.state = SessionState::Idle;
+                self.working_since = None;
+                self.turns += 1;
+                self.turn_ms += ms;
                 self.finish_stream(None);
-                self.entries.push(Entry::Stats {
-                    reason,
-                    ms,
-                    steps,
-                    tokens_in,
-                    tokens_out,
-                    cached,
-                    at,
-                });
+                // A tool the turn ended without hearing back from is over.
+                for e in &mut self.entries {
+                    if let Entry::Tool {
+                        outcome: o @ None, ..
+                    } = e
+                    {
+                        *o = Some(ToolOutcome {
+                            ok: false,
+                            ms: 0,
+                            preview: "Interrupted".into(),
+                        });
+                    }
+                }
             }
             EventKind::ModelCalled {
                 model,
@@ -256,6 +575,7 @@ impl App {
                 self.tokens_in += tokens_in;
                 self.tokens_out += tokens_out;
                 self.cached += cached;
+                self.turn_tokens += tokens_out;
             }
             EventKind::TextDelta { text } => match self.streaming() {
                 Some(i) => {
@@ -272,8 +592,8 @@ impl App {
                 self.finish_stream(Some(text))
             }
             EventKind::Message { text, from, .. } => {
-                // A `say` or steer can show up as an inbox message and again
-                // as the user message it became; one line is enough.
+                // A `say` or steer shows up as an inbox message and again as
+                // the user message it became; one line is enough.
                 let echoed = self
                     .entries
                     .iter()
@@ -283,12 +603,11 @@ impl App {
                         matches!(e, Entry::Inbox { text: t, .. } | Entry::User { text: t, .. } if *t == text)
                     });
                 if !echoed {
-                    let from = from.filter(|f| f != "user");
+                    let from = from.filter(|f| f != "user" && !f.starts_with("client:"));
                     self.entries.push(Entry::User {
                         from,
                         text,
                         tag: None,
-                        at,
                     });
                 }
             }
@@ -334,34 +653,16 @@ impl App {
                     }),
                 }
             }
-            EventKind::ToolSearched {
-                looking_for,
-                found,
-                searcher,
-                ..
-            } => {
-                let found = if found.is_empty() {
-                    "nothing".into()
-                } else {
-                    found.join(", ")
-                };
-                self.note(
-                    format!("search ({searcher}) {looking_for:?}: {found}"),
-                    false,
-                );
-            }
-            EventKind::ToolsChanged {
-                name,
-                version,
-                change,
-            } => self.note(format!("tool {name}@{version} {change}"), false),
-            // The node files everything a person types as an inbox message
-            // from "user"; it reads as their side of the conversation.
-            EventKind::InboxReceived { from, text, urgent } if from == "user" => {
+            EventKind::ToolSearched { .. } | EventKind::ToolsChanged { .. } => {}
+            // The node files what a person types as an inbox message from
+            // "user" or a client; it reads as their side of the conversation.
+            EventKind::InboxReceived { from, text, urgent }
+                if from == "user" || from.starts_with("client:") =>
+            {
                 let tag = if urgent {
                     Some("urgent".into())
                 } else if self.state == SessionState::Working {
-                    Some("steer".into())
+                    Some("queued".into())
                 } else {
                     None
                 };
@@ -369,50 +670,52 @@ impl App {
                     from: None,
                     text,
                     tag,
-                    at,
                 });
             }
             EventKind::InboxReceived { from, text, urgent } => {
                 self.entries.push(Entry::Inbox { from, text, urgent })
             }
-            EventKind::JobStarted { job, tool } => {
-                self.note(format!("job {job} started ({tool})"), false)
-            }
-            EventKind::JobFinished { job, ok } => self.note(
-                format!("job {job} {}", if ok { "finished" } else { "failed" }),
-                !ok,
-            ),
-            EventKind::AgentSpawned { name, session } => {
-                self.note(format!("agent {name} spawned as session {session}"), false)
+            EventKind::JobStarted { .. } | EventKind::JobFinished { .. } => {}
+            EventKind::AgentSpawned { name, .. } => {
+                self.note(format!("Started agent {name}"), false)
             }
             EventKind::SessionClosed { reason } => {
-                self.note(format!("session closed: {reason}"), false)
+                self.note(format!("Session closed: {reason}"), false)
             }
-            EventKind::VerifyRan {
-                why, exit, score, ..
-            } => self.note(
-                format!("verify ({why}): exit {exit:?}, score {score:.3}"),
-                false,
-            ),
-            EventKind::FilesRestored { files, score, .. } => self.note(
-                format!("restored {} at score {score:.3}", files.join(", ")),
-                false,
-            ),
+            EventKind::VerifyRan { .. } | EventKind::FilesRestored { .. } => {}
             EventKind::Error { message } => self.note(message, true),
-            EventKind::ScriptStep { what, text, .. } => {
-                self.note(format!("{what} · {text}"), false)
-            }
+            EventKind::ScriptStep { what, text, .. } if what == "status" => self.note(text, false),
+            EventKind::ScriptStep { .. } => {}
             EventKind::SecretAsked {
-                connection, name, ..
-            } => self.note(
-                format!("thumbs wants your {connection} {name}; answer in the Mac app"),
-                false,
-            ),
-            EventKind::SecretSettled { .. } => {}
+                ask,
+                connection,
+                name,
+                why,
+                ..
+            } => {
+                if self.live {
+                    self.secret = Some(Secret {
+                        ask: Some(ask),
+                        provider: connection.clone(),
+                        title: format!("Your {connection} {}", name.trim_start_matches("cred:")),
+                        why,
+                        value: String::new(),
+                    });
+                }
+            }
+            EventKind::SecretSettled { ask, .. } => {
+                if self
+                    .secret
+                    .as_ref()
+                    .is_some_and(|s| s.ask.as_deref() == Some(&ask))
+                {
+                    self.secret = None;
+                }
+            }
         }
     }
 
-    fn note(&mut self, text: String, error: bool) {
+    pub fn note(&mut self, text: String, error: bool) {
         self.entries.push(Entry::Note { text, error });
     }
 
@@ -448,137 +751,436 @@ impl App {
         }
     }
 
-    /// Forgets the transcript and points at another session, returning the
-    /// messages that move the subscription.
-    pub fn switch_to(&mut self, session: String) -> Vec<Action> {
-        let old = std::mem::replace(self, App::new(session.clone()));
-        self.conn = old.conn;
-        self.input = old.input;
-        self.expanded = old.expanded;
-        self.offset = old.offset;
-        vec![
-            Action::Send(ClientMsg::Detach {
-                session: old.session,
-            }),
-            Action::Send(ClientMsg::Attach { session, from: 0 }),
-        ]
+    /// Asks the node for a session: a new one in this directory, or `id`
+    /// picked up where it left off.  The network task attaches when the node
+    /// says it's open.
+    fn open(&mut self, id: Option<String>) -> Vec<Action> {
+        self.switching = true;
+        let cwd = id
+            .is_none()
+            .then(|| self.cwd.clone())
+            .filter(|c| !c.is_empty());
+        vec![Action::Send(ClientMsg::Open {
+            session: id,
+            cwd,
+            config: self.config.clone(),
+            env: self.env.clone(),
+        })]
     }
 
     pub fn key(&mut self, key: KeyEvent) -> Vec<Action> {
         let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
-        if ctrl && matches!(key.code, KeyCode::Char('c') | KeyCode::Char('q')) {
-            return vec![Action::Quit];
+        let alt = key.modifiers.contains(KeyModifiers::ALT);
+        let shift = key.modifiers.contains(KeyModifiers::SHIFT);
+        if ctrl && key.code == KeyCode::Char('c') {
+            return self.ctrl_c();
         }
-        if self.picker.is_some() {
-            return self.picker_key(key);
+        self.quit_armed = None;
+        if self.secret.is_some() {
+            return self.secret_key(key);
         }
+        if self.menu.is_some() {
+            return self.menu_key(key);
+        }
+        let matches = self.slash_matches();
         match key.code {
-            KeyCode::Char('u') if ctrl => self.submit(true),
-            KeyCode::Char('s') if ctrl => {
-                self.picker = Some(Picker::default());
-                vec![Action::Send(ClientMsg::Sessions)]
-            }
+            KeyCode::Char('d') if ctrl && self.input.text.is_empty() => vec![Action::Quit],
             KeyCode::Char('o') if ctrl => {
                 self.expanded = !self.expanded;
                 vec![]
             }
-            KeyCode::Char(c) if !ctrl => {
-                self.input.push(c);
+            KeyCode::Char('j') if ctrl => {
+                self.input.insert("\n");
                 vec![]
             }
-            KeyCode::Backspace => {
-                self.input.pop();
+            KeyCode::Enter if shift || alt => {
+                self.input.insert("\n");
                 vec![]
             }
-            KeyCode::Enter => self.submit(false),
-            KeyCode::Esc => vec![Action::Send(ClientMsg::Cancel {
-                session: self.session.clone(),
-            })],
-            KeyCode::PageUp => {
-                self.scroll = self.scroll.saturating_add(10);
+            KeyCode::Enter if self.input.text[..self.input.cursor].ends_with('\\') => {
+                let at = self.input.cursor - 1;
+                self.input.text.replace_range(at..self.input.cursor, "\n");
                 vec![]
             }
-            KeyCode::PageDown => {
-                self.scroll = self.scroll.saturating_sub(10);
+            KeyCode::Tab if !matches.is_empty() => {
+                let (name, _) = matches[self.slash.min(matches.len() - 1)];
+                self.input.set(name.to_string());
                 vec![]
             }
-            KeyCode::End => {
-                self.scroll = 0;
+            KeyCode::Enter if !matches.is_empty() => {
+                let (name, _) = matches[self.slash.min(matches.len() - 1)];
+                self.input.take();
+                self.slash = 0;
+                self.command(name)
+            }
+            KeyCode::Up if !matches.is_empty() => {
+                self.slash = self.slash.saturating_sub(1);
                 vec![]
             }
-            _ => vec![],
-        }
-    }
-
-    fn picker_key(&mut self, key: KeyEvent) -> Vec<Action> {
-        let Some(p) = &mut self.picker else {
-            return vec![];
-        };
-        match key.code {
-            KeyCode::Esc => self.picker = None,
-            KeyCode::Up => p.selected = p.selected.saturating_sub(1),
-            KeyCode::Down if p.selected + 1 < p.sessions.len() => p.selected += 1,
-            KeyCode::Enter => {
-                let chosen = p.sessions.get(p.selected).map(|s| s.id.clone());
-                self.picker = None;
-                if let Some(id) = chosen.filter(|id| *id != self.session) {
-                    return self.switch_to(id);
+            KeyCode::Down if !matches.is_empty() => {
+                self.slash = (self.slash + 1).min(matches.len() - 1);
+                vec![]
+            }
+            KeyCode::Up if !self.input.text[..self.input.cursor].contains('\n') => {
+                self.walk_history(true);
+                vec![]
+            }
+            KeyCode::Down if !self.input.text[self.input.cursor..].contains('\n') => {
+                self.walk_history(false);
+                vec![]
+            }
+            KeyCode::Enter => self.submit(),
+            KeyCode::Esc if self.state == SessionState::Working => {
+                vec![Action::Send(ClientMsg::Cancel {
+                    session: self.session.clone(),
+                })]
+            }
+            KeyCode::Esc => {
+                self.input.take();
+                vec![]
+            }
+            code => {
+                if self.input.edit(code, ctrl, alt) {
+                    self.slash = 0;
+                    self.history_at = None;
                 }
+                vec![]
             }
-            _ => {}
         }
-        vec![]
     }
 
-    /// Enter says when idle and steers when working, so typing never has to
-    /// wait for the agent.
-    fn submit(&mut self, urgent: bool) -> Vec<Action> {
-        let text = self.input.trim().to_string();
+    /// Clears the prompt, or exits on a second press, as Claude Code does.
+    fn ctrl_c(&mut self) -> Vec<Action> {
+        if self.secret.take().is_some() || self.menu.take().is_some() {
+            return vec![];
+        }
+        if !self.input.text.is_empty() {
+            self.input.take();
+            return vec![];
+        }
+        match self.quit_armed {
+            Some(at) if at.elapsed() < QUIT_WINDOW => vec![Action::Quit],
+            _ => {
+                self.quit_armed = Some(Instant::now());
+                vec![]
+            }
+        }
+    }
+
+    fn walk_history(&mut self, back: bool) {
+        if self.history.is_empty() {
+            return;
+        }
+        let at = match (self.history_at, back) {
+            (None, true) => self.history.len() - 1,
+            (None, false) => return,
+            (Some(i), true) => i.saturating_sub(1),
+            (Some(i), false) if i + 1 < self.history.len() => i + 1,
+            (Some(_), false) => {
+                self.history_at = None;
+                self.input.take();
+                return;
+            }
+        };
+        self.history_at = Some(at);
+        self.input.set(self.history[at].clone());
+    }
+
+    /// Enter says when idle and queues when working, so typing never has
+    /// to wait for the agent.  A slash command runs here.
+    fn submit(&mut self) -> Vec<Action> {
+        let text = self.input.text.trim().to_string();
         if text.is_empty() {
             return vec![];
         }
-        self.input.clear();
-        self.scroll = 0;
+        self.input.take();
+        self.history_at = None;
+        if self.history.last() != Some(&text) {
+            self.history.push(text.clone());
+        }
+        if text.starts_with('/') && !text.contains(char::is_whitespace) {
+            return self.command(&text);
+        }
+        if self.session.is_empty() || !self.live {
+            self.pending = Some(text);
+            return vec![];
+        }
         let session = self.session.clone();
-        let msg = if urgent || self.state == SessionState::Working {
+        let msg = if self.state == SessionState::Working {
             ClientMsg::Steer {
                 session,
                 text,
-                urgent,
+                urgent: false,
             }
         } else {
             ClientMsg::Say { session, text }
         };
         vec![Action::Send(msg)]
     }
+
+    pub fn command(&mut self, name: &str) -> Vec<Action> {
+        let menu = |kind, title: &str| Menu {
+            kind,
+            title: title.into(),
+            items: vec![],
+            selected: 0,
+            filter: String::new(),
+        };
+        match name {
+            "/exit" | "/quit" => vec![Action::Quit],
+            "/clear" | "/new" | "/reset" => self.open(None),
+            "/help" => {
+                let mut lines = vec![
+                    "thumbs: an agent that makes its own tools.".to_string(),
+                    String::new(),
+                    "Enter sends, and queues while the agent works.  Esc interrupts.".into(),
+                    "Shift+Enter, Ctrl+J or \\ then Enter for a new line.".into(),
+                    "Up and Down walk history.  Ctrl+O shows tool output in full.".into(),
+                    "Ctrl+C clears the prompt, and twice exits.  Ctrl+D exits too.".into(),
+                    String::new(),
+                ];
+                lines.extend(COMMANDS.iter().map(|(n, d)| format!("{n:<10} {d}")));
+                self.entries.push(Entry::Info { lines });
+                vec![]
+            }
+            "/status" => {
+                let mut lines = vec![
+                    format!("Session  {}", self.session),
+                    format!("cwd      {}", self.cwd),
+                    format!("Model    {}", self.model),
+                ];
+                if let Some(a) = &self.accounts
+                    && !a.active.is_empty()
+                {
+                    lines.push(format!("Provider {}", a.active));
+                }
+                lines.push(format!(
+                    "Node     {}",
+                    match &self.conn {
+                        Conn::Connected => "connected".to_string(),
+                        Conn::Connecting => "connecting".into(),
+                        Conn::Disconnected(why) => format!("disconnected: {why}"),
+                    }
+                ));
+                self.entries.push(Entry::Info { lines });
+                vec![Action::Send(ClientMsg::Account(AccountAsk::Status))]
+            }
+            "/cost" => {
+                let lines = vec![
+                    format!(
+                        "Tokens   {} in ({}% from cache), {} out",
+                        compact(self.tokens_in),
+                        self.cached_pct(),
+                        compact(self.tokens_out)
+                    ),
+                    format!("Turns    {}, {} working", self.turns, seconds(self.turn_ms)),
+                ];
+                self.entries.push(Entry::Info { lines });
+                vec![]
+            }
+            "/mcp" => {
+                self.want_mcp = true;
+                vec![Action::Send(ClientMsg::Tools)]
+            }
+            "/resume" => {
+                self.menu = Some(menu(MenuKind::Sessions, "Resume a session"));
+                vec![Action::Send(ClientMsg::Sessions)]
+            }
+            "/model" => {
+                let mut m = menu(MenuKind::Models, "Pick a model");
+                if let Some(a) = &self.accounts {
+                    m.items = model_items(a);
+                    m.selected = m.items.iter().position(|i| i.current).unwrap_or(0);
+                }
+                self.menu = Some(m);
+                vec![Action::Send(ClientMsg::Account(AccountAsk::Status))]
+            }
+            "/login" => {
+                let item = |label: &str, value: &str| Item {
+                    label: label.into(),
+                    detail: String::new(),
+                    value: value.into(),
+                    current: false,
+                };
+                let mut m = menu(MenuKind::Login, "Connect a model");
+                m.items = vec![
+                    item("Anthropic API key", "anthropic"),
+                    item("OpenAI API key", "openai"),
+                    item("ChatGPT plan, in your browser", "chatgpt"),
+                ];
+                self.menu = Some(m);
+                vec![]
+            }
+            "/logout" => {
+                self.menu = Some(menu(MenuKind::Logout, "Remove an account"));
+                vec![Action::Send(ClientMsg::Account(AccountAsk::Status))]
+            }
+            other => {
+                self.note(format!("Unknown command {other}.  /help lists them."), true);
+                vec![]
+            }
+        }
+    }
+
+    fn menu_key(&mut self, key: KeyEvent) -> Vec<Action> {
+        let Some(m) = &mut self.menu else {
+            return vec![];
+        };
+        let shown = m.shown().len();
+        match key.code {
+            KeyCode::Esc => self.menu = None,
+            KeyCode::Up => m.selected = m.selected.saturating_sub(1),
+            KeyCode::Down if m.selected + 1 < shown => m.selected += 1,
+            KeyCode::Backspace => {
+                m.filter.pop();
+                m.selected = 0;
+            }
+            KeyCode::Char(c) if !key.modifiers.contains(KeyModifiers::CONTROL) => {
+                m.filter.push(c);
+                m.selected = 0;
+            }
+            KeyCode::Enter => {
+                let Some(item) = m.shown().get(m.selected).map(|i| (*i).clone()) else {
+                    self.menu = None;
+                    return vec![];
+                };
+                let kind = m.kind.clone();
+                self.menu = None;
+                return self.choose(kind, item);
+            }
+            _ => {}
+        }
+        vec![]
+    }
+
+    fn choose(&mut self, kind: MenuKind, item: Item) -> Vec<Action> {
+        match kind {
+            MenuKind::Sessions if item.value == self.session => vec![],
+            MenuKind::Sessions => self.open(Some(item.value)),
+            MenuKind::Models => {
+                let (provider, model) = item.value.split_once('/').unwrap_or(("", &item.value));
+                self.note(format!("Set model to {}", item.label), false);
+                vec![Action::Send(ClientMsg::Account(AccountAsk::Use {
+                    provider: provider.into(),
+                    model: model.into(),
+                }))]
+            }
+            MenuKind::Login if item.value == "chatgpt" => {
+                vec![Action::Send(ClientMsg::Account(AccountAsk::SignIn))]
+            }
+            MenuKind::Login => {
+                self.secret = Some(Secret {
+                    ask: None,
+                    provider: item.value.clone(),
+                    title: item.label,
+                    why: "It's checked with a real request and kept in your vault.".into(),
+                    value: String::new(),
+                });
+                vec![]
+            }
+            MenuKind::Logout => {
+                self.note(format!("Removed {}", item.label), false);
+                vec![Action::Send(ClientMsg::Account(AccountAsk::Remove {
+                    provider: item.value,
+                }))]
+            }
+        }
+    }
+
+    fn secret_key(&mut self, key: KeyEvent) -> Vec<Action> {
+        let Some(s) = &mut self.secret else {
+            return vec![];
+        };
+        match key.code {
+            KeyCode::Esc => {
+                let s = self.secret.take();
+                if let Some(ask) = s.and_then(|s| s.ask) {
+                    return vec![Action::Send(ClientMsg::Secret { ask, value: None })];
+                }
+            }
+            KeyCode::Enter if !s.value.is_empty() => {
+                let s = self.secret.take().unwrap_or_else(|| unreachable!());
+                let value = Hidden(s.value);
+                return vec![Action::Send(match s.ask {
+                    Some(ask) => ClientMsg::Secret {
+                        ask,
+                        value: Some(value),
+                    },
+                    None => ClientMsg::Account(AccountAsk::Key {
+                        provider: s.provider,
+                        key: value,
+                    }),
+                })];
+            }
+            KeyCode::Backspace => {
+                s.value.pop();
+            }
+            KeyCode::Char(c) => s.value.push(c),
+            _ => {}
+        }
+        vec![]
+    }
+
+    /// Pasted text goes where typing would.
+    pub fn paste(&mut self, text: &str) {
+        let text = text.replace("\r\n", "\n").replace('\r', "\n");
+        match &mut self.secret {
+            Some(s) => s.value.push_str(text.trim()),
+            None => self.input.insert(&text),
+        }
+    }
 }
 
-/// Which endpoint a session talks to, from its `session.opened` config:
-/// the profile when the node names one, the client kind and the host.
-pub fn endpoint(config: &serde_json::Value) -> String {
-    let model = &config["model"];
-    let host = model["base_url"]
-        .as_str()
-        .map(|u| {
-            let u = u.split_once("://").map_or(u, |(_, rest)| rest);
-            u.split('/').next().unwrap_or(u).to_string()
+fn session_items(sessions: &[SessionInfo], current: &str) -> Vec<Item> {
+    let mut sorted: Vec<&SessionInfo> = sessions.iter().filter(|s| s.parent.is_none()).collect();
+    sorted.sort_by(|a, b| b.created_at.cmp(&a.created_at));
+    sorted
+        .into_iter()
+        .map(|s| Item {
+            label: s
+                .work
+                .asked
+                .as_deref()
+                .map(|a| one_line(a, 60))
+                .or_else(|| s.name.clone())
+                .unwrap_or_else(|| s.id.clone()),
+            detail: format!(
+                "{} · {} · {}",
+                s.id,
+                s.cwd,
+                s.created_at.get(..16).unwrap_or("")
+            ),
+            value: s.id.clone(),
+            current: s.id == current,
         })
-        .unwrap_or_default();
-    [
-        config["profile"].as_str().map(|p| format!("profile {p}")),
-        model["kind"].as_str().map(String::from),
-        Some(host).filter(|h| !h.is_empty()),
-    ]
-    .into_iter()
-    .flatten()
-    .collect::<Vec<_>>()
-    .join(" · ")
+        .collect()
+}
+
+fn model_items(a: &Accounts) -> Vec<Item> {
+    a.connected
+        .iter()
+        .flat_map(|c| {
+            c.models.iter().map(move |m| Item {
+                label: m.name.clone(),
+                detail: format!("{} · {}", c.provider, m.id),
+                value: format!("{}/{}", c.provider, m.id),
+                current: c.provider == a.active && c.model == m.id,
+            })
+        })
+        .collect()
 }
 
 /// The interesting part of a tool's arguments, such as the command for bash
 /// or the path for read, on one line.
 pub fn args_summary(args: &str) -> String {
     let value: Option<serde_json::Value> = serde_json::from_str(args).ok();
+    if value
+        .as_ref()
+        .and_then(|v| v.as_object())
+        .is_some_and(|o| o.is_empty())
+    {
+        return String::new();
+    }
     let picked = value.as_ref().and_then(|v| v.as_object()).and_then(|o| {
         [
             "command",
@@ -594,7 +1196,7 @@ pub fn args_summary(args: &str) -> String {
         .find_map(|k| o.get(*k).and_then(|v| v.as_str()))
         .or_else(|| o.values().find_map(|v| v.as_str()))
     });
-    one_line(picked.unwrap_or(args), 120)
+    one_line(picked.unwrap_or(args), 100)
 }
 
 pub fn one_line(s: &str, max: usize) -> String {
@@ -607,7 +1209,7 @@ pub fn one_line(s: &str, max: usize) -> String {
     cut
 }
 
-/// `12345` as `12.3k`, so the status bar stays narrow.
+/// `12345` as `12.3k`, so the status line stays narrow.
 pub fn compact(n: u64) -> String {
     match n {
         0..1_000 => n.to_string(),
@@ -619,8 +1221,10 @@ pub fn compact(n: u64) -> String {
 pub fn seconds(ms: u64) -> String {
     if ms < 1000 {
         format!("{ms}ms")
-    } else {
+    } else if ms < 60_000 {
         format!("{:.1}s", ms as f64 / 1000.0)
+    } else {
+        format!("{}m {}s", ms / 60_000, ms % 60_000 / 1000)
     }
 }
 
@@ -629,6 +1233,7 @@ pub fn transcript_text(app: &App) -> String {
     let mut out = String::new();
     for e in &app.entries {
         let block = match e {
+            Entry::Welcome { .. } => continue,
             Entry::User {
                 from, text, tag, ..
             } => {
@@ -639,23 +1244,20 @@ pub fn transcript_text(app: &App) -> String {
                     .collect::<String>();
                 format!("> {who}{text}")
             }
-            Entry::Assistant { text, .. } => text.trim_end().to_string(),
+            Entry::Assistant { text, .. } => format!("⏺ {}", text.trim_end()),
             Entry::Tool {
                 tool,
                 args,
                 outcome,
                 ..
             } => {
-                let mut line = format!("▸ {tool}  {}", args_summary(args));
+                let mut line = format!("⏺ {tool}({})", args_summary(args));
                 if let Some(o) = outcome {
-                    line.push_str(&format!(
-                        "  {} {}",
-                        if o.ok { "ok" } else { "err" },
-                        seconds(o.ms)
-                    ));
-                    if app.expanded && !o.preview.is_empty() {
-                        for l in o.preview.lines() {
-                            line.push_str(&format!("\n    {l}"));
+                    let first = o.preview.lines().next().unwrap_or("");
+                    line.push_str(&format!("\n  ⎿  {}", if o.ok { first } else { "Error" }));
+                    if app.expanded {
+                        for l in o.preview.lines().skip(1) {
+                            line.push_str(&format!("\n     {l}"));
                         }
                     }
                 }
@@ -665,7 +1267,7 @@ pub fn transcript_text(app: &App) -> String {
                 format!("✉ {from}{}: {text}", if *urgent { " (urgent)" } else { "" })
             }
             Entry::Ask { text } => format!("? {text}"),
-            Entry::Stats { .. } => stats_line(e),
+            Entry::Info { lines } => lines.join("\n"),
             Entry::Note { text, error } => format!("{}{text}", if *error { "! " } else { "· " }),
         };
         out.push_str(&block);
@@ -674,407 +1276,5 @@ pub fn transcript_text(app: &App) -> String {
     out
 }
 
-pub fn stats_line(e: &Entry) -> String {
-    let Entry::Stats {
-        reason,
-        ms,
-        steps,
-        tokens_in,
-        tokens_out,
-        cached,
-        at,
-    } = e
-    else {
-        return String::new();
-    };
-    let pct = (cached * 100).checked_div(*tokens_in).unwrap_or(0);
-    let at = at.as_deref().map(|t| format!(" · {t}")).unwrap_or_default();
-    format!(
-        "── {reason} · {steps} step{} · {} · {} in / {} out · {pct}% cached{at} ──",
-        if *steps == 1 { "" } else { "s" },
-        seconds(*ms),
-        compact(*tokens_in),
-        compact(*tokens_out),
-    )
-}
-
 #[cfg(test)]
-pub(crate) mod tests {
-    use super::*;
-    use thumbs_proto::Event;
-
-    pub(crate) fn ev(seq: Seq, kind: EventKind) -> ServerMsg {
-        ServerMsg::Event(Event {
-            seq,
-            parent: seq.checked_sub(1),
-            session: "main".into(),
-            at: "2026-12-04T19:30:01.120Z".into(),
-            kind,
-        })
-    }
-
-    pub(crate) fn info(id: &str, state: SessionState) -> SessionInfo {
-        SessionInfo {
-            id: id.into(),
-            cwd: "/tmp".into(),
-            model: "gemma-4-e4b".into(),
-            state,
-            parent: None,
-            name: None,
-            created_at: "2026-12-04T19:00:00Z".into(),
-            last_seq: 0,
-            work: Default::default(),
-        }
-    }
-
-    /// A short turn: the user asks, the agent streams, runs bash, answers.
-    pub(crate) fn canned() -> Vec<ServerMsg> {
-        vec![
-            ServerMsg::Welcome {
-                node: "n".into(),
-                version: "0.1.0".into(),
-                sessions: vec![info("main", SessionState::Idle)],
-            },
-            ev(
-                1,
-                EventKind::InboxReceived {
-                    from: "client:web".into(),
-                    text: "run the tests".into(),
-                    urgent: false,
-                },
-            ),
-            ev(
-                2,
-                EventKind::Message {
-                    role: "user".into(),
-                    text: "run the tests".into(),
-                    from: Some("client:web".into()),
-                },
-            ),
-            ev(3, EventKind::TurnStarted {}),
-            ev(
-                0,
-                EventKind::TextDelta {
-                    text: "Running ".into(),
-                },
-            ),
-            ev(
-                0,
-                EventKind::TextDelta {
-                    text: "them.".into(),
-                },
-            ),
-            ev(
-                4,
-                EventKind::ModelCalled {
-                    model: "gemma-4-e4b".into(),
-                    req: "blob:a".into(),
-                    resp: "blob:b".into(),
-                    tokens_in: 1000,
-                    tokens_out: 50,
-                    cached: 800,
-                    ms: 900,
-                    ttft_ms: 100,
-                    finish: "tool_calls".into(),
-                },
-            ),
-            ev(
-                5,
-                EventKind::Message {
-                    role: "assistant".into(),
-                    text: "Running them now.".into(),
-                    from: None,
-                },
-            ),
-            ev(
-                6,
-                EventKind::ToolCalled {
-                    call_id: "c1".into(),
-                    tool: "bash".into(),
-                    version: 1,
-                    args: r#"{"command":"cargo test"}"#.into(),
-                    input: "blob:c".into(),
-                },
-            ),
-            ev(
-                7,
-                EventKind::ToolReturned {
-                    call_id: "c1".into(),
-                    tool: "bash".into(),
-                    ok: true,
-                    ms: 1234,
-                    preview: "test result: ok. 3 passed".into(),
-                    output: "blob:d".into(),
-                    bytes: 30,
-                    effect: String::new(),
-                },
-            ),
-            ev(
-                8,
-                EventKind::InboxReceived {
-                    from: "agent:helper".into(),
-                    text: "done on my side".into(),
-                    urgent: false,
-                },
-            ),
-            ev(
-                9,
-                EventKind::TurnEnded {
-                    reason: "done".into(),
-                    ms: 4200,
-                    steps: 2,
-                    tokens_in: 1000,
-                    tokens_out: 50,
-                    cached: 800,
-                },
-            ),
-            ServerMsg::Live {
-                session: "main".into(),
-                seq: 9,
-                open: Vec::new(),
-            },
-        ]
-    }
-
-    fn key(code: KeyCode) -> KeyEvent {
-        KeyEvent::new(code, KeyModifiers::NONE)
-    }
-
-    fn ctrl(c: char) -> KeyEvent {
-        KeyEvent::new(KeyCode::Char(c), KeyModifiers::CONTROL)
-    }
-
-    fn type_text(app: &mut App, s: &str) {
-        for c in s.chars() {
-            app.key(key(KeyCode::Char(c)));
-        }
-    }
-
-    #[test]
-    fn canned_turn_builds_the_transcript() {
-        let mut app = App::new("main");
-        for m in canned() {
-            app.apply(m);
-        }
-        assert!(app.live);
-        assert_eq!(app.model, "gemma-4-e4b");
-        assert_eq!(app.state, SessionState::Idle);
-        assert_eq!(
-            (app.tokens_in, app.tokens_out, app.cached_pct()),
-            (1000, 50, 80)
-        );
-        assert_eq!(app.entries.len(), 5, "{:#?}", app.entries);
-        assert!(matches!(&app.entries[0], Entry::Inbox { from, .. } if from == "client:web"));
-        assert_eq!(
-            app.entries[1],
-            Entry::Assistant {
-                text: "Running them now.".into(),
-                streaming: false
-            }
-        );
-        match &app.entries[2] {
-            Entry::Tool {
-                tool,
-                args,
-                outcome: Some(o),
-                ..
-            } => {
-                assert_eq!(tool, "bash");
-                assert_eq!(args_summary(args), "cargo test");
-                assert!(o.ok);
-                assert_eq!(o.ms, 1234);
-            }
-            other => panic!("expected a finished tool call, got {other:?}"),
-        }
-        assert!(matches!(&app.entries[3], Entry::Inbox { from, .. } if from == "agent:helper"));
-        assert!(
-            stats_line(&app.entries[4]).contains("2 steps · 4.2s · 1.0k in / 50 out · 80% cached")
-        );
-    }
-
-    #[test]
-    fn deltas_stream_into_one_entry_while_working() {
-        let mut app = App::new("main");
-        app.apply(ev(1, EventKind::TurnStarted {}));
-        app.apply(ev(1, EventKind::TextDelta { text: "Hel".into() }));
-        app.apply(ev(1, EventKind::TextDelta { text: "lo".into() }));
-        assert_eq!(app.state, SessionState::Working);
-        assert_eq!(
-            app.entries,
-            vec![Entry::Assistant {
-                text: "Hello".into(),
-                streaming: true
-            }]
-        );
-    }
-
-    #[test]
-    fn replayed_events_are_not_applied_twice() {
-        let mut app = App::new("main");
-        // Deltas are never traced, so a second replay carries none.
-        let replay = canned().into_iter().filter(
-            |m| !matches!(m, ServerMsg::Event(e) if matches!(e.kind, EventKind::TextDelta { .. })),
-        );
-        for m in canned().into_iter().chain(replay) {
-            app.apply(m);
-        }
-        assert_eq!(app.entries.len(), 5);
-        assert_eq!(app.tokens_in, 1000);
-    }
-
-    #[test]
-    fn other_sessions_are_ignored() {
-        let mut app = App::new("other");
-        for m in canned() {
-            app.apply(m);
-        }
-        assert!(app.entries.is_empty());
-        assert!(!app.live);
-    }
-
-    #[test]
-    fn enter_says_when_idle_and_steers_when_working() {
-        let mut app = App::new("main");
-        type_text(&mut app, "hi");
-        assert_eq!(
-            app.key(key(KeyCode::Enter)),
-            vec![Action::Send(ClientMsg::Say {
-                session: "main".into(),
-                text: "hi".into()
-            })]
-        );
-        assert!(app.input.is_empty());
-        app.apply(ev(1, EventKind::TurnStarted {}));
-        type_text(&mut app, "also this");
-        assert_eq!(
-            app.key(key(KeyCode::Enter)),
-            vec![Action::Send(ClientMsg::Steer {
-                session: "main".into(),
-                text: "also this".into(),
-                urgent: false
-            })]
-        );
-        type_text(&mut app, "stop");
-        assert_eq!(
-            app.key(ctrl('u')),
-            vec![Action::Send(ClientMsg::Steer {
-                session: "main".into(),
-                text: "stop".into(),
-                urgent: true
-            })]
-        );
-        assert_eq!(
-            app.key(key(KeyCode::Esc)),
-            vec![Action::Send(ClientMsg::Cancel {
-                session: "main".into()
-            })]
-        );
-        assert_eq!(app.key(ctrl('q')), vec![Action::Quit]);
-        assert!(
-            app.key(key(KeyCode::Enter)).is_empty(),
-            "empty input sends nothing"
-        );
-    }
-
-    #[test]
-    fn picker_switches_sessions() {
-        let mut app = App::new("main");
-        for m in canned() {
-            app.apply(m);
-        }
-        assert_eq!(app.key(ctrl('s')), vec![Action::Send(ClientMsg::Sessions)]);
-        app.apply(ServerMsg::Sessions {
-            sessions: vec![
-                info("main", SessionState::Idle),
-                info("helper", SessionState::Working),
-            ],
-        });
-        assert_eq!(app.picker.as_ref().unwrap().selected, 0);
-        app.key(key(KeyCode::Down));
-        let actions = app.key(key(KeyCode::Enter));
-        assert_eq!(
-            actions,
-            vec![
-                Action::Send(ClientMsg::Detach {
-                    session: "main".into()
-                }),
-                Action::Send(ClientMsg::Attach {
-                    session: "helper".into(),
-                    from: 0
-                }),
-            ]
-        );
-        assert_eq!(app.session, "helper");
-        assert!(app.entries.is_empty() && app.picker.is_none());
-    }
-
-    #[test]
-    fn print_text_lists_every_entry() {
-        let mut app = App::new("main");
-        for m in canned() {
-            app.apply(m);
-        }
-        let text = transcript_text(&app);
-        assert!(text.contains("✉ client:web: run the tests"));
-        assert!(text.contains("Running them now."));
-        assert!(text.contains("▸ bash  cargo test  ok 1.2s"));
-        assert!(text.contains("✉ agent:helper: done on my side"));
-        assert!(text.contains("── done · 2 steps"));
-    }
-
-    #[test]
-    fn what_the_user_types_is_theirs_and_steers_say_so() {
-        let mut app = App::new("main");
-        let said = |seq, urgent| {
-            ev(
-                seq,
-                EventKind::InboxReceived {
-                    from: "user".into(),
-                    text: format!("m{seq}"),
-                    urgent,
-                },
-            )
-        };
-        app.apply(said(1, false));
-        app.apply(ev(2, EventKind::TurnStarted {}));
-        app.apply(said(3, false));
-        app.apply(said(4, true));
-        let tags: Vec<_> = app
-            .entries
-            .iter()
-            .map(|e| match e {
-                Entry::User { from, tag, at, .. } => {
-                    assert!(from.is_none() && at.is_some());
-                    tag.clone()
-                }
-                other => panic!("expected the user's words, got {other:?}"),
-            })
-            .collect();
-        assert_eq!(tags, [None, Some("steer".into()), Some("urgent".into())]);
-        assert!(transcript_text(&app).contains("> [steer] m3"));
-    }
-
-    #[test]
-    fn the_status_names_the_endpoint() {
-        let config = serde_json::json!({"model": {"kind": "openai", "base_url": "http://127.0.0.1:8080/v1"}});
-        assert_eq!(endpoint(&config), "openai · 127.0.0.1:8080");
-        let config = serde_json::json!({"profile": "haiku", "model": {"kind": "anthropic"}});
-        assert_eq!(endpoint(&config), "profile haiku · anthropic");
-    }
-
-    #[test]
-    fn helpers_format_compactly() {
-        assert_eq!(compact(999), "999");
-        assert_eq!(compact(12_345), "12.3k");
-        assert_eq!(seconds(80), "80ms");
-        assert_eq!(
-            args_summary(r#"{"path":"src/lib.rs","limit":5}"#),
-            "src/lib.rs"
-        );
-        assert_eq!(
-            args_summary("{\"command\":\"echo a\\nb"),
-            "{\"command\":\"echo a\\nb"
-        );
-        assert_eq!(one_line("abcdef", 4), "abc…");
-    }
-}
+pub(crate) mod tests;

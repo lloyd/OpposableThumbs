@@ -1,7 +1,9 @@
 //! The WebSocket link to a node: one JSON message per text frame.  It says
-//! hello, attaches, and on reconnect attaches again from the last event it
-//! saw, so the transcript carries on where it left off.  When the node has
-//! fewer events than that (it restarted), it starts over from the top.
+//! hello, opens its session when it has an `open` (a new one, or one picked
+//! back up from its trace), attaches, and on reconnect attaches again from
+//! the last event it saw, so the transcript carries on where it left off.
+//! When the node has fewer events than that (it restarted), it starts over
+//! from the top.
 
 use crate::app::{CLIENT, NetEvent};
 use futures_util::{SinkExt, StreamExt};
@@ -21,6 +23,7 @@ const MAX_RETRY: Duration = Duration::from_secs(5);
 /// attach.  Without `reconnect` it gives up after the first connection ends.
 pub async fn run(
     url: String,
+    open: Option<ClientMsg>,
     session: String,
     reconnect: bool,
     mut out: UnboundedReceiver<ClientMsg>,
@@ -29,6 +32,7 @@ pub async fn run(
     let mut link = Link {
         session,
         last: None,
+        open,
     };
     let mut retry = FIRST_RETRY;
     loop {
@@ -99,6 +103,8 @@ struct Link {
     session: String,
     /// The newest traced event seen on `session`.
     last: Option<Seq>,
+    /// How the session is opened, before its id is known.
+    open: Option<ClientMsg>,
 }
 
 impl Link {
@@ -176,6 +182,40 @@ impl Link {
                 break;
             }
         }
+        if let Some(open) = self.reopen() {
+            if let Err(e) = sink.send(Message::Text(to_line(&open).into())).await {
+                return Some(e.to_string());
+            }
+            loop {
+                let msg = match stream.next().await {
+                    None | Some(Ok(Message::Close(_))) => return Some("closed by node".into()),
+                    Some(Err(e)) => return Some(e.to_string()),
+                    Some(Ok(Message::Text(t))) => match serde_json::from_str::<ServerMsg>(&t) {
+                        Ok(m) => m,
+                        Err(_) => continue,
+                    },
+                    Some(Ok(_)) => continue,
+                };
+                let opened = match &msg {
+                    ServerMsg::Opened { session } => Some(session.id.clone()),
+                    _ => None,
+                };
+                let refused = matches!(msg, ServerMsg::Error { .. });
+                if tx.send(NetEvent::Msg(msg)).is_err() {
+                    return None;
+                }
+                if let Some(id) = opened {
+                    if id != self.session {
+                        self.last = None;
+                    }
+                    self.session = id;
+                    break;
+                }
+                if refused {
+                    return Some("the node wouldn't open the session".into());
+                }
+            }
+        }
         let attach = ClientMsg::Attach {
             session: self.session.clone(),
             from: self.last.map_or(0, |s| s + 1),
@@ -183,6 +223,7 @@ impl Link {
         if let Err(e) = sink.send(Message::Text(to_line(&attach).into())).await {
             return Some(e.to_string());
         }
+        let mut opening = false;
         loop {
             tokio::select! {
                 msg = out.recv() => {
@@ -194,6 +235,7 @@ impl Link {
                         self.session = session.clone();
                         self.last = from.checked_sub(1);
                     }
+                    opening |= matches!(msg, ClientMsg::Open { .. });
                     if let Err(e) = sink.send(Message::Text(to_line(&msg).into())).await {
                         return Some(e.to_string());
                     }
@@ -212,11 +254,46 @@ impl Link {
                     {
                         self.last = Some(self.last.map_or(e.seq, |l| l.max(e.seq)));
                     }
+                    // The session the app asked for is open: move to it.
+                    if let ServerMsg::Opened { session } = &msg
+                        && std::mem::take(&mut opening)
+                    {
+                        let old = std::mem::replace(&mut self.session, session.id.clone());
+                        self.last = None;
+                        for m in [
+                            ClientMsg::Detach { session: old },
+                            ClientMsg::Attach { session: self.session.clone(), from: 0 },
+                        ] {
+                            if let Err(e) = sink.send(Message::Text(to_line(&m).into())).await {
+                                return Some(e.to_string());
+                            }
+                        }
+                    }
                     if tx.send(NetEvent::Msg(msg)).is_err() {
                         return None;
                     }
                 }
             }
         }
+    }
+}
+
+impl Link {
+    /// The `open` to send on this connection: the first one until the node
+    /// names the session, then that session by id, which the node returns
+    /// as it is or picks back up from its trace.
+    fn reopen(&self) -> Option<ClientMsg> {
+        let ClientMsg::Open { config, env, .. } = self.open.as_ref()? else {
+            return self.open.clone();
+        };
+        if self.session.is_empty() {
+            return self.open.clone();
+        }
+        Some(ClientMsg::Open {
+            session: Some(self.session.clone()),
+            cwd: None,
+            config: config.clone(),
+            env: env.clone(),
+        })
     }
 }

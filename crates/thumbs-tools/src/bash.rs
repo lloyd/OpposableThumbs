@@ -81,6 +81,7 @@ impl Bash {
             merge_stderr: true,
             timeout,
             env: vec![("THUMBS_SESSION", cx.session.clone())],
+            base: cx.host.session_env(&cx.session),
             output: self.output,
             pi: false,
         };
@@ -145,6 +146,7 @@ impl Bash {
             merge_stderr: true,
             timeout,
             env: vec![("THUMBS_SESSION", cx.session.clone())],
+            base: cx.host.session_env(&cx.session),
             output: self.output,
             pi: true,
         };

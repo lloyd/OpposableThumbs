@@ -1,10 +1,13 @@
-//! `thumbs`: the binary that wires the crates together.  `node` serves
-//! clients, `run` is one headless turn, `attach` is a line client,
-//! `trace`, `tools` and `mcp` look at what's there, and `replay` tries
-//! tool designs at recorded decision points.
+//! `thumbs`: the binary that wires the crates together.  Alone it's the
+//! terminal client, after `claude`, and `-p` or `exec` runs one job; both
+//! start the node when it isn't running.  `node` is the node, `run` is one
+//! headless turn on a node of its own, `attach` is a line client, `trace`,
+//! `tools` and `mcp` look at what's there, and `replay` tries tool designs at
+//! recorded decision points.
 
 mod accounts;
 mod attach;
+mod chat;
 mod config;
 mod icons;
 mod inspect;
@@ -25,17 +28,22 @@ use config::ConfigFlags;
 #[command(
     name = "thumbs",
     version,
-    about = "A tiny tool harness: a node, headless runs and traces"
+    about = "An agent that makes its own tools.  Run it alone for a session, or -p for one job"
 )]
 struct Cli {
     #[command(flatten)]
     config: ConfigFlags,
+    #[command(flatten)]
+    chat: chat::ChatArgs,
     #[command(subcommand)]
-    cmd: Cmd,
+    cmd: Option<Cmd>,
 }
 
 #[derive(Subcommand, Debug)]
 enum Cmd {
+    /// Runs one job and prints the answer, as `thumbs -p` does
+    #[command(visible_alias = "e")]
+    Exec(chat::ChatArgs),
     /// Runs a node for clients: HTTP (web UI and WebSocket) or --stdio
     Node(serve::NodeArgs),
     /// One headless turn: assistant text streams to stderr, the answer to stdout
@@ -62,24 +70,9 @@ enum Cmd {
 async fn main() -> ExitCode {
     let cli = Cli::parse();
     let r = match cli.cmd {
-        Cmd::Node(a) => serve::node(&cli.config, a)
-            .await
-            .map(|()| ExitCode::SUCCESS),
-        Cmd::Run(a) => run::run(&cli.config, a).await,
-        Cmd::Attach(a) => attach::attach(a).await.map(|()| ExitCode::SUCCESS),
-        Cmd::Tools(a) => inspect::tools(&cli.config, a)
-            .await
-            .map(|()| ExitCode::SUCCESS),
-        Cmd::Trace(c) => inspect::trace(&cli.config, c).map(|()| ExitCode::SUCCESS),
-        Cmd::Mcp(c) => inspect::mcp(&cli.config, c)
-            .await
-            .map(|()| ExitCode::SUCCESS),
-        Cmd::Replay(c) => replay::replay(&cli.config, c)
-            .await
-            .map(|()| ExitCode::SUCCESS),
-        Cmd::Search(a) => search::search(&cli.config, a)
-            .await
-            .map(|()| ExitCode::SUCCESS),
+        None => chat::chat(&cli.config, cli.chat).await,
+        Some(Cmd::Exec(a)) => chat::chat(&cli.config, chat::ChatArgs { print: true, ..a }).await,
+        Some(cmd) => run_cmd(&cli.config, cmd).await,
     };
     match r {
         Ok(code) => code,
@@ -87,5 +80,19 @@ async fn main() -> ExitCode {
             eprintln!("thumbs: {e:#}");
             ExitCode::FAILURE
         }
+    }
+}
+
+async fn run_cmd(config: &ConfigFlags, cmd: Cmd) -> anyhow::Result<ExitCode> {
+    match cmd {
+        Cmd::Exec(_) => unreachable!("exec runs as a session"),
+        Cmd::Node(a) => serve::node(config, a).await.map(|()| ExitCode::SUCCESS),
+        Cmd::Run(a) => run::run(config, a).await,
+        Cmd::Attach(a) => attach::attach(a).await.map(|()| ExitCode::SUCCESS),
+        Cmd::Tools(a) => inspect::tools(config, a).await.map(|()| ExitCode::SUCCESS),
+        Cmd::Trace(c) => inspect::trace(config, c).map(|()| ExitCode::SUCCESS),
+        Cmd::Mcp(c) => inspect::mcp(config, c).await.map(|()| ExitCode::SUCCESS),
+        Cmd::Replay(c) => replay::replay(config, c).await.map(|()| ExitCode::SUCCESS),
+        Cmd::Search(a) => search::search(config, a).await.map(|()| ExitCode::SUCCESS),
     }
 }

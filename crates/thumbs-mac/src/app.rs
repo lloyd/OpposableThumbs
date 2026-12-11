@@ -273,6 +273,7 @@ impl App {
             session: Some(id.clone()),
             cwd,
             config,
+            env: None,
         });
         self.chat.reset(&id);
         self.conn.switch(id.clone());

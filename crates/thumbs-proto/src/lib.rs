@@ -5,6 +5,8 @@
 //! Changes here are additive: a field gets `#[serde(default)]`, a variant is
 //! appended, nothing is renamed, so an older client keeps working.
 
+use std::collections::BTreeMap;
+
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
@@ -33,6 +35,10 @@ pub enum ClientMsg {
         /// A `SessionConfig` as JSON.  Fields left out take the node's defaults.
         #[serde(default)]
         config: Option<Value>,
+        /// The client's environment, which the session's commands run in
+        /// instead of the node's.  Never traced: it holds secrets.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        env: Option<BTreeMap<String, String>>,
     },
     /// Subscribes to a session, replaying its events from sequence `from`.
     Attach {

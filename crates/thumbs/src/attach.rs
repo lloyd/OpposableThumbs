@@ -45,6 +45,7 @@ pub async fn attach(a: AttachArgs) -> anyhow::Result<()> {
             session: Some(a.session.clone()),
             cwd: None,
             config: None,
+            env: None,
         });
     }
     hello.push(ClientMsg::Attach {

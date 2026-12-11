@@ -46,6 +46,10 @@ pub type PutHook = Arc<dyn Fn(ToolSpec, ToolSource) -> anyhow::Result<Arc<dyn To
 
 /// Answers a client's `account`, now or as things happen.  A hook, because
 /// keys and sign-ins are no business of core's.
+/// Sessions that ran before and aren't open, newest first, for a client
+/// picking one to resume.  `open` picks one back up from its trace.
+pub type HistoryHook = Arc<dyn Fn() -> Vec<SessionInfo> + Send + Sync>;
+
 pub type AccountHook = Arc<dyn Fn(AccountAsk, UnboundedSender<ServerMsg>) + Send + Sync>;
 
 /// Answers a client's `icon` with the host's icon.  A hook, because core
@@ -92,9 +96,12 @@ pub struct Node {
     blobs: Blobs,
     registry: Registry,
     sessions: Mutex<Vec<Arc<Session>>>,
+    /// Each session's client environment, from `open` (see `session_env`).
+    envs: Mutex<HashMap<SessionId, Arc<BTreeMap<String, String>>>>,
     searchers: RwLock<HashMap<String, Arc<dyn Searcher>>>,
     put_hook: RwLock<Option<PutHook>>,
     account_hook: RwLock<Option<AccountHook>>,
+    history_hook: RwLock<Option<HistoryHook>>,
     icon_hook: RwLock<Option<IconHook>>,
     next_conn: AtomicU64,
     next_id: AtomicU64,
@@ -135,9 +142,11 @@ impl Node {
             blobs,
             registry: Registry::default(),
             sessions: Mutex::new(Vec::new()),
+            envs: Mutex::new(HashMap::new()),
             searchers: RwLock::new(searchers),
             put_hook: RwLock::new(None),
             account_hook: RwLock::new(None),
+            history_hook: RwLock::new(None),
             icon_hook: RwLock::new(None),
             next_conn: AtomicU64::new(1),
             next_id: AtomicU64::new(1),
@@ -238,6 +247,10 @@ impl Node {
     }
 
     /// Lets clients connect model accounts.
+    pub fn set_history_hook(&self, hook: HistoryHook) {
+        *self.history_hook.write().unwrap() = Some(hook);
+    }
+
     pub fn set_account_hook(&self, hook: AccountHook) {
         *self.account_hook.write().unwrap() = Some(hook);
     }
@@ -629,16 +642,37 @@ impl Node {
                 session,
                 cwd,
                 config,
+                env,
             } => {
-                let s = self.open(
-                    session,
-                    cwd.map(PathBuf::from),
-                    config,
-                    None,
-                    None,
-                    true,
-                    None,
-                )?;
+                // A session that isn't open but has a trace picks up where
+                // it left off, so a node that exited loses nothing.
+                let traced = session.as_deref().filter(|id| {
+                    self.session(id).is_none()
+                        && check_id(id).is_ok()
+                        && self.opts.trace_dir.join(format!("{id}.jsonl")).exists()
+                });
+                let s = match traced {
+                    Some(id) => {
+                        let id = self.resume_session(id, cwd.map(PathBuf::from), config)?;
+                        self.session(&id)
+                            .ok_or_else(|| anyhow!("the resumed session closed"))?
+                    }
+                    None => self.open(
+                        session,
+                        cwd.map(PathBuf::from),
+                        config,
+                        None,
+                        None,
+                        true,
+                        None,
+                    )?,
+                };
+                if let Some(env) = env {
+                    self.envs
+                        .lock()
+                        .unwrap()
+                        .insert(s.id.clone(), Arc::new(env));
+                }
                 reply(ServerMsg::Opened { session: s.info() });
             }
             ClientMsg::Attach { session, from } => {
@@ -662,9 +696,16 @@ impl Node {
                 self.steer(&session, &text, "user", urgent)?;
             }
             ClientMsg::Cancel { session } => self.cancel(&session)?,
-            ClientMsg::Sessions => reply(ServerMsg::Sessions {
-                sessions: self.sessions(),
-            }),
+            ClientMsg::Sessions => {
+                let mut sessions = self.sessions();
+                let hook = self.history_hook.read().unwrap().clone();
+                for s in hook.map(|h| h()).unwrap_or_default() {
+                    if !sessions.iter().any(|o| o.id == s.id) {
+                        sessions.push(s);
+                    }
+                }
+                reply(ServerMsg::Sessions { sessions })
+            }
             ClientMsg::Tools => reply(ServerMsg::Tools {
                 tools: self.tools(),
             }),
@@ -1357,6 +1398,17 @@ impl Host for Node {
 
     async fn put_tool(&self, spec: ToolSpec, source: ToolSource) -> anyhow::Result<u32> {
         Node::put_tool(self, spec, source)
+    }
+
+    fn session_env(&self, session: &SessionId) -> Option<Arc<BTreeMap<String, String>>> {
+        let mut id = Some(session.clone());
+        while let Some(s) = id {
+            if let Some(env) = self.envs.lock().unwrap().get(&s) {
+                return Some(env.clone());
+            }
+            id = self.session(&s).and_then(|s| s.parent.clone());
+        }
+        None
     }
 
     fn trace_dir(&self) -> PathBuf {

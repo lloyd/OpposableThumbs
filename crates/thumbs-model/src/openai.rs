@@ -32,6 +32,11 @@ pub struct OpenAiModel {
     /// back with the call.  Gemini puts its thought signature there and
     /// refuses a replayed call without it.
     extras: Mutex<HashMap<String, Value>>,
+    /// The same for every call of a response, from the one that carried it.
+    /// Gemini signs only the first of parallel calls, and the loop can keep
+    /// a call out of the history (a goal), so the first call that goes back
+    /// takes the signature.
+    shared: Mutex<HashMap<String, Value>>,
 }
 
 impl OpenAiModel {
@@ -50,14 +55,16 @@ impl OpenAiModel {
             max_tokens: s.max_tokens,
             headers,
             extras: Mutex::new(HashMap::new()),
+            shared: Mutex::new(HashMap::new()),
         })
     }
 
     fn body(&self, req: &ChatRequest) -> Value {
         let extras = self.extras.lock().unwrap_or_else(|e| e.into_inner());
+        let shared = self.shared.lock().unwrap_or_else(|e| e.into_inner());
         let mut body = json!({
             "model": self.model,
-            "messages": req.messages.iter().map(|m| message(m, &extras)).collect::<Vec<_>>(),
+            "messages": req.messages.iter().map(|m| message(m, &extras, &shared)).collect::<Vec<_>>(),
             "stream": true,
             "stream_options": {"include_usage": true},
         });
@@ -84,11 +91,21 @@ impl OpenAiModel {
     }
 }
 
-fn message(m: &ChatMessage, extras: &HashMap<String, Value>) -> Value {
+fn message(
+    m: &ChatMessage,
+    extras: &HashMap<String, Value>,
+    shared: &HashMap<String, Value>,
+) -> Value {
     let mut v = role_message(m);
     if let Some(calls) = v.get_mut("tool_calls").and_then(Value::as_array_mut) {
-        for (call, c) in calls.iter_mut().zip(&m.tool_calls) {
-            if let Some(extra) = extras.get(&c.id) {
+        let own = m.tool_calls.iter().any(|c| extras.contains_key(&c.id));
+        for (i, (call, c)) in calls.iter_mut().zip(&m.tool_calls).enumerate() {
+            let extra = match own {
+                true => extras.get(&c.id),
+                false if i == 0 => shared.get(&c.id),
+                false => None,
+            };
+            if let Some(extra) = extra {
                 call["extra_content"] = extra.clone();
             }
         }
@@ -339,10 +356,17 @@ impl Model for OpenAiModel {
                 self.url
             );
         }
+        let extras = s.extras();
+        if let Some((_, first)) = extras.first() {
+            let mut shared = self.shared.lock().unwrap_or_else(|e| e.into_inner());
+            for c in s.tool_calls() {
+                shared.insert(c.id, first.clone());
+            }
+        }
         self.extras
             .lock()
             .unwrap_or_else(|e| e.into_inner())
-            .extend(s.extras());
+            .extend(extras);
         Ok(s.into_response(ttft.unwrap_or(0)))
     }
 }
@@ -371,6 +395,33 @@ mod tests {
             "sig"
         );
         assert!(body["messages"][0].get("extra_content").is_none());
+
+        // Two calls signed once, and the signed one kept out of the history.
+        let (s, _) = run(&[
+            r#"{"choices":[{"delta":{"tool_calls":[{"index":0,"id":"g","extra_content":{"google":{"thought_signature":"two"}},"function":{"name":"goal","arguments":"{}"}},{"index":1,"id":"l","function":{"name":"ls","arguments":"{}"}}]}}]}"#,
+            r#"{"choices":[{"delta":{},"finish_reason":"tool_calls"}]}"#,
+        ]);
+        let extras = s.extras();
+        let mut shared = m.shared.lock().unwrap();
+        for c in s.tool_calls() {
+            shared.insert(c.id, extras[0].1.clone());
+        }
+        drop(shared);
+        m.extras.lock().unwrap().extend(extras);
+        let mut asked = ChatMessage::new(Role::Assistant, "");
+        asked.tool_calls = s
+            .tool_calls()
+            .into_iter()
+            .filter(|c| c.name == "ls")
+            .collect();
+        let body = m.body(&ChatRequest {
+            messages: vec![asked],
+            tools: vec![],
+        });
+        assert_eq!(
+            body["messages"][0]["tool_calls"][0]["extra_content"]["google"]["thought_signature"],
+            "two"
+        );
     }
 
     fn run(chunks: &[&str]) -> (Stream, String) {
