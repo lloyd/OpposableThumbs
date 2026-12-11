@@ -75,11 +75,14 @@ fn words(provider: &str) -> Words {
     }
 }
 
-fn name_of(provider: &str) -> &'static str {
+/// A connected account by its brand, and a provider from the config by
+/// the name the config gives it.
+fn name_of(provider: &str) -> String {
     match provider {
-        ANTHROPIC => "Claude",
-        CHATGPT => "ChatGPT",
-        _ => "OpenAI",
+        ANTHROPIC => "Claude".into(),
+        CHATGPT => "ChatGPT".into(),
+        OPENAI => "OpenAI".into(),
+        other => other.into(),
     }
 }
 
@@ -540,7 +543,16 @@ impl App {
             return;
         }
         const ROW: f32 = 81.0;
-        let card = Rect::from_min_size(pos2(left, y), vec2(w, 50.0 + 3.0 * ROW));
+        const KINDS: [&str; 3] = [ANTHROPIC, CHATGPT, OPENAI];
+        // The config's providers come first, as they answer before any account.
+        let configured: Vec<&str> = a
+            .connected
+            .iter()
+            .map(|c| c.provider.as_str())
+            .filter(|p| !KINDS.contains(p))
+            .collect();
+        let rows = configured.len() + KINDS.len();
+        let card = Rect::from_min_size(pos2(left, y), vec2(w, 50.0 + rows as f32 * ROW));
         boxed(&p, card, 16.0, Color32::WHITE, BORDER);
         let caps = sans(12.0, 500.0).spaced(0.06);
         caps.line(
@@ -552,7 +564,7 @@ impl App {
             MUTED,
         );
         y += 50.0;
-        for provider in [ANTHROPIC, CHATGPT, OPENAI] {
+        for provider in configured.into_iter().chain(KINDS) {
             let r = Rect::from_min_size(pos2(left, y), vec2(w, ROW));
             let rule = Rect::from_min_size(r.min, vec2(w, 1.0));
             p.rect_filled(rule, 0.0, BORDER);
@@ -575,8 +587,11 @@ impl App {
         let name = match provider {
             ANTHROPIC => "Claude API key",
             CHATGPT => "ChatGPT plan",
-            _ => "OpenAI API key",
+            OPENAI => "OpenAI API key",
+            other => other,
         };
+        // A provider from the config is the config's to change.
+        let fixed = [ANTHROPIC, CHATGPT, OPENAI].contains(&provider);
         let top = r.top() + 19.0;
         let mut edge = r.right() - 20.0;
         let button = |ui: &mut egui::Ui, edge: &mut f32, label: &str, look: Look| {
@@ -611,7 +626,7 @@ impl App {
         } else {
             "Remove"
         };
-        if button(ui, &mut edge, off, Look::Line) {
+        if fixed && button(ui, &mut edge, off, Look::Line) {
             self.account(AccountAsk::Remove {
                 provider: provider.into(),
             });
@@ -621,7 +636,7 @@ impl App {
         } else {
             "Replace key"
         };
-        if button(ui, &mut edge, fix, Look::Line) {
+        if fixed && button(ui, &mut edge, fix, Look::Line) {
             match provider {
                 CHATGPT => (self.browse)(USAGE),
                 _ => self.open_sheet(provider),
