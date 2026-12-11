@@ -1,12 +1,11 @@
 //! `thumbs`: the binary that wires the crates together.  Alone it's the
 //! terminal client, after `claude`, and `-p` or `exec` runs one job; both
 //! start the node when it isn't running.  `node` is the node, `run` is one
-//! headless turn on a node of its own, `attach` is a line client, `trace`,
-//! `tools` and `mcp` look at what's there, and `replay` tries tool designs at
+//! headless turn on a node of its own, `login` and `logout` connect and
+//! drop model accounts, `trace`, `tools` and `mcp` look at what's there, and `replay` tries tool designs at
 //! recorded decision points.
 
 mod accounts;
-mod attach;
 mod chat;
 mod config;
 mod icons;
@@ -48,8 +47,10 @@ enum Cmd {
     Node(serve::NodeArgs),
     /// One headless turn: assistant text streams to stderr, the answer to stdout
     Run(run::RunArgs),
-    /// A plain line client for a running node
-    Attach(attach::AttachArgs),
+    /// Connects an Anthropic or OpenAI key, or a ChatGPT plan
+    Login,
+    /// Removes a connected account
+    Logout,
     /// Lists the tools a node with this config registers
     Tools(inspect::ToolsArgs),
     /// Reads traces
@@ -88,7 +89,8 @@ async fn run_cmd(config: &ConfigFlags, cmd: Cmd) -> anyhow::Result<ExitCode> {
         Cmd::Exec(_) => unreachable!("exec runs as a session"),
         Cmd::Node(a) => serve::node(config, a).await.map(|()| ExitCode::SUCCESS),
         Cmd::Run(a) => run::run(config, a).await,
-        Cmd::Attach(a) => attach::attach(a).await.map(|()| ExitCode::SUCCESS),
+        Cmd::Login => chat::start_with("/login").await,
+        Cmd::Logout => chat::start_with("/logout").await,
         Cmd::Tools(a) => inspect::tools(config, a).await.map(|()| ExitCode::SUCCESS),
         Cmd::Trace(c) => inspect::trace(config, c).map(|()| ExitCode::SUCCESS),
         Cmd::Mcp(c) => inspect::mcp(config, c).await.map(|()| ExitCode::SUCCESS),

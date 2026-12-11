@@ -404,7 +404,20 @@ impl App {
     pub fn apply(&mut self, msg: ServerMsg) {
         match msg {
             ServerMsg::Icon { .. } | ServerMsg::ToolSource { .. } => {}
-            ServerMsg::Welcome { sessions, .. } => self.adopt_session_info(&sessions),
+            ServerMsg::Welcome {
+                sessions, protocol, ..
+            } => {
+                if protocol != thumbs_proto::PROTOCOL {
+                    self.note(
+                        format!(
+                            "The node speaks protocol {protocol} and this thumbs speaks {}.  Run `thumbs node stop` so the next start is this build's.",
+                            thumbs_proto::PROTOCOL
+                        ),
+                        true,
+                    );
+                }
+                self.adopt_session_info(&sessions)
+            }
             ServerMsg::Sessions { sessions } => {
                 self.adopt_session_info(&sessions);
                 if let Some(m) = self.menu.as_mut().filter(|m| m.kind == MenuKind::Sessions) {

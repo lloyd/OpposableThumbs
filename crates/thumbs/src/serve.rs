@@ -148,7 +148,9 @@ pub async fn node(cf: &ConfigFlags, a: NodeArgs) -> anyhow::Result<()> {
     let started = std::env::current_exe()
         .ok()
         .and_then(|b| Some((thumbs_client::stamp(&b)?, b)));
-    let node = setup::node(&settings, cwd, true).await?;
+    // A node a client started has no `main` of its own: each client opens
+    // the session it wants, with its own prompt (the Mac app's assistant).
+    let node = setup::node(&settings, cwd, !a.auto).await?;
     let tcp = match TcpListener::bind(a.listen).await {
         Ok(l) => Some(l),
         Err(e) if owner.is_some() => {
@@ -212,7 +214,13 @@ pub async fn node(cf: &ConfigFlags, a: NodeArgs) -> anyhow::Result<()> {
         _ = tokio::signal::ctrl_c() => Ok(()),
     };
     drop(owner);
-    r
+    if let Err(e) = &r {
+        eprintln!("thumbs node: {e:#}");
+    }
+    // Its socket is gone; exit now rather than wait on work that won't
+    // finish (a blocking read, a server's pipe) while holding the lock the
+    // next node needs.
+    std::process::exit(i32::from(r.is_err()));
 }
 
 /// Counts a connection while it lasts, for idle exit.  It ends when the

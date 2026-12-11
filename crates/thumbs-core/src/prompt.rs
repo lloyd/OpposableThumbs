@@ -63,8 +63,11 @@ Current working directory: {cwd}
 Current date: {date}";
 
 /// The template a session runs with, before `{cwd}` and `{date}`.
+/// `system_prompt = "assistant"` names [`ASSISTANT_PROMPT`], so a client
+/// can ask for it per session without carrying its text.
 pub fn template(custom: Option<&str>, has_search: bool) -> String {
     match custom {
+        Some("assistant") => ASSISTANT_PROMPT.to_string(),
         Some(c) => c.to_string(),
         None if has_search => format!("{SYSTEM_PROMPT}{SEARCH_HINT}{CONTEXT}"),
         None => format!("{SYSTEM_PROMPT}{CONTEXT}"),

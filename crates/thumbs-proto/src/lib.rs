@@ -207,6 +207,10 @@ impl std::fmt::Debug for Hidden {
     }
 }
 
+/// The protocol this build speaks.  A client that finds a node speaking
+/// another says so, rather than misread it.
+pub const PROTOCOL: u32 = 1;
+
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum ServerMsg {
@@ -214,6 +218,10 @@ pub enum ServerMsg {
         node: String,
         version: String,
         sessions: Vec<SessionInfo>,
+        /// Which protocol the node speaks ([`PROTOCOL`]); 0 is one from
+        /// before it said.
+        #[serde(default)]
+        protocol: u32,
     },
     Opened {
         session: SessionInfo,

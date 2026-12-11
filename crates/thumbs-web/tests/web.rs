@@ -104,6 +104,7 @@ fn script() -> Vec<ServerMsg> {
 
 fn fake_welcome(state: SessionState) -> ServerMsg {
     ServerMsg::Welcome {
+        protocol: thumbs_proto::PROTOCOL,
         node: "fake".into(),
         version: "0".into(),
         sessions: vec![SessionInfo {

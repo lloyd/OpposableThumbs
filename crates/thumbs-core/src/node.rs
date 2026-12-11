@@ -635,6 +635,7 @@ impl Node {
                 reply(ServerMsg::Welcome {
                     node: "thumbs".into(),
                     version: env!("CARGO_PKG_VERSION").into(),
+                    protocol: thumbs_proto::PROTOCOL,
                     sessions: self.sessions(),
                 });
             }

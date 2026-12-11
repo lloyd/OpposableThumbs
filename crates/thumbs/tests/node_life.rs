@@ -198,3 +198,58 @@ fn a_rebuilt_binary_replaces_its_node() {
     drop(hello(stream));
     assert_ne!(Record::read(&home).unwrap().pid, first.pid);
 }
+
+#[test]
+fn a_one_off_whose_node_goes_away_says_so_and_exits() {
+    // A model that takes the request and never answers.
+    let model = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = model.local_addr().unwrap().port();
+    thread::spawn(move || {
+        let mut held = vec![];
+        for s in model.incoming().flatten() {
+            held.push(s);
+        }
+    });
+    let s = Scratch::new("gone", 0);
+    fs::write(
+        s.root.join("config.toml"),
+        format!("[model]\nkind = \"openai\"\nbase_url = \"http://127.0.0.1:{port}/v1\"\nmodel = \"slow\"\n"),
+    )
+    .unwrap();
+    let home = s.home();
+    let launch = s.launcher(Path::new(BIN));
+    drop(thumbs_client::open(&home, &launch).unwrap());
+    let mut child = Command::new(BIN)
+        .args(["-p", "hello"])
+        .env("HOME", &s.root)
+        .env("NO_PROXY", "127.0.0.1")
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .spawn()
+        .unwrap();
+    thread::sleep(Duration::from_secs(3));
+    assert!(
+        child.try_wait().unwrap().is_none(),
+        "the turn is waiting on the model"
+    );
+    assert_eq!(s.thumbs(&["node", "stop"]).trim(), "stopped");
+    let deadline = Instant::now() + Duration::from_secs(10);
+    let status = loop {
+        if let Some(st) = child.try_wait().unwrap() {
+            break st;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "the one-off hung after its node went away"
+        );
+        thread::sleep(Duration::from_millis(50));
+    };
+    let out = child.wait_with_output().unwrap();
+    assert!(!status.success());
+    assert!(
+        String::from_utf8_lossy(&out.stderr).contains("lost the node"),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+}

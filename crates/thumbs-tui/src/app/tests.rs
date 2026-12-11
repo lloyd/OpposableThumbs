@@ -31,6 +31,7 @@ pub(crate) fn info(id: &str, state: SessionState) -> SessionInfo {
 pub(crate) fn canned() -> Vec<ServerMsg> {
     vec![
         ServerMsg::Welcome {
+            protocol: thumbs_proto::PROTOCOL,
             node: "n".into(),
             version: "0.1.0".into(),
             sessions: vec![info("main", SessionState::Idle)],
