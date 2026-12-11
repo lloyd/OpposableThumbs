@@ -256,6 +256,11 @@ async fn a_key_that_works_is_kept_and_answers_the_session_already_open() {
     assert_eq!(got.connected[0].model, "claude-opus-5-5");
     assert_eq!(got.connected[0].models[0].name, "Opus 5.5");
     assert_eq!(say(&m).await.unwrap(), "from claude");
+    // A session that names a model nobody serves is told so, and doesn't get
+    // another model in its place.
+    let wrong = a.model(Arc::new(Nobody), Some("nosuchmodel".into()));
+    let why = say(&wrong).await.unwrap_err().to_string();
+    assert!(why.contains("no provider serves"), "{why}");
     let file = std::fs::read_to_string(dir.path().join("accounts.json")).unwrap();
     assert!(!file.contains(CLAUDE_KEY));
 
