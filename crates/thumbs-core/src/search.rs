@@ -1,7 +1,7 @@
 //! Tool search (rule 10): the `tool_search` and `tool_call` builtins' specs,
 //! the `Searcher` trait and the two searchers core ships, `all` and `lexical`.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::hash::{Hash, Hasher};
 use std::sync::{Arc, Mutex};
 
@@ -183,9 +183,19 @@ impl Lexical {
     /// Indices of the tools that match `query`, best first, the first few
     /// that `naming` names ahead of the rest.
     pub fn rank(&self, query: &str, naming: &str) -> Vec<usize> {
+        self.rank_in(query, naming, |_| true)
+    }
+
+    /// `rank` among only the tools `keep` allows, when it allows any of the
+    /// matches.  Narrowing comes before naming, so a search inside one system
+    /// fills the named places from that system, not from lookalikes elsewhere.
+    pub fn rank_in(&self, query: &str, naming: &str, keep: impl Fn(usize) -> bool) -> Vec<usize> {
         let said = tokens(naming);
         let words: HashSet<&str> = said.iter().map(String::as_str).collect();
         let mut ranked = self.ranked(query, naming);
+        if ranked.iter().any(|&i| keep(i)) {
+            ranked.retain(|&i| keep(i));
+        }
         let mut named: Vec<usize> = ranked
             .iter()
             .copied()
@@ -255,7 +265,7 @@ impl Searcher for LexicalSearcher {
     async fn search(&self, req: &SearchRequest, candidates: &[Arc<ToolSpec>]) -> SearchResult {
         let query = format!("{} {} {}", req.looking_for, req.goal, req.domains.join(" "));
         let found: Vec<String> = index(candidates)
-            .rank(&query, &req.looking_for)
+            .rank_in(&query, &req.looking_for, in_scope(req, candidates))
             .into_iter()
             .take(TOP_K)
             .map(|i| candidates[i].name.clone())
@@ -376,10 +386,72 @@ impl Bm25 {
     }
 }
 
-pub fn tool_search_spec() -> ToolSpec {
+/// Past this many systems the list in tool_search costs more than it tells.
+const MAX_SYSTEMS: usize = 100;
+
+/// The system a tool comes from: its adapter or its MCP server.
+fn system(t: &ToolSpec) -> Option<&str> {
+    t.chest.as_deref().or_else(|| t.source.strip_prefix("mcp:"))
+}
+
+/// The systems tools come from, sorted.
+pub fn systems(specs: &[Arc<ToolSpec>]) -> Vec<String> {
+    let mut out: Vec<String> = specs
+        .iter()
+        .filter_map(|t| system(t).map(Into::into))
+        .collect();
+    out.sort();
+    out.dedup();
+    out
+}
+
+/// The named systems a search's domains pick, lowercased, when tool_search
+/// names them: a search for one of them shows only its tools.
+fn within(req: &SearchRequest, candidates: &[Arc<ToolSpec>]) -> HashSet<String> {
+    if req.domains.is_empty() {
+        return HashSet::new();
+    }
+    let named = systems(candidates);
+    if !(2..=MAX_SYSTEMS).contains(&named.len()) {
+        return HashSet::new();
+    }
+    req.domains
+        .iter()
+        .map(|d| d.to_lowercase())
+        .filter(|d| named.iter().any(|s| s.to_lowercase() == *d))
+        .collect()
+}
+
+/// Whether a candidate is in a system the request names, for `rank_in`.
+pub fn in_scope(req: &SearchRequest, candidates: &[Arc<ToolSpec>]) -> impl Fn(usize) -> bool {
+    let within = within(req, candidates);
+    move |i| {
+        within.is_empty()
+            || system(&candidates[i]).is_some_and(|s| within.contains(&s.to_lowercase()))
+    }
+}
+
+/// tool_search, naming the connected systems when there are few enough to
+/// read, each with what it says it holds when it says, so a model can tell
+/// the system it wants from lookalikes.
+pub fn tool_search_spec(systems: &[String], about: &BTreeMap<String, String>) -> ToolSpec {
+    let mut description = TOOL_SEARCH_DESC.to_string();
+    if (2..=MAX_SYSTEMS).contains(&systems.len()) {
+        description += " Connected systems (put one in domains to search only it):";
+        if systems.iter().any(|s| about.contains_key(s)) {
+            for s in systems {
+                description += &match about.get(s) {
+                    Some(a) => format!("\n- {s}: {a}"),
+                    None => format!("\n- {s}"),
+                };
+            }
+        } else {
+            description += &format!(" {}.", systems.join(", "));
+        }
+    }
     ToolSpec {
         name: TOOL_SEARCH.into(),
-        description: TOOL_SEARCH_DESC.into(),
+        description,
         input_schema: json!({
             "type": "object",
             "properties": {
@@ -476,6 +548,118 @@ mod tests {
             chest: None,
             keywords: String::new(),
         }
+    }
+
+    #[test]
+    fn tool_search_names_the_systems_when_there_are_few() {
+        let from = |source: &str, chest: Option<&str>| {
+            Arc::new(ToolSpec {
+                source: source.into(),
+                chest: chest.map(Into::into),
+                ..spec("t", "")
+            })
+        };
+        let tools = [
+            from("mcp:tracker", None),
+            from("mcp:tracker", None),
+            from("lua", Some("people")),
+            from("builtin", None),
+        ];
+        let named = systems(&tools);
+        assert_eq!(named, ["people", "tracker"]);
+        let none = BTreeMap::new();
+        assert!(
+            tool_search_spec(&named, &none)
+                .description
+                .ends_with("search only it): people, tracker.")
+        );
+        let about = BTreeMap::from([("tracker".to_string(), "Tickets and projects.".to_string())]);
+        assert!(
+            tool_search_spec(&named, &about)
+                .description
+                .ends_with("it):\n- people\n- tracker: Tickets and projects.")
+        );
+        assert_eq!(
+            tool_search_spec(&named[..1], &none).description,
+            TOOL_SEARCH_DESC
+        );
+        let many: Vec<String> = (0..=MAX_SYSTEMS).map(|i| format!("s{i}")).collect();
+        assert_eq!(tool_search_spec(&many, &none).description, TOOL_SEARCH_DESC);
+    }
+
+    #[tokio::test]
+    async fn a_search_for_a_named_system_shows_only_its_tools() {
+        let from = |server: &str, name: &str, desc: &str| {
+            Arc::new(ToolSpec {
+                source: format!("mcp:{server}"),
+                ..spec(name, desc)
+            })
+        };
+        let tools = vec![
+            from(
+                "lookalike",
+                "lookalike__list_invoices",
+                "List invoices by project",
+            ),
+            from("billing", "billing__invoices_list", "Invoices, filtered"),
+        ];
+        let search = |domains: Vec<&str>| SearchRequest {
+            looking_for: "list invoices by project".into(),
+            domains: domains.into_iter().map(Into::into).collect(),
+            ..Default::default()
+        };
+        let none = LexicalSearcher.search(&search(vec![]), &tools).await.found;
+        assert_eq!(none[0], "lookalike__list_invoices");
+        let one = LexicalSearcher
+            .search(&search(vec!["Billing"]), &tools)
+            .await
+            .found;
+        assert_eq!(one, ["billing__invoices_list"]);
+        let other = LexicalSearcher
+            .search(&search(vec!["nowhere"]), &tools)
+            .await
+            .found;
+        assert_eq!(other.len(), 2);
+    }
+
+    #[tokio::test]
+    async fn a_search_inside_a_system_names_its_own_tools_first() {
+        let from = |server: &str, name: &str, desc: &str| {
+            Arc::new(ToolSpec {
+                source: format!("mcp:{server}"),
+                ..spec(name, desc)
+            })
+        };
+        let mut tools = vec![
+            from("a", "a__list_tickets", "List tickets in a."),
+            from("b", "b__list_tickets", "List tickets in b."),
+            from("c", "c__list_tickets", "List tickets in c."),
+            from("tracker", "tracker__list_tickets", ""),
+            from(
+                "tracker",
+                "tracker__search_tickets",
+                "Search by text in the title, ignoring case, up to 20 at a time; pass the cursor back for more.",
+            ),
+        ];
+        for verb in [
+            "count", "export", "archive", "close", "open", "assign", "tag",
+        ] {
+            tools.push(from(
+                "tracker",
+                &format!("tracker__{verb}_tickets"),
+                &format!("{verb} tickets list"),
+            ));
+        }
+        let req = SearchRequest {
+            looking_for: "search or list tickets".into(),
+            domains: vec!["tracker".into()],
+            ..Default::default()
+        };
+        let found = LexicalSearcher.search(&req, &tools).await.found;
+        assert!(
+            found[..3].contains(&"tracker__search_tickets".to_string()),
+            "{found:?}"
+        );
     }
 
     #[test]

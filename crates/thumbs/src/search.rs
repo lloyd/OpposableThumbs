@@ -8,7 +8,7 @@ use std::io::BufRead;
 
 use clap::Args;
 use serde_json::{Value, json};
-use thumbs_core::search::Bm25;
+use thumbs_core::search::{Bm25, SearchRequest, in_scope};
 use thumbs_proto::ToolSpec;
 
 use crate::config::{self, ConfigFlags, ModelFlags};
@@ -310,11 +310,9 @@ pub async fn search(cf: &ConfigFlags, a: SearchArgs) -> anyhow::Result<()> {
                 specs.iter().cloned().map(std::sync::Arc::new).collect();
             let index = thumbs_core::search::Lexical::new(&shared, a.k1, a.b);
             for (i, r) in requests.iter().enumerate() {
+                let req: SearchRequest = serde_json::from_value(r.clone()).unwrap_or_default();
                 let found: Vec<&str> = index
-                    .rank(
-                        &(v.query)(r),
-                        r.get("looking_for").and_then(|l| l.as_str()).unwrap_or(""),
-                    )
+                    .rank_in(&(v.query)(r), &req.looking_for, in_scope(&req, &shared))
                     .into_iter()
                     .take(a.k)
                     .map(|j| specs[j].name.as_str())
