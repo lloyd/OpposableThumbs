@@ -650,7 +650,14 @@ async fn two_websocket_clients_see_the_same_events_in_the_same_order() {
     assert_eq!(shout.source, "script");
 }
 
+/// The echo MCP server, built once for every test here: two builds at
+/// once can relink it while another test is starting it.
 fn mcp_echo() -> PathBuf {
+    static BUILT: std::sync::OnceLock<PathBuf> = std::sync::OnceLock::new();
+    BUILT.get_or_init(build_mcp_echo).clone()
+}
+
+fn build_mcp_echo() -> PathBuf {
     let profile_dir = Path::new(BIN).parent().unwrap();
     let target = profile_dir.parent().unwrap();
     let release = profile_dir.file_name().unwrap() == "release";
@@ -673,12 +680,14 @@ async fn an_mcp_server_from_the_config_is_listed_and_callable() {
         echo.display().to_string()
     );
     let s = Scratch::new("mcp", &config);
-    let tools = s.text(&["tools"]).await;
+    let listed = s.out(None, &["tools"]).await;
+    let tools = String::from_utf8(listed.stdout).unwrap();
+    let why = String::from_utf8_lossy(&listed.stderr).to_string();
     let name = tools
         .lines()
         .filter_map(|l| l.split_whitespace().next())
         .find(|n| n.contains("echo"))
-        .unwrap_or_else(|| panic!("no echo tool in\n{tools}"))
+        .unwrap_or_else(|| panic!("no echo tool in\n{tools}\nstderr:\n{why}"))
         .to_string();
     assert!(tools.contains("mcp:echo"), "{tools}");
     let probe = s.text(&["mcp", "probe", "echo"]).await;
@@ -968,12 +977,14 @@ async fn code_mode_calls_tools_from_a_script_and_saves_it_as_a_tool() {
         echo.display().to_string()
     );
     let s = Scratch::new("code", &config);
-    let tools = s.text(&["tools"]).await;
+    let listed = s.out(None, &["tools"]).await;
+    let tools = String::from_utf8(listed.stdout).unwrap();
+    let why = String::from_utf8_lossy(&listed.stderr).to_string();
     let name = tools
         .lines()
         .filter_map(|l| l.split_whitespace().next())
         .find(|n| n.contains("echo"))
-        .unwrap_or_else(|| panic!("no echo tool in\n{tools}"))
+        .unwrap_or_else(|| panic!("no echo tool in\n{tools}\nstderr:\n{why}"))
         .to_string();
     let src = format!(
         "local r = parallel{{\n\
