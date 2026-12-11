@@ -76,8 +76,8 @@ pub struct Options {
     pub session: Option<String>,
     /// The first thing to say.
     pub prompt: Option<String>,
-    /// Open on the list of sessions to resume.
-    pub picker: bool,
+    /// A slash command to run first, such as `/resume`.
+    pub command: Option<String>,
 }
 
 impl Options {
@@ -168,8 +168,8 @@ pub async fn interactive(o: Options) -> anyhow::Result<()> {
     app.env = o.env.clone();
     app.config = o.config.clone();
     app.pending = o.prompt.clone();
-    if o.picker {
-        for action in app.command("/resume") {
+    if let Some(c) = &o.command {
+        for action in app.command(c) {
             if let Action::Send(msg) = action {
                 let _ = out_tx.send(msg);
             }
@@ -454,6 +454,7 @@ mod tests {
         let mut info = crate::app::tests::info("main", thumbs_proto::SessionState::Idle);
         info.last_seq = last_seq;
         ServerMsg::Welcome {
+            protocol: thumbs_proto::PROTOCOL,
             node: "n".into(),
             version: "0".into(),
             sessions: vec![info],

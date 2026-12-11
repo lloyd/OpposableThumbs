@@ -198,6 +198,7 @@ fn serve(stream: TcpStream) {
         ]
     };
     s.send(&ServerMsg::Welcome {
+        protocol: thumbs_proto::PROTOCOL,
         node: "fake".into(),
         version: "0".into(),
         sessions: sessions(),

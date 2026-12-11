@@ -1030,6 +1030,7 @@ mod tests {
     fn session_list_seeds_state_until_the_replay_is_live() {
         let mut c = Chat::new("main");
         c.apply(ServerMsg::Welcome {
+            protocol: thumbs_proto::PROTOCOL,
             node: "n".into(),
             version: "0".into(),
             sessions: vec![

@@ -53,17 +53,13 @@ pub enum OutputFormat {
 pub async fn chat(cf: &ConfigFlags, a: ChatArgs) -> anyhow::Result<ExitCode> {
     let piped = !std::io::stdin().is_terminal();
     let mut prompt = a.prompt.join(" ");
-    if piped {
-        let mut input = String::new();
-        std::io::stdin()
-            .read_to_string(&mut input)
-            .context("can't read stdin")?;
-        if !input.trim().is_empty() {
-            prompt = match prompt.trim().is_empty() {
-                true => input,
-                false => format!("{}\n\n{prompt}", input.trim_end()),
-            };
-        }
+    let input = if piped { stdin_text()? } else { None };
+    let piped = input.is_some();
+    if let Some(input) = input.filter(|i| !i.trim().is_empty()) {
+        prompt = match prompt.trim().is_empty() {
+            true => input,
+            false => format!("{}\n\n{prompt}", input.trim_end()),
+        };
     }
     let cwd = std::env::current_dir()?.display().to_string();
     let session = match (&a.resume, &a.session_id) {
@@ -73,6 +69,7 @@ pub async fn chat(cf: &ConfigFlags, a: ChatArgs) -> anyhow::Result<ExitCode> {
         _ => None,
     };
     let picker = a.resume.as_deref() == Some("");
+    let first = picker.then(|| "/resume".to_string());
     let o = Options {
         url: a.url.clone().unwrap_or_else(|| thumbs_client::LOCAL.into()),
         cwd,
@@ -80,7 +77,7 @@ pub async fn chat(cf: &ConfigFlags, a: ChatArgs) -> anyhow::Result<ExitCode> {
         config: a.model.as_ref().map(|m| json!({"model": {"pick": m}})),
         session,
         prompt: Some(prompt).filter(|p| !p.trim().is_empty()),
-        picker,
+        command: first,
     };
     if a.print || piped {
         if picker {
@@ -100,6 +97,60 @@ pub async fn chat(cf: &ConfigFlags, a: ChatArgs) -> anyhow::Result<ExitCode> {
     }
     thumbs_tui::interactive(o).await?;
     Ok(ExitCode::SUCCESS)
+}
+
+/// The session, opening on a slash command, for `thumbs login` and
+/// `thumbs logout`, as Codex has them.
+pub async fn start_with(command: &str) -> anyhow::Result<ExitCode> {
+    thumbs_tui::interactive(Options {
+        url: thumbs_client::LOCAL.into(),
+        cwd: std::env::current_dir()?.display().to_string(),
+        env: Some(std::env::vars().collect()),
+        command: Some(command.into()),
+        ..Options::default()
+    })
+    .await?;
+    Ok(ExitCode::SUCCESS)
+}
+
+/// What's piped in, read to the end once it starts.  A stdin that's a pipe
+/// nobody writes to (a script's, a scheduler's) never ends, so with nothing
+/// in the first 3 s the run goes on without it, as `claude -p` does.
+fn stdin_text() -> anyhow::Result<Option<String>> {
+    let (tx, rx) = std::sync::mpsc::channel::<std::io::Result<Vec<u8>>>();
+    std::thread::spawn(move || {
+        let mut stdin = std::io::stdin();
+        let mut buf = [0u8; 8192];
+        loop {
+            match stdin.read(&mut buf) {
+                Ok(0) => break,
+                Ok(n) => {
+                    if tx.send(Ok(buf[..n].to_vec())).is_err() {
+                        break;
+                    }
+                }
+                Err(e) => {
+                    let _ = tx.send(Err(e));
+                    break;
+                }
+            }
+        }
+    });
+    let first = match rx.recv_timeout(std::time::Duration::from_secs(3)) {
+        Ok(chunk) => chunk.context("can't read stdin")?,
+        Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => return Ok(None),
+        Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
+            eprintln!(
+                "thumbs: nothing came in on stdin in 3s, so going on without it.  Redirect it (< /dev/null) to skip the wait."
+            );
+            return Ok(None);
+        }
+    };
+    let mut bytes = first;
+    for chunk in rx {
+        bytes.extend(chunk.context("can't read stdin")?);
+    }
+    Ok(Some(String::from_utf8_lossy(&bytes).into_owned()))
 }
 
 /// The newest session that ran in `cwd`, for `--continue`.

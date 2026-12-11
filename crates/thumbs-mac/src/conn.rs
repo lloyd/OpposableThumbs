@@ -100,7 +100,6 @@ fn connect(url: &str, launch: &mut Option<thumbs_client::Launch>) -> Result<Ws, 
             thumbs_client::Launch {
                 binary: thumbs_client::find_thumbs(exe.as_deref(), path.as_ref()),
                 path,
-                args: vec!["--assistant".into()],
                 ..thumbs_client::Launch::default()
             }
         });
@@ -209,6 +208,17 @@ fn serve(
         &ClientMsg::Hello {
             client: "thumbs-mac".into(),
             filter: None,
+        },
+    )?;
+    // Opened first, as the assistant, so it is one whoever started the
+    // node; a session that's open or has a trace comes back as it was.
+    send(
+        &mut ws,
+        &ClientMsg::Open {
+            session: Some(session.clone()),
+            cwd: None,
+            config: Some(serde_json::json!({"system_prompt": "assistant"})),
+            env: None,
         },
     )?;
     send(
@@ -323,6 +333,11 @@ mod tests {
 
         let mut ws = tungstenite::accept(listener.accept().unwrap().0).unwrap();
         assert!(matches!(recv(&mut ws), ClientMsg::Hello { .. }));
+        assert!(matches!(
+            recv(&mut ws),
+            ClientMsg::Open { session: Some(s), config: Some(c), .. }
+                if s == "main" && c["system_prompt"] == "assistant"
+        ));
         assert_eq!(
             recv(&mut ws),
             ClientMsg::Attach {
@@ -377,6 +392,7 @@ mod tests {
         assert!(matches!(next(), Incoming::Disconnected { .. }));
         let mut ws = tungstenite::accept(listener.accept().unwrap().0).unwrap();
         assert!(matches!(recv(&mut ws), ClientMsg::Hello { .. }));
+        assert!(matches!(recv(&mut ws), ClientMsg::Open { .. }));
         assert_eq!(
             recv(&mut ws),
             ClientMsg::Attach {

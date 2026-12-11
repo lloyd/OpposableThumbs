@@ -145,6 +145,7 @@ fn connector(s: Shared, live: broadcast::Sender<Event>) -> Connect {
                 match msg {
                     ClientMsg::Hello { .. } => {
                         let _ = stx.send(ServerMsg::Welcome {
+                            protocol: thumbs_proto::PROTOCOL,
                             node: "demo".into(),
                             version: "0".into(),
                             sessions: vec![info(&s)],
