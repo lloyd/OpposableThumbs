@@ -403,11 +403,20 @@ mod tests {
         fs::remove_dir_all(&dir).unwrap();
     }
 
+    /// A port nothing answers on, below the range a bind to port 0 draws
+    /// from.  Found by asking rather than by binding and letting go: a child
+    /// another test forks at that moment would hold the listener until it
+    /// execs, and answer for it.
     fn free() -> SocketAddr {
-        TcpListener::bind("127.0.0.1:0")
-            .unwrap()
-            .local_addr()
-            .unwrap()
+        use std::sync::atomic::{AtomicU32, Ordering};
+        static NEXT: AtomicU32 = AtomicU32::new(0);
+        loop {
+            let n = std::process::id() + NEXT.fetch_add(1, Ordering::Relaxed);
+            let addr = SocketAddr::from(([127, 0, 0, 1], 20_000 + (n % 20_000) as u16));
+            if !answers(&addr) {
+                return addr;
+            }
+        }
     }
 
     fn alive(pid: u32, bin: &Path) -> bool {
@@ -460,7 +469,11 @@ mod tests {
             ready,
         );
         let Node::Started(launched) = node else {
-            panic!("expected a started node")
+            let running = matches!(node, Node::Running);
+            panic!(
+                "expected a started node, running {running}: {}",
+                node.describe()
+            )
         };
         assert!(
             started.elapsed() >= ready,
