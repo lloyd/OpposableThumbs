@@ -1,15 +1,17 @@
 //! The WebSocket link to the node, on a thread of its own so the window never
 //! waits on the network.  It reconnects forever and reattaches from 0 each
-//! time, so a node restart looks like a fresh replay.
+//! time, so a node restart looks like a fresh replay.  The node on this Mac
+//! is reached over its Unix socket, and started first when it isn't running,
+//! on every reconnect, since a node exits when it has been rebuilt.
 
-use std::io::ErrorKind;
+use std::io::{self, ErrorKind, Read, Write};
 use std::net::TcpStream;
+use std::os::unix::net::UnixStream;
 use std::sync::mpsc::{self, Receiver, Sender, TryRecvError};
 use std::thread;
 use std::time::{Duration, Instant};
 
 use thumbs_proto::{ClientMsg, ServerMsg, to_line};
-use tungstenite::stream::MaybeTlsStream;
 use tungstenite::{Message, WebSocket};
 
 /// What the thread tells the window.  Each lives only until the window
@@ -50,7 +52,70 @@ const POLL: Duration = Duration::from_millis(30);
 const SESSIONS_EVERY: Duration = Duration::from_secs(3);
 const MAX_BACKOFF: Duration = Duration::from_secs(3);
 
-type Ws = WebSocket<MaybeTlsStream<TcpStream>>;
+/// A node elsewhere, over TCP, or this Mac's, over its socket.
+pub enum Stream {
+    Tcp(TcpStream),
+    Unix(UnixStream),
+}
+
+impl Read for Stream {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        match self {
+            Stream::Tcp(s) => s.read(buf),
+            Stream::Unix(s) => s.read(buf),
+        }
+    }
+}
+
+impl Write for Stream {
+    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+        match self {
+            Stream::Tcp(s) => s.write(buf),
+            Stream::Unix(s) => s.write(buf),
+        }
+    }
+    fn flush(&mut self) -> io::Result<()> {
+        match self {
+            Stream::Tcp(s) => s.flush(),
+            Stream::Unix(s) => s.flush(),
+        }
+    }
+}
+
+type Ws = WebSocket<Stream>;
+
+/// `host:port` from a `ws://host:port/path` URL.
+fn host_port(url: &str) -> Option<&str> {
+    let rest = url.split_once("://").map_or(url, |(_, r)| r);
+    rest.split('/').next().filter(|hp| !hp.is_empty())
+}
+
+/// Connects and says the WebSocket handshake.  `launch` is how to start this
+/// Mac's node, worked out on the first connect that needs it.
+fn connect(url: &str, launch: &mut Option<thumbs_client::Launch>) -> Result<Ws, String> {
+    let (stream, url) = if url == thumbs_client::LOCAL {
+        let launch = launch.get_or_insert_with(|| {
+            let path = thumbs_client::login_path().or_else(|| std::env::var_os("PATH"));
+            let exe = std::env::current_exe().ok();
+            thumbs_client::Launch {
+                binary: thumbs_client::find_thumbs(exe.as_deref(), path.as_ref()),
+                path,
+                args: vec!["--assistant".into()],
+                ..thumbs_client::Launch::default()
+            }
+        });
+        let (s, _) = thumbs_client::open(&thumbs_client::Home::user(), launch)?;
+        (Stream::Unix(s), "ws://localhost/ws")
+    } else {
+        let hp = host_port(url).ok_or_else(|| format!("can't read a host and port from {url}"))?;
+        let s = TcpStream::connect(hp).map_err(|e| e.to_string())?;
+        let _ = s.set_nodelay(true);
+        (Stream::Tcp(s), url)
+    };
+    tungstenite::client(url, stream)
+        .map(|(ws, _)| ws)
+        .map_err(|e| e.to_string())
+}
 
 impl Conn {
     /// Starts the thread.  `wake` runs after every message so the window
@@ -87,16 +152,17 @@ fn run(
     wake: &dyn Fn(),
 ) {
     let mut backoff = Duration::from_millis(250);
+    let mut launch = None;
     loop {
-        let reason = match tungstenite::connect(url) {
-            Ok((ws, _)) => {
+        let reason = match connect(url, &mut launch) {
+            Ok(ws) => {
                 backoff = Duration::from_millis(250);
                 match serve(ws, &mut session, commands, out, wake) {
                     Ok(()) => return,
                     Err(e) => e,
                 }
             }
-            Err(e) => e.to_string(),
+            Err(e) => e,
         };
         if out.send(Incoming::Disconnected { reason }).is_err() {
             return;
@@ -124,10 +190,11 @@ fn serve(
     out: &Sender<Incoming>,
     wake: &dyn Fn(),
 ) -> Result<(), String> {
-    if let MaybeTlsStream::Plain(s) = ws.get_ref() {
-        s.set_read_timeout(Some(POLL)).map_err(|e| e.to_string())?;
-        let _ = s.set_nodelay(true);
+    match ws.get_ref() {
+        Stream::Tcp(s) => s.set_read_timeout(Some(POLL)),
+        Stream::Unix(s) => s.set_read_timeout(Some(POLL)),
     }
+    .map_err(|e| e.to_string())?;
     if out
         .send(Incoming::Connected {
             session: session.clone(),

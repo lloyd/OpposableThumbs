@@ -1,5 +1,6 @@
 //! A terminal client for an opposablethumbs node.  It speaks `thumbs-proto`
-//! over WebSocket and nothing else (README rule 3).
+//! over WebSocket, and reaches the node through `thumbs-client` (README
+//! rule 3).
 
 pub mod app;
 pub mod clock;
@@ -12,7 +13,7 @@ use app::{App, NetEvent, transcript_text};
 use thumbs_proto::ServerMsg;
 use tokio::sync::mpsc::unbounded_channel;
 
-pub const DEFAULT_URL: &str = "ws://127.0.0.1:7878/ws";
+pub const DEFAULT_URL: &str = thumbs_client::LOCAL;
 
 /// Connects once, replays `session` and returns its transcript as plain
 /// text, with tool previews, once the node says the replay is live.

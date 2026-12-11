@@ -506,7 +506,11 @@ impl App {
                         let text = if self.chat.connected {
                             format!("Session {} is empty.  Say something.", self.chat.session)
                         } else {
-                            format!("Looking for a node at {}…", self.url)
+                            if self.url == thumbs_client::LOCAL {
+                                "Starting the node…".to_string()
+                            } else {
+                                format!("Looking for a node at {}…", self.url)
+                            }
                         };
                         ui.label(RichText::new(text).color(MUTED));
                         if !self.launch.is_empty() {

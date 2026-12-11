@@ -6,9 +6,9 @@ use thumbs_tui::app::{Action, App};
 use thumbs_tui::{DEFAULT_URL, net, ui};
 use tokio::sync::mpsc::unbounded_channel;
 
-const USAGE: &str = "usage: thumbs-tui [--url ws://127.0.0.1:7878/ws] [--session main] [--print]
+const USAGE: &str = "usage: thumbs-tui [--url ws://host:port/ws] [--session main] [--print]
 
-  --url      the node's WebSocket endpoint
+  --url      a node's WebSocket endpoint [default: this machine's node, started if need be]
   --session  the session to attach to
   --print    replay the session as plain text and exit
 

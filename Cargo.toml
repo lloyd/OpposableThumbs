@@ -2,6 +2,7 @@
 resolver = "2"
 members = [
   "crates/thumbs-proto",
+  "crates/thumbs-client",
   "crates/thumbs-core",
   "crates/thumbs-model",
   "crates/thumbs-tools",
@@ -23,6 +24,7 @@ license = "MIT OR Apache-2.0"
 
 [workspace.dependencies]
 thumbs-proto = { path = "crates/thumbs-proto" }
+thumbs-client = { path = "crates/thumbs-client" }
 thumbs-core = { path = "crates/thumbs-core" }
 thumbs-model = { path = "crates/thumbs-model" }
 thumbs-tools = { path = "crates/thumbs-tools" }

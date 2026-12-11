@@ -45,7 +45,7 @@ Each rule must always hold.  Changing one is an amendment, and Lloyd rules on am
 
 1. **The harness is Rust; extensions are Lua.**  Engine, tools, UIs and the gate are Rust, in one Cargo workspace.  Four things can be in other languages, and none is ever part of the harness.  Extensions (adapters and the tools built on them) are Lua, live in `adapters/` and run only on Lantern (rules 27 to 29).  The Chrome extension that shows the node a site's traffic is JavaScript and HTML, since a browser runs nothing else, and lives in `extension/`.  A benchmark adapter in the benchmark's own language (Terminal-Bench's harness is Python) lives in `bench/`, outside the workspace, and drives `thumbs` through the CLI.  A UI in another language (a Swift shell for the Mac app) lives outside this repo and speaks the protocol.  Why: one language to build, test and read, and test glue never leaks into the core.
 2. **Tiny.**  The engine crate, `thumbs-core`, stays under 5,000 lines with tests excluded.  A feature that doesn't fit goes in a crate of its own, or nowhere.  Why: we can only trust an experiment on a harness we can read.
-3. **The engine never knows who's watching.**  No engine crate depends on a UI, and a UI depends on `thumbs-proto` and nothing else from the engine.  An in-process UI sends the same messages over a channel.  Why: to the node, a Mac app, a voice loop and a bench runner are the same kind of thing.
+3. **The engine never knows who's watching.**  No engine crate depends on a UI, and a UI depends on `thumbs-proto` and `thumbs-client` (which finds, starts and reaches the node) and nothing else from the engine.  An in-process UI sends the same messages over a channel.  Why: to the node, a Mac app, a voice loop and a bench runner are the same kind of thing, and every one of them starts the node the same way.
 4. **One protocol, many clients.**  Any number of clients can attach to a session at once.  They all see the same events in the same order, and any of them can send input.  A client can ask for a filtered stream, such as only messages and questions for a voice loop or a watch.  Why: a session today has a user on a laptop, the same user on a phone and an agent watching, all at once.
 5. **Headless is the reference UI.**  Everything works with no client attached, and `thumbs run` drives benches with nothing but a prompt and a working directory.  Why: if it needs a UI to work, it isn't the engine's.
 
@@ -110,6 +110,7 @@ The first version is on master: a node with sessions, inboxes and a live registr
 | Crate | What it is |
 |---|---|
 | `thumbs-proto` | The wire types.  serde and nothing else |
+| `thumbs-client` | How a client finds, starts and reaches the node: the socket, the lock and `node.json` in `~/.thumbs` |
 | `thumbs-core` | The node: sessions, the loop, inboxes, the registry, `tool_search` and `tool_call`, the trace writer, config.  It defines the `Tool`, `Host`, `Model` and `Searcher` traits |
 | `thumbs-model` | Streaming clients for OpenAI-compatible servers, OpenAI's Responses API and the Anthropic Messages API |
 | `thumbs-tools` | read, write, edit, bash, grep, find, ls (Pi's set, in pure Rust), the edit designs (`edit_lines`, `edit_anchor`, `apply_patch`), the agent tools and `tool_put` |
@@ -140,14 +141,16 @@ llama-server -m gemma-4-e4b-it-q4_k_m.gguf --jinja --special -c 65536 --port 808
 Then any mix of these, all on the same session (`main`), in lock step:
 
 ```sh
-open target/OpposableThumbs.app           # starts a node on 127.0.0.1:7878 if none is running
-target/release/thumbs node                # or start it yourself
-target/release/thumbs-tui                 # the terminal client
+open target/OpposableThumbs.app           # starts the node if none is running
+target/release/thumbs-tui                 # the terminal client, which does too
 open http://127.0.0.1:7878/               # the web UI
 target/release/thumbs attach --say "hi"   # a plain line client
+target/release/thumbs node                # or start a node yourself
 ```
 
-The app starts its node with `--assistant`: unless the config has a `system_prompt` of its own, the session works as an assistant for the person's sites, which searches for a tool, writes one with `code_run` when none fits, and saves what worked with `code_save` (with `site`, so the tool sits with that site's others) before it answers.  A node started by hand keeps the coding prompt.  `--view tools|sessions|models` and `--tool NAME` open the app's window there.
+Nobody has to start or stop the node.  There's one per user, on the Unix socket `~/.thumbs/node.sock`, and a client that finds nothing there runs `thumbs node --auto` and waits for it (up to 5 s).  The node holds `~/.thumbs/node.lock` while it runs, so two clients starting at once end up on one node, and the other steps aside.  A node a client started exits once nobody has been attached and no turn has run for `idle_exit` seconds (600 unless the config says, 0 for never), and as soon as no turn is running after its binary is rebuilt, so a rebuild takes effect on the next connect.  Clients reconnect and start a node again on their own.  `thumbs node status` says where it is and `thumbs node stop` stops it; its log is `~/.thumbs/node.log`.  It also serves HTTP on 127.0.0.1:7878 for the web UI and the extension, and goes without when the port is taken, so two users on one machine each get a node.  A node started by hand doesn't idle out, and serves HTTP alone when another node has the socket.
+
+The app starts its node with `--assistant`: unless the config has a `system_prompt` of its own, the session works as an assistant for the person's sites, which searches for a tool, writes one with `code_run` when none fits, and saves what worked with `code_save` (with `site`, so the tool sits with that site's others) before it answers.  A node the terminal client or a hand starts keeps the coding prompt, so for now the first client to start the node picks for everyone.  `--view tools|sessions|models` and `--tool NAME` open the app's window there.
 
 The demo and a seven-screen walkthrough are at <https://lloyd.github.io/OpposableThumbs/>, served from the `gh-pages` branch; the Mac app is on the releases page.
 

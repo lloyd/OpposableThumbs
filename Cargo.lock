@@ -4815,6 +4815,7 @@ dependencies = [
  "serde",
  "serde_json",
  "tempfile",
+ "thumbs-client",
  "thumbs-core",
  "thumbs-mcp",
  "thumbs-model",
@@ -4827,6 +4828,13 @@ dependencies = [
  "tokio-tungstenite 0.28.0",
  "tokio-util",
  "toml",
+]
+
+[[package]]
+name = "thumbs-client"
+version = "0.1.0"
+dependencies = [
+ "serde_json",
 ]
 
 [[package]]
@@ -4854,6 +4862,7 @@ dependencies = [
  "image",
  "resvg",
  "serde_json",
+ "thumbs-client",
  "thumbs-proto",
  "tungstenite 0.28.0",
 ]
@@ -4976,6 +4985,7 @@ dependencies = [
  "futures-util",
  "ratatui",
  "serde_json",
+ "thumbs-client",
  "thumbs-proto",
  "tokio",
  "tokio-tungstenite 0.28.0",
