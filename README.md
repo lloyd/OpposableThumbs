@@ -351,7 +351,7 @@ Each step a client should show as it happens is a `status` step: "Building a con
 
 ```toml
 [profiles.connect]
-system_prompt_file = "~/dev/anthdemo/OpposableThumbs/demo/connect.txt"
+system_prompt_file = "~/dev/OpposableThumbs/demo/connect.txt"
 [profiles.connect.tools]
 start = ["adapter_map", "adapter_ops", "adapter_test", "tool_save", "sign_in", "adapter_research"]
 ```
