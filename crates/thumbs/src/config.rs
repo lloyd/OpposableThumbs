@@ -90,6 +90,11 @@ pub struct Settings {
     /// Seconds a node a client started waits with nobody attached and no
     /// turn running before it exits: `idle_exit = 600`.  0 means never.
     pub idle_exit: Option<u64>,
+    /// `[model_providers.NAME]`, and the ones the environment describes.
+    pub providers: Vec<crate::providers::Provider>,
+    /// The model to answer with, by name, from the providers: `model =
+    /// "opus"` in the config, or `--model` when no endpoint flag is given.
+    pub pick: Option<String>,
 }
 
 fn home() -> PathBuf {
@@ -120,8 +125,47 @@ pub fn load(cf: &ConfigFlags, mf: &ModelFlags) -> anyhow::Result<Settings> {
         Err(e) if !explicit && e.kind() == std::io::ErrorKind::NotFound => Table::new(),
         Err(e) => return Err(anyhow!("can't read config {}: {e}", path.display())),
     };
+    let mut table = table;
+    if let Some((managed, over)) = managed() {
+        layer(
+            &mut table,
+            over.with_context(|| format!("in {}", managed.display()))?,
+        );
+    }
     let dir = path.parent().unwrap_or(Path::new("."));
     resolve(table, cf, mf, dir).with_context(|| format!("in config {}", path.display()))
+}
+
+/// The machine's managed config, which an organization installs, read like
+/// Claude Code's managed settings: it sits over the user's, which can't
+/// change what it sets.  `THUMBS_MANAGED_CONFIG` names another file.
+fn managed() -> Option<(PathBuf, anyhow::Result<Table>)> {
+    let path = std::env::var_os("THUMBS_MANAGED_CONFIG")
+        .map(PathBuf::from)
+        .or_else(|| {
+            [
+                "/Library/Application Support/thumbs/managed.toml",
+                "/etc/thumbs/managed.toml",
+            ]
+            .iter()
+            .map(PathBuf::from)
+            .find(|p| p.exists())
+        })?;
+    let text = std::fs::read_to_string(&path).ok()?;
+    let table = text.parse::<Table>().map_err(anyhow::Error::from);
+    Some((path, table))
+}
+
+/// `over` on top of `base`, table by table.
+fn layer(base: &mut Table, over: Table) {
+    for (k, v) in over {
+        match (base.get_mut(&k), v) {
+            (Some(Value::Table(b)), Value::Table(o)) => layer(b, o),
+            (_, v) => {
+                base.insert(k, v);
+            }
+        }
+    }
 }
 
 /// `system_prompt_file` and `tool_text_file` read into `system_prompt` and
@@ -235,6 +279,18 @@ pub fn resolve(
             .map_err(|_| anyhow!("disabled_tools must be a list of tool names"))?,
         None => Vec::new(),
     };
+    let providers = crate::providers::parse(table.remove("model_providers"))?;
+    let mut pick = match table.get("model") {
+        Some(Value::String(_)) => table
+            .remove("model")
+            .and_then(|v| v.as_str().map(String::from)),
+        _ => None,
+    };
+    let mut mf = mf.clone();
+    if !providers.is_empty() && mf.kind.is_none() && mf.base_url.is_none() {
+        pick = mf.model.take().or(pick);
+    }
+    let mf = &mf;
     let idle_exit = match table.remove("idle_exit") {
         Some(v) => Some(
             u64::deserialize(v).map_err(|_| anyhow!("idle_exit must be a number of seconds"))?,
@@ -320,6 +376,8 @@ pub fn resolve(
         sign_in,
         research,
         idle_exit,
+        providers,
+        pick,
     })
 }
 

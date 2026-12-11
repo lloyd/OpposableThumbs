@@ -27,6 +27,8 @@ pub struct Responses {
     model: String,
     token: Token,
     plan: bool,
+    /// Sent with every request, besides the token.
+    headers: HeaderMap,
     /// Turns as the API sent them: reasoning goes back encrypted, and only
     /// whole turns carry it.
     turns: Mutex<Vec<Turn>>,
@@ -48,7 +50,25 @@ impl Responses {
             model: model.into(),
             token,
             plan,
+            headers: HeaderMap::new(),
             turns: Mutex::new(Vec::new()),
+        })
+    }
+
+    /// A model `kind = "responses"` in a config describes: a key from the
+    /// usual places, a proxy and headers.  With no key, no `Authorization`
+    /// goes out, for a gateway that signs requests itself.
+    pub fn from_settings(s: &crate::ModelSettings) -> anyhow::Result<Responses> {
+        let key = crate::api_key(s)?.unwrap_or_default();
+        Ok(Responses {
+            client: http::client(s.proxy.as_deref())?,
+            headers: http::headers(&s.headers)?,
+            ..Responses::new(
+                &s.base_url,
+                &s.model,
+                Arc::new(RwLock::new(Hidden(key))),
+                false,
+            )?
         })
     }
 
@@ -249,9 +269,11 @@ impl Model for Responses {
         req: &ChatRequest,
         on_delta: &mut (dyn for<'a> FnMut(&'a str) + Send),
     ) -> anyhow::Result<ChatResponse> {
-        let mut headers = HeaderMap::new();
+        let mut headers = self.headers.clone();
         let token = self.token.read().unwrap_or_else(|e| e.into_inner()).clone();
-        headers.insert(AUTHORIZATION, http::secret(&format!("Bearer {}", token.0))?);
+        if !token.0.is_empty() {
+            headers.insert(AUTHORIZATION, http::secret(&format!("Bearer {}", token.0))?);
+        }
         let url = format!("{}/responses", self.base_url);
         let started = Instant::now();
         let body = self.body(req);

@@ -277,7 +277,12 @@ impl Session {
         SessionInfo {
             id: self.id.clone(),
             cwd: self.cwd.display().to_string(),
-            model: self.config.model.model.clone(),
+            // The model's own name, since what answers can change under a
+            // session whose config leaves it to the node.
+            model: self
+                .model
+                .as_ref()
+                .map_or_else(|_| self.config.model.model.clone(), |m| m.name()),
             state: if self.working.load(Ordering::SeqCst) {
                 SessionState::Working
             } else {

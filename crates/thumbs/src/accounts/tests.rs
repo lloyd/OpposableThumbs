@@ -236,7 +236,7 @@ async fn a_key_that_works_is_kept_and_answers_the_session_already_open() {
     let dir = tempfile::tempdir().unwrap();
     let vault = Arc::new(MemVault::default());
     let a = Accounts::at(dir.path().into(), vault.clone(), true, urls.clone()).unwrap();
-    let m = a.model(Arc::new(Nobody));
+    let m = a.model(Arc::new(Nobody), None);
     assert!(say(&m).await.is_err());
     let (tx, mut rx) = unbounded_channel();
     let key = |k: &str| AccountAsk::Key {
@@ -272,7 +272,7 @@ async fn a_key_that_works_is_kept_and_answers_the_session_already_open() {
     // The next process finds it.
     let b = Accounts::at(dir.path().into(), vault.clone(), true, urls).unwrap();
     assert_eq!(
-        say(&b.model(Arc::new(Nobody))).await.unwrap(),
+        say(&b.model(Arc::new(Nobody), None)).await.unwrap(),
         "from claude"
     );
 
@@ -312,7 +312,7 @@ async fn signing_in_with_chatgpt_spends_the_plan_and_renews() {
     assert_eq!(got.attempt.unwrap().error, None);
     assert_eq!(got.connected[0].label, "me@example.com");
     assert_eq!(got.connected[0].model, "gpt-6.2-sol");
-    let m = a.model(Arc::new(Nobody));
+    let m = a.model(Arc::new(Nobody), None);
     assert_eq!(say(&m).await.unwrap(), "from the plan");
 
     // An expired token is renewed, and the new one spent.

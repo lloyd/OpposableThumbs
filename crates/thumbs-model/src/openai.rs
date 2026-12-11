@@ -2,7 +2,8 @@
 //! reference model is reached (llama-server, vLLM, Ollama and most gateways
 //! speak it).
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
+use std::sync::Mutex;
 use std::time::Instant;
 
 use anyhow::bail;
@@ -27,6 +28,10 @@ pub struct OpenAiModel {
     temperature: Option<f32>,
     max_tokens: Option<u32>,
     headers: HeaderMap,
+    /// What a server attached to each tool call it made, by call id, to go
+    /// back with the call.  Gemini puts its thought signature there and
+    /// refuses a replayed call without it.
+    extras: Mutex<HashMap<String, Value>>,
 }
 
 impl OpenAiModel {
@@ -44,13 +49,15 @@ impl OpenAiModel {
             temperature: s.temperature,
             max_tokens: s.max_tokens,
             headers,
+            extras: Mutex::new(HashMap::new()),
         })
     }
 
     fn body(&self, req: &ChatRequest) -> Value {
+        let extras = self.extras.lock().unwrap_or_else(|e| e.into_inner());
         let mut body = json!({
             "model": self.model,
-            "messages": req.messages.iter().map(message).collect::<Vec<_>>(),
+            "messages": req.messages.iter().map(|m| message(m, &extras)).collect::<Vec<_>>(),
             "stream": true,
             "stream_options": {"include_usage": true},
         });
@@ -77,8 +84,15 @@ impl OpenAiModel {
     }
 }
 
-fn message(m: &ChatMessage) -> Value {
+fn message(m: &ChatMessage, extras: &HashMap<String, Value>) -> Value {
     let mut v = role_message(m);
+    if let Some(calls) = v.get_mut("tool_calls").and_then(Value::as_array_mut) {
+        for (call, c) in calls.iter_mut().zip(&m.tool_calls) {
+            if let Some(extra) = extras.get(&c.id) {
+                call["extra_content"] = extra.clone();
+            }
+        }
+    }
     // llama.cpp reads an assistant turn's thinking back from the field it
     // streams it in, and a chat template decides what to render; Pi sends it
     // the same way.
@@ -129,6 +143,8 @@ pub(crate) struct Stream {
     /// goes back.
     pub reasoning: String,
     calls: BTreeMap<u64, ToolCall>,
+    /// Each call's `extra_content`, by index.
+    extras: BTreeMap<u64, Value>,
     pub usage: Usage,
     pub finish: String,
     pub done: bool,
@@ -201,6 +217,9 @@ impl Stream {
                 name: String::new(),
                 arguments: String::new(),
             });
+            if let Some(extra) = tc.get("extra_content").filter(|e| !e.is_null()) {
+                self.extras.insert(index, extra.clone());
+            }
             if let Some(id) = tc
                 .get("id")
                 .and_then(Value::as_str)
@@ -247,14 +266,18 @@ impl Stream {
             .iter()
             .filter(|(_, c)| !c.name.is_empty())
             .map(|(i, c)| ToolCall {
-                id: if c.id.is_empty() {
-                    format!("call_{i}")
-                } else {
-                    c.id.clone()
-                },
+                id: call_id(*i, c),
                 name: c.name.clone(),
                 arguments: c.arguments.clone(),
             })
+            .collect()
+    }
+
+    /// Each call's `extra_content`, by the id it goes back under.
+    fn extras(&self) -> Vec<(String, Value)> {
+        self.extras
+            .iter()
+            .filter_map(|(i, e)| Some((call_id(*i, self.calls.get(i)?), e.clone())))
             .collect()
     }
 
@@ -269,6 +292,14 @@ impl Stream {
             ttft_ms,
             reasoning: self.reasoning,
         }
+    }
+}
+
+fn call_id(index: u64, c: &ToolCall) -> String {
+    if c.id.is_empty() {
+        format!("call_{index}")
+    } else {
+        c.id.clone()
     }
 }
 
@@ -308,6 +339,10 @@ impl Model for OpenAiModel {
                 self.url
             );
         }
+        self.extras
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .extend(s.extras());
         Ok(s.into_response(ttft.unwrap_or(0)))
     }
 }
@@ -316,6 +351,27 @@ impl Model for OpenAiModel {
 mod tests {
     use super::*;
     use thumbs_proto::ToolSpec;
+
+    #[test]
+    fn a_tool_calls_extra_content_goes_back_with_it() {
+        let (s, _) = run(&[
+            r#"{"choices":[{"delta":{"tool_calls":[{"index":0,"id":"c1","extra_content":{"google":{"thought_signature":"sig"}},"function":{"name":"ls","arguments":"{}"}}]}}]}"#,
+            r#"{"choices":[{"delta":{},"finish_reason":"tool_calls"}]}"#,
+        ]);
+        let m = OpenAiModel::new(&ModelSettings::default()).unwrap();
+        m.extras.lock().unwrap().extend(s.extras());
+        let mut asked = ChatMessage::new(Role::Assistant, "");
+        asked.tool_calls = s.tool_calls();
+        let body = m.body(&ChatRequest {
+            messages: vec![ChatMessage::new(Role::User, "hi"), asked],
+            tools: vec![],
+        });
+        assert_eq!(
+            body["messages"][1]["tool_calls"][0]["extra_content"]["google"]["thought_signature"],
+            "sig"
+        );
+        assert!(body["messages"][0].get("extra_content").is_none());
+    }
 
     fn run(chunks: &[&str]) -> (Stream, String) {
         let mut s = Stream::default();

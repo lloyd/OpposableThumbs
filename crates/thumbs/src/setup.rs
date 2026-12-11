@@ -28,7 +28,12 @@ fn model_factory(accounts: Arc<Accounts>) -> ModelFactory {
     Arc::new(move |cfg: &ModelConfig| {
         let model = thumbs_model::from_settings(&model_settings(cfg)?)?;
         Ok(if accounts::marked(cfg) {
-            accounts.model(model)
+            let pick = cfg
+                .extra
+                .get("pick")
+                .and_then(|v| v.as_str())
+                .map(String::from);
+            accounts.model(model, pick)
         } else {
             model
         })
@@ -43,6 +48,7 @@ pub async fn node(s: &Settings, cwd: PathBuf, main: bool) -> anyhow::Result<Arc<
         vault(s),
         accounts::marked(&s.session.model),
     )?;
+    accounts.configure(s.providers.clone(), s.pick.clone());
     let factory = model_factory(accounts.clone());
     let (mut all, about) = tools_and_about(s).await;
     let mut defaults = s.session.clone();

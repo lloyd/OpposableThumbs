@@ -338,7 +338,9 @@ impl Node {
         let system = prompt::render(&template, &cwd_text, &now_rfc3339()[..10]);
         let opened = EventKind::SessionOpened {
             cwd: cwd_text,
-            model: config.model.model.clone(),
+            model: model
+                .as_ref()
+                .map_or_else(|_| config.model.model.clone(), |m| m.name()),
             prompt_hash: sha256_hex(template.as_bytes()),
             tools_hash: sha256_hex(serde_json::to_string(&loaded)?.as_bytes()),
             config: traced_config(&config)?,

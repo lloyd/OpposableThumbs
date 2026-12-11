@@ -208,6 +208,37 @@ name = "echo"
 command = "/path/to/an/mcp/server"
 ```
 
+#### Providers
+
+A provider names an endpoint once, and the node asks it what models it serves when it starts, so a new model shows up without touching the config.  Every model of every provider is a choice in the TUI's `/model` and the Mac app's Models.  This is three gateways that sign requests themselves, so they take no key, only a proxy:
+
+```toml
+model = "opus"                        # which model answers, by name
+
+[model_providers.claude]
+kind = "anthropic"                    # the Messages API; lists /v1/models
+base_url = "http://claude.gateway.example"
+proxy = "http://localhost:8888"
+
+[model_providers.gemini]
+kind = "vertex"                       # Gemini on Vertex AI; lists Google's catalog
+base_url = "http://vertex.gateway.example"
+project = "my-project"                # and location, "global" by default
+proxy = "http://localhost:8888"
+
+[model_providers.gpt]
+kind = "responses"                    # OpenAI's Responses API
+discover = false                      # this gateway can't list its models,
+models_cmd = "~/bin/gpt-models"       # so a command prints them as JSON
+proxy = "http://localhost:8888"
+```
+
+`kind` is `anthropic`, `anthropic-bearer`, `openai` (chat completions, which most servers speak, Gemini's API key endpoint too), `responses` or `vertex`.  A provider takes `api_key_env` or `api_key_cmd` for a key, `headers`, and `models`, a list of ids or of `{id, name, base_url, wire}` tables for models served somewhere else or under another name, which is also what `models_cmd` prints.  With no key nothing is sent, for a gateway that signs requests itself.  Gemini's thought signatures go back with its tool calls, which it refuses without.
+
+A name picks a model the way Claude Code's do: `provider/model`, a model's id, a provider's name (its first model), or a word in ids, which takes the newest model that has it, so `opus` is the newest Claude Opus, `gemini` the newest Gemini and `sol` the newest GPT Sol.  `ANTHROPIC_DEFAULT_OPUS_MODEL`, `_SONNET_` and `_HAIKU_` pin Claude's three words, as they do for Claude Code.  `model` in the config is the default, a model picked in `/model` or Models wins over it, and `--model` wins for one run.  With no provider configured, `ANTHROPIC_BASE_URL` (with `ANTHROPIC_AUTH_TOKEN` or `ANTHROPIC_API_KEY`, and `ANTHROPIC_CUSTOM_HEADERS`) and `OPENAI_BASE_URL` make one, read the way Claude Code reads them.
+
+A machine's managed config, `/Library/Application Support/thumbs/managed.toml` or `/etc/thumbs/managed.toml`, sits over the user's like Claude Code's managed settings, so an organization can put its gateway there once.
+
 `--tools pi` loads exactly read, write, edit and bash (the benchmark baseline), `all` loads every tool, and `search` starts with `tool_search` and `tool_call` alone (rules 10 and 11).  `disabled_tools = ["bash"]` leaves tools out of the node by name, so an experiment can take one away, such as the shell from a node whose adapters should be the only way in.
 
 Every way the harness differs from Pi is a key, so one build can run as Pi does and then add back one difference at a time.  Left out, each one keeps the harness as it is.  Here they are set the way Pi works:
