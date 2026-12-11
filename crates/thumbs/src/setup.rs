@@ -44,7 +44,7 @@ pub async fn node(s: &Settings, cwd: PathBuf, main: bool) -> anyhow::Result<Arc<
         accounts::marked(&s.session.model),
     )?;
     let factory = model_factory(accounts.clone());
-    let mut all = tools(s).await;
+    let (mut all, about) = tools_and_about(s).await;
     let mut defaults = s.session.clone();
     if let Some(by) = defaults.tools.chests.clone() {
         let by = thumbs_tools::chest::ChestsBy::parse(&by)
@@ -63,6 +63,9 @@ pub async fn node(s: &Settings, cwd: PathBuf, main: bool) -> anyhow::Result<Arc<
         model_factory: factory.clone(),
         main_session: false,
     })?;
+    for (name, text) in &about {
+        node.describe_system(name, text);
+    }
     let asked = accounts.clone();
     node.set_account_hook(Arc::new(move |ask, client| asked.ask(ask, client)));
     if let Some(net) = net(s) {
@@ -85,6 +88,9 @@ pub async fn node(s: &Settings, cwd: PathBuf, main: bool) -> anyhow::Result<Arc<
             a.connect.kv.set(&key, ends.into());
         }
     }));
+    for a in adapters.all() {
+        node.describe_system(&a.spec.name, &a.spec.description);
+    }
     if s.preset != Some(Preset::Pi) {
         for t in thumbs_script::tool::tools(adapters.clone()) {
             register(t);
@@ -249,9 +255,15 @@ pub fn net(s: &Settings) -> Option<Arc<dyn thumbs_script::connect::Net>> {
 /// that won't start is reported and skipped, so one bad entry doesn't stop
 /// the node.
 pub async fn tools(s: &Settings) -> Vec<Arc<dyn Tool>> {
+    tools_and_about(s).await.0
+}
+
+/// `tools`, with what each MCP server says it holds, by server name.
+pub async fn tools_and_about(s: &Settings) -> (Vec<Arc<dyn Tool>>, Vec<(String, String)>) {
     let builtins = &s.session.builtins;
+    let mut about = Vec::new();
     if s.preset == Some(Preset::Pi) {
-        return thumbs_tools::pi_tools_with(builtins);
+        return (thumbs_tools::pi_tools_with(builtins), about);
     }
     let mut tools = thumbs_tools::all_with(builtins);
     tools.extend(thumbs_trace::tools());
@@ -261,11 +273,16 @@ pub async fn tools(s: &Settings) -> Vec<Arc<dyn Tool>> {
     });
     for (name, r) in futures_util::future::join_all(servers).await {
         match r {
-            Ok(server) => tools.extend(server.tools()),
+            Ok(server) => {
+                if let Some(text) = server.instructions() {
+                    about.push((name, text.to_string()));
+                }
+                tools.extend(server.tools())
+            }
             Err(e) => eprintln!("thumbs: MCP server {name} is skipped: {e:#}"),
         }
     }
-    tools
+    (tools, about)
 }
 
 #[cfg(test)]

@@ -2,7 +2,7 @@
 //! protocol to any number of clients (rules 3 and 4) and is the `Host` every
 //! tool calls back into.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, RwLock, Weak};
@@ -100,6 +100,8 @@ pub struct Node {
     next_id: AtomicU64,
     /// Secrets asked of a client and not yet answered, by ask id.
     secrets: Mutex<HashMap<String, Pending>>,
+    /// What each connected system (an adapter or MCP server) says it holds.
+    about: RwLock<BTreeMap<String, String>>,
 }
 
 /// A secret prompt a client shows: the session it's shown in, the
@@ -140,6 +142,7 @@ impl Node {
             next_conn: AtomicU64::new(1),
             next_id: AtomicU64::new(1),
             secrets: Mutex::new(HashMap::new()),
+            about: RwLock::new(BTreeMap::new()),
         });
         if node.opts.main_session {
             node.open_main()?;
@@ -372,7 +375,20 @@ impl Node {
     /// `start = "all"` leaves the search builtins out so E1 runs Pi's tools
     /// and nothing else.
     fn initial_tools(&self, start: &ToolStart, hide: &[String]) -> anyhow::Result<Vec<ToolSpec>> {
-        let builtins = || vec![search::tool_search_spec(), search::tool_call_spec()];
+        let shown: Vec<_> = self
+            .registry
+            .specs()
+            .into_iter()
+            .filter(|t| !hide.contains(&t.name))
+            .collect();
+        let systems = search::systems(&shown);
+        let about = self.about.read().unwrap().clone();
+        let builtins = || {
+            vec![
+                search::tool_search_spec(&systems, &about),
+                search::tool_call_spec(),
+            ]
+        };
         Ok(match start {
             ToolStart::Mode(StartMode::All) => self
                 .registry
@@ -962,6 +978,17 @@ impl Node {
 
     /// Builds a tool from a client's spec and source and registers it,
     /// returning its version.
+    /// Records what a connected system says it holds (an MCP server's
+    /// instructions, an adapter's description), first sentence only, for the
+    /// list of systems in tool_search.  Sessions opened after see it.
+    pub fn describe_system(&self, name: &str, about: &str) {
+        let first = about.split_inclusive(". ").next().unwrap_or("").trim();
+        let first: String = first.chars().take(160).collect();
+        if !first.is_empty() {
+            self.about.write().unwrap().insert(name.into(), first);
+        }
+    }
+
     pub fn put_tool(&self, spec: ToolSpec, source: ToolSource) -> anyhow::Result<u32> {
         let hook = self.put_hook.read().unwrap().clone();
         let tool = match hook {
