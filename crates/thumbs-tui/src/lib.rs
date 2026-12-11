@@ -168,6 +168,9 @@ pub async fn interactive(o: Options) -> anyhow::Result<()> {
     app.env = o.env.clone();
     app.config = o.config.clone();
     app.pending = o.prompt.clone();
+    // The accounts say which model answers, and again once the providers
+    // have listed theirs.
+    let _ = out_tx.send(ClientMsg::Account(thumbs_proto::AccountAsk::Status));
     if let Some(c) = &o.command {
         for action in app.command(c) {
             if let Action::Send(msg) = action {

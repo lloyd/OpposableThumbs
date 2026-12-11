@@ -514,6 +514,19 @@ impl App {
                 self.note(text, t.state == "failed");
             }
         }
+        // What answers is the node's choice until a call says otherwise,
+        // and the providers may still have been listing when it opened.
+        let own_pick = self
+            .config
+            .as_ref()
+            .is_some_and(|c| !c["model"]["pick"].is_null());
+        if !own_pick
+            && self.turns == 0
+            && let Some(c) = a.connected.iter().find(|c| c.provider == a.active)
+            && !c.model.is_empty()
+        {
+            self.model = c.model.clone();
+        }
         if let Some(m) = self.menu.as_mut() {
             match m.kind {
                 MenuKind::Models => {
