@@ -7,7 +7,7 @@ mod chatgpt;
 #[cfg(test)]
 mod tests;
 
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex, RwLock};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
@@ -22,6 +22,8 @@ use thumbs_proto::{Account, AccountAsk, Attempt, FoundKey, Hidden, ModelChoice, 
 use thumbs_script::auth::Vault;
 use thumbs_script::connect::Net;
 use thumbs_script::net::RealNet;
+
+use crate::providers::{self, Offered, Provider};
 use tokio::sync::mpsc::UnboundedSender;
 
 pub const ANTHROPIC: &str = "anthropic";
@@ -81,6 +83,8 @@ struct Saved {
     /// This machine, to OpenAI.
     host_id: String,
     chatgpt: Option<chatgpt::Registration>,
+    /// The model picked of each configured provider, by its name.
+    picks: BTreeMap<String, String>,
 }
 
 #[derive(Default)]
@@ -96,6 +100,8 @@ struct State {
     clients: Vec<UnboundedSender<ServerMsg>>,
     found: Option<Vec<(FoundKey, Hidden)>>,
     local: bool,
+    /// What each configured provider serves, or why it couldn't say.
+    offered: BTreeMap<String, Result<Vec<Offered>, String>>,
 }
 
 /// Takes a provider and how its key ends, if it has one.
@@ -117,6 +123,12 @@ pub struct Accounts {
     plan: Token,
     expires: Mutex<u64>,
     renewing: tokio::sync::Mutex<()>,
+    /// `[model_providers]`, which answer before any account.
+    providers: RwLock<Vec<Provider>>,
+    /// The config's `model`, when nobody has picked one since.
+    default_pick: RwLock<Option<String>>,
+    /// False while the providers are still listing their models.
+    ready: tokio::sync::watch::Sender<bool>,
 }
 
 impl Accounts {
@@ -159,7 +171,131 @@ impl Accounts {
             plan: Arc::new(RwLock::new(Hidden(String::new()))),
             expires: Mutex::new(0),
             renewing: tokio::sync::Mutex::new(()),
+            providers: RwLock::new(Vec::new()),
+            default_pick: RwLock::new(None),
+            ready: tokio::sync::watch::channel(true).0,
         }))
+    }
+
+    /// Takes the config's providers and its `model`, and lists what each
+    /// provider serves.  Needs a tokio runtime.
+    pub fn configure(self: &Arc<Self>, providers: Vec<Provider>, pick: Option<String>) {
+        *self.default_pick.write().unwrap_or_else(|e| e.into_inner()) = pick;
+        if providers.is_empty() {
+            return;
+        }
+        *self.providers.write().unwrap_or_else(|e| e.into_inner()) = providers.clone();
+        self.ready.send_replace(false);
+        let me = self.clone();
+        tokio::spawn(async move {
+            let listed = futures_util::future::join_all(providers.iter().map(|p| async move {
+                let offered = p.offered().await.map_err(|e| format!("{e:#}"));
+                if let Err(e) = &offered {
+                    eprintln!("thumbs: [model_providers.{}] {e}", p.name);
+                }
+                (p.name.clone(), offered)
+            }))
+            .await;
+            {
+                let mut s = me.state();
+                s.offered = listed.into_iter().collect();
+                s.turn += 1;
+            }
+            me.ready.send_replace(true);
+            me.tell();
+        });
+    }
+
+    fn provider(&self, name: &str) -> Option<Provider> {
+        let ps = self.providers.read().unwrap_or_else(|e| e.into_inner());
+        ps.iter().find(|p| p.name == name).cloned()
+    }
+
+    /// Each provider and account with the models it serves, configured
+    /// providers first, for choosing among them.
+    fn menu(s: &State) -> Vec<(String, Vec<Offered>)> {
+        let mut out: Vec<(String, Vec<Offered>)> = s
+            .offered
+            .iter()
+            .filter_map(|(n, r)| Some((n.clone(), r.as_ref().ok()?.clone())))
+            .collect();
+        for a in &s.saved.accounts {
+            if s.offered.contains_key(&a.provider) {
+                continue;
+            }
+            let models = a
+                .models
+                .iter()
+                .map(|m| Offered {
+                    id: m.id.clone(),
+                    name: m.name.clone(),
+                    base_url: None,
+                    wire: None,
+                })
+                .collect();
+            out.push((a.provider.clone(), models));
+        }
+        out
+    }
+
+    /// Which provider and model answer: the session's pick, then the one
+    /// picked last, then the config's `model`, then the first configured.
+    fn choose(&self, session: Option<&str>) -> Option<(u64, String, String)> {
+        let s = self.state();
+        let menu = Accounts::menu(&s);
+        let pairs = menu.iter().map(|(p, l)| (p.as_str(), l.as_slice()));
+        let var = |k: &str| std::env::var(k).ok();
+        let resolved = |name: &str| providers::resolve(name, pairs.clone(), var);
+        if let Some((p, m)) = session.and_then(resolved) {
+            return Some((s.turn, p, m));
+        }
+        let active = &s.saved.active;
+        if let Some((_, list)) = menu.iter().find(|(p, _)| p == active) {
+            let model = match s.offered.contains_key(active) {
+                true => s
+                    .saved
+                    .picks
+                    .get(active)
+                    .filter(|m| list.iter().any(|o| &o.id == *m))
+                    .cloned()
+                    .or_else(|| list.first().map(|o| o.id.clone())),
+                false => s
+                    .saved
+                    .accounts
+                    .iter()
+                    .find(|a| &a.provider == active)
+                    .map(|a| a.model.clone()),
+            };
+            if let Some(m) = model {
+                return Some((s.turn, active.clone(), m));
+            }
+        }
+        let pick = self
+            .default_pick
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone();
+        if let Some((p, m)) = pick.as_deref().and_then(resolved) {
+            return Some((s.turn, p, m));
+        }
+        s.offered.iter().find_map(|(p, r)| {
+            let first = r.as_ref().ok()?.first()?;
+            Some((s.turn, p.clone(), first.id.clone()))
+        })
+    }
+
+    /// A configured provider's model, built.
+    fn build_configured(&self, provider: &str, model: &str) -> anyhow::Result<Arc<dyn Model>> {
+        let p = self
+            .provider(provider)
+            .ok_or_else(|| anyhow!("no provider {provider:?} in the config"))?;
+        let offered = self
+            .state()
+            .offered
+            .get(provider)
+            .and_then(|r| r.as_ref().ok()?.iter().find(|o| o.id == model).cloned());
+        let o = offered.ok_or_else(|| anyhow!("{provider} doesn't serve {model}"))?;
+        thumbs_model::from_settings(&p.settings(&o))
     }
 
     fn state(&self) -> std::sync::MutexGuard<'_, State> {
@@ -214,6 +350,12 @@ impl Accounts {
                     if !s.ignored.contains(&provider) {
                         s.ignored.push(provider);
                     }
+                });
+            }
+            AccountAsk::Use { provider, model } if self.provider(&provider).is_some() => {
+                self.change(client, |s| {
+                    s.picks.insert(provider.clone(), model);
+                    s.active = provider;
                 });
             }
             AccountAsk::Use { provider, model } => {
@@ -294,13 +436,53 @@ impl Accounts {
 
     /// What a client may know: everything but the keys.
     fn status(&self) -> thumbs_proto::Accounts {
+        let chosen = self.choose(None);
         let s = self.state();
         let has = |p: &str| s.saved.accounts.iter().any(|a| a.provider == p);
+        let mut connected: Vec<Account> = s
+            .offered
+            .iter()
+            .map(|(name, r)| {
+                let list = r.as_ref().map(Vec::as_slice).unwrap_or_default();
+                let model = match &chosen {
+                    Some((_, p, m)) if p == name => m.clone(),
+                    _ => s
+                        .saved
+                        .picks
+                        .get(name)
+                        .cloned()
+                        .or_else(|| list.first().map(|o| o.id.clone()))
+                        .unwrap_or_default(),
+                };
+                Account {
+                    provider: name.clone(),
+                    label: match r {
+                        Ok(_) => "from your config".into(),
+                        Err(e) => format!("unreachable: {e}"),
+                    },
+                    model,
+                    models: list
+                        .iter()
+                        .map(|o| ModelChoice {
+                            id: o.id.clone(),
+                            name: o.name.clone(),
+                        })
+                        .collect(),
+                }
+            })
+            .collect();
+        connected.extend(
+            s.saved
+                .accounts
+                .iter()
+                .filter(|a| !s.offered.contains_key(&a.provider))
+                .cloned(),
+        );
         thumbs_proto::Accounts {
             managed: self.managed,
             local: s.local,
-            active: s.saved.active.clone(),
-            connected: s.saved.accounts.clone(),
+            active: chosen.map(|(_, p, _)| p).unwrap_or_default(),
+            connected,
             found: s
                 .found
                 .iter()
@@ -575,23 +757,13 @@ impl Accounts {
         })
     }
 
-    /// Which account answers now: its change count, provider and model.
-    fn pick(&self) -> Option<(u64, String, String)> {
-        let s = self.state();
-        let a = s
-            .saved
-            .accounts
-            .iter()
-            .find(|a| a.provider == s.saved.active)?;
-        Some((s.turn, a.provider.clone(), a.model.clone()))
-    }
-
-    /// A model that answers with whatever account is connected when it's
-    /// called, and with `local` when none is.
-    pub fn model(self: &Arc<Self>, local: Arc<dyn Model>) -> Arc<dyn Model> {
+    /// A model that answers with whatever provider or account is picked
+    /// when it's called, `pick` first, and with `local` when there's none.
+    pub fn model(self: &Arc<Self>, local: Arc<dyn Model>, pick: Option<String>) -> Arc<dyn Model> {
         Arc::new(Connected {
             accounts: self.clone(),
             local,
+            pick,
             built: Mutex::new(None),
         })
     }
@@ -602,13 +774,15 @@ impl Accounts {
 struct Connected {
     accounts: Arc<Accounts>,
     local: Arc<dyn Model>,
+    /// The session's own choice, by name.
+    pick: Option<String>,
     built: Mutex<Option<(u64, Arc<dyn Model>)>>,
 }
 
 #[async_trait]
 impl Model for Connected {
     fn name(&self) -> String {
-        match self.accounts.pick() {
+        match self.accounts.choose(self.pick.as_deref()) {
             Some((_, _, model)) => model,
             None => self.local.name(),
         }
@@ -619,19 +793,27 @@ impl Model for Connected {
         req: &ChatRequest,
         on_delta: &mut (dyn for<'a> FnMut(&'a str) + Send),
     ) -> anyhow::Result<ChatResponse> {
-        let Some((turn, provider, model)) = self.accounts.pick() else {
+        let mut ready = self.accounts.ready.subscribe();
+        let _ = tokio::time::timeout(Duration::from_secs(30), ready.wait_for(|r| *r)).await;
+        let Some((turn, provider, model)) = self.accounts.choose(self.pick.as_deref()) else {
             return self
                 .local
                 .complete(req, on_delta)
                 .await
                 .context("no model is connected, and the local one didn't answer");
         };
-        if provider == CHATGPT {
+        let configured = self.accounts.provider(&provider).is_some();
+        if provider == CHATGPT && !configured {
             self.accounts.renew().await?;
         }
         let built = self.built.lock().unwrap_or_else(|e| e.into_inner()).clone();
         let m = match built {
             Some((t, m)) if t == turn => m,
+            _ if configured => {
+                let m = self.accounts.build_configured(&provider, &model)?;
+                *self.built.lock().unwrap_or_else(|e| e.into_inner()) = Some((turn, m.clone()));
+                m
+            }
             _ => {
                 let token = match provider.as_str() {
                     CHATGPT => self.accounts.plan.clone(),

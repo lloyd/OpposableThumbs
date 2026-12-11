@@ -8,6 +8,7 @@ mod attach;
 mod config;
 mod icons;
 mod inspect;
+mod providers;
 mod replay;
 mod run;
 mod search;

@@ -4,6 +4,7 @@
 //! every model call can say what the cache saved (rule 11).
 
 mod anthropic;
+pub mod catalog;
 mod http;
 mod key;
 mod openai;
@@ -26,7 +27,8 @@ use key::api_key;
 /// How to reach a model.  Mirrors `thumbs_core::config::ModelConfig` field for
 /// field, so the binary converts one to the other.
 ///
-/// `kind` is `openai` or `anthropic`.  An `anthropic` model sends its key as
+/// `kind` is `openai` (chat completions), `responses` (OpenAI's Responses
+/// API) or `anthropic`.  An `anthropic` model sends its key as
 /// `x-api-key`, and `anthropic-bearer` sends it as `Authorization: Bearer`,
 /// which is what most gateways in front of the Messages API expect.
 ///
@@ -98,6 +100,9 @@ pub fn from_settings(s: &ModelSettings) -> anyhow::Result<Arc<dyn Model>> {
         "openai" => Arc::new(OpenAiModel::new(s)?),
         "anthropic" => Arc::new(AnthropicModel::new(s, false)?),
         "anthropic-bearer" => Arc::new(AnthropicModel::new(s, true)?),
-        other => bail!("unknown model kind {other:?}: use \"openai\" or \"anthropic\""),
+        "responses" => Arc::new(Responses::from_settings(s)?),
+        other => bail!(
+            "unknown model kind {other:?}: use \"openai\", \"responses\", \"anthropic\" or \"anthropic-bearer\""
+        ),
     })
 }
