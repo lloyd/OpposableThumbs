@@ -51,6 +51,10 @@ pub struct Provider {
     pub models_cmd: Option<String>,
     #[serde(default)]
     pub max_tokens: Option<u32>,
+    /// Words that keep a listed model out, as in `exclude = ["fable"]` for
+    /// models an account can see and not use.
+    #[serde(default)]
+    pub exclude: Vec<String>,
 }
 
 fn yes() -> bool {
@@ -195,6 +199,7 @@ impl Provider {
             models: Vec::new(),
             models_cmd: None,
             max_tokens: None,
+            exclude: Vec::new(),
         }
     }
 
@@ -284,6 +289,17 @@ impl Provider {
         }
         let mut seen = std::collections::HashSet::new();
         out.retain(|m| seen.insert(m.id.clone()));
+        let words = |id: &str| {
+            id.split(['-', '.', '/', '['])
+                .map(str::to_string)
+                .collect::<Vec<_>>()
+        };
+        out.retain(|m| {
+            !self
+                .exclude
+                .iter()
+                .any(|x| *x == m.id || words(&m.id).contains(x))
+        });
         if out.is_empty() {
             return Err(why.unwrap_or_else(|| anyhow!("lists no models")));
         }
@@ -418,7 +434,8 @@ mod tests {
             [gpt]
             kind = "responses"
             discover = false
-            models = ["gpt-x", { id = "gpt-y", base_url = "http://y.example/v1", wire = "gpt-y-ptu" }]
+            models = ["gpt-x", { id = "gpt-y", base_url = "http://y.example/v1", wire = "gpt-y-ptu" }, "gpt-z-fable"]
+            exclude = ["fable", "gpt-x"]
             "#,
         )
         .unwrap();
@@ -438,6 +455,15 @@ mod tests {
         assert_eq!(
             (s.kind.as_str(), s.base_url.as_str(), s.model.as_str()),
             ("responses", "http://y.example/v1", "gpt-y-ptu")
+        );
+        let offered = tokio::runtime::Runtime::new()
+            .unwrap()
+            .block_on(gpt.offered())
+            .unwrap();
+        assert_eq!(
+            offered.iter().map(|o| o.id.as_str()).collect::<Vec<_>>(),
+            ["gpt-y"],
+            "excluded by word and by id"
         );
         let bad: toml::Value = toml::from_str("[g]\nkind = \"vertex\"\n").unwrap();
         assert!(parse(Some(bad)).is_err());
