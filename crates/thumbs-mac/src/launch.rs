@@ -466,7 +466,16 @@ mod tests {
             started.elapsed() >= ready,
             "waits for a node that never answers"
         );
-        let seen = fs::read_to_string(&args).unwrap();
+        // The script may not have run yet on a busy machine, so wait for its file.
+        let seen = (0..50)
+            .find_map(|_| {
+                let s = fs::read_to_string(&args).ok();
+                if s.is_none() {
+                    std::thread::sleep(Duration::from_millis(100));
+                }
+                s
+            })
+            .expect("the node never wrote its arguments");
         assert!(
             seen.starts_with(&format!("node --assistant --listen {addr} --cwd ")),
             "{seen}"
