@@ -284,6 +284,14 @@ impl Accounts {
         })
     }
 
+    /// Whether some provider or account has a model by `name`.
+    fn serves(&self, name: &str) -> bool {
+        let s = self.state();
+        let menu = Accounts::menu(&s);
+        let pairs = menu.iter().map(|(p, l)| (p.as_str(), l.as_slice()));
+        providers::resolve(name, pairs, |k| std::env::var(k).ok()).is_some()
+    }
+
     /// A configured provider's model, built.
     fn build_configured(&self, provider: &str, model: &str) -> anyhow::Result<Arc<dyn Model>> {
         let p = self
@@ -795,6 +803,13 @@ impl Model for Connected {
     ) -> anyhow::Result<ChatResponse> {
         let mut ready = self.accounts.ready.subscribe();
         let _ = tokio::time::timeout(Duration::from_secs(30), ready.wait_for(|r| *r)).await;
+        // A name nothing serves is a mistake to say, as Claude Code says it,
+        // not a reason to answer with some other model.
+        if let Some(name) = &self.pick
+            && !self.accounts.serves(name)
+        {
+            bail!("no provider serves a model named {name:?}; /model lists the ones they do");
+        }
         let Some((turn, provider, model)) = self.accounts.choose(self.pick.as_deref()) else {
             return self
                 .local
