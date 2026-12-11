@@ -64,6 +64,7 @@
   .close { padding: 88px 0 40px; }
   .close blockquote { margin: 0; font-family: var(--serif); font-size: clamp(26px, 3.6vw, 40px); line-height: 1.25; text-wrap: balance; }
   .close p { color: var(--soft); max-width: 720px; }
+  .limits + .limits { margin-top: 16px; }
   .limits { background: var(--card); border: 1px solid var(--line); border-radius: 16px; padding: 22px 26px; margin-top: 36px; font-size: 16px; color: var(--soft); }
   .limits b { color: var(--ink); }
   footer { padding: 36px 0 64px; font-size: 14px; color: var(--soft); }
@@ -161,14 +162,17 @@
     <blockquote>Software engineers got their December. The rest of the world is still waiting for the moment an assistant can simply go and do the thing.</blockquote>
     <p>What stands in the way is tools: the connections between a model and the sites where your life actually happens. Opposable Thumbs is a bet that the assistant should build those connections itself, one question at a time, for the services each person really uses, and that it can do so safely.</p>
     <div class="limits">
-      <b>What this is, and is not.</b> It is a working prototype, not a product. Sign-in is the hard part and still needs you. It reads from your accounts; it has not been tested on changing anything. On a public benchmark of 31,232 tools it matched Claude Code's accuracy within noise while reading about 2% of the tokens, an early result that still needs confirming on tasks it has not seen.
+      <b>What this is, and is not.</b> It is a working prototype, not a product. Sign-in is the hard part and still needs you. It reads from your accounts; it has not been tested on changing anything. On <a href="https://lloyd.github.io/Toolapalooza/">Toolapalooza</a>, a public benchmark of 31,232 tools, it matched Claude Code's accuracy within noise while reading about 2% of the tokens. That is an early result that still needs confirming on tasks it has not seen; the numbers and their caveats are <a href="https://lloyd.github.io/Toolapalooza/">published there</a>.
+    </div>
+    <div class="limits">
+      <b>Written in Rust and Lua,</b> because safety is more important than speed, and "models are better at JavaScript" is a myth. We measured it: <a href="https://lloyd.github.io/LeastResistance/">LeastResistance</a> runs the same tasks in seven languages, and so far no language stands out.
     </div>
   </div>
 </section>
 </main>
 
 <footer class="wrap">
-  Built by Lloyd Hilaiel, December 2026. <a href="https://github.com/lloyd/OpposableThumbs">Source</a> · <a href="https://github.com/lloyd/OpposableThumbs/releases/latest">Download</a> · <a href="game/">Too Many Tools</a>
+  Built by Lloyd Hilaiel, December 2026. <a href="https://github.com/lloyd/OpposableThumbs">Source</a> · <a href="https://github.com/lloyd/OpposableThumbs/releases/latest">Download</a> · <a href="game/">Too Many Tools</a> · <a href="https://lloyd.github.io/Toolapalooza/">Toolapalooza</a> · <a href="https://lloyd.github.io/LeastResistance/">LeastResistance</a>
 </footer>
 
 <script>
