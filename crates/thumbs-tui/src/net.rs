@@ -7,7 +7,10 @@ use crate::app::{CLIENT, NetEvent};
 use futures_util::{SinkExt, StreamExt};
 use std::time::Duration;
 use thumbs_proto::{ClientMsg, Seq, ServerMsg, to_line};
+use tokio::io::{AsyncRead, AsyncWrite};
+use tokio::net::UnixStream;
 use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender};
+use tokio_tungstenite::WebSocketStream;
 use tokio_tungstenite::tungstenite::Message;
 
 const FIRST_RETRY: Duration = Duration::from_millis(250);
@@ -32,18 +35,25 @@ pub async fn run(
         if tx.send(NetEvent::Connecting).is_err() {
             return;
         }
-        let why = match tokio_tungstenite::connect_async(url.as_str()).await {
-            Ok((ws, _)) => {
-                retry = FIRST_RETRY;
-                if tx.send(NetEvent::Connected).is_err() {
-                    return;
+        let ended = if url == thumbs_client::LOCAL {
+            link.attempt(local().await, &mut out, &tx).await
+        } else {
+            let ws = tokio_tungstenite::connect_async(url.as_str()).await;
+            link.attempt(
+                ws.map(|(ws, _)| ws).map_err(|e| e.to_string()),
+                &mut out,
+                &tx,
+            )
+            .await
+        };
+        let why = match ended {
+            Ended::Done => return,
+            Ended::Dropped { why, connected } => {
+                if connected {
+                    retry = FIRST_RETRY;
                 }
-                match link.serve(ws, &mut out, &tx).await {
-                    Some(why) => why,
-                    None => return,
-                }
+                why
             }
-            Err(e) => e.to_string(),
         };
         if tx.send(NetEvent::Disconnected(why)).is_err() || !reconnect {
             return;
@@ -53,20 +63,76 @@ pub async fn run(
     }
 }
 
+/// The node on this machine, started if it isn't running.  Every
+/// reconnect comes here, so a node that exited (idle, or rebuilt) is
+/// started again.
+async fn local() -> Result<WebSocketStream<UnixStream>, String> {
+    let open = || {
+        thumbs_client::open(
+            &thumbs_client::Home::user(),
+            &thumbs_client::Launch::default(),
+        )
+    };
+    let (std, _) = tokio::task::spawn_blocking(open)
+        .await
+        .map_err(|e| e.to_string())??;
+    let stream = std
+        .set_nonblocking(true)
+        .and_then(|()| UnixStream::from_std(std))
+        .map_err(|e| e.to_string())?;
+    let (ws, _) = tokio_tungstenite::client_async("ws://localhost/ws", stream)
+        .await
+        .map_err(|e| e.to_string())?;
+    Ok(ws)
+}
+
+enum Ended {
+    /// The client is done.
+    Done,
+    Dropped {
+        why: String,
+        connected: bool,
+    },
+}
+
 struct Link {
     session: String,
     /// The newest traced event seen on `session`.
     last: Option<Seq>,
 }
 
-type Ws =
-    tokio_tungstenite::WebSocketStream<tokio_tungstenite::MaybeTlsStream<tokio::net::TcpStream>>;
-
 impl Link {
-    /// Returns why the connection ended, or `None` when the client is done.
-    async fn serve(
+    async fn attempt<S: AsyncRead + AsyncWrite + Unpin>(
         &mut self,
-        ws: Ws,
+        ws: Result<WebSocketStream<S>, String>,
+        out: &mut UnboundedReceiver<ClientMsg>,
+        tx: &UnboundedSender<NetEvent>,
+    ) -> Ended {
+        let ws = match ws {
+            Ok(ws) => ws,
+            Err(why) => {
+                return Ended::Dropped {
+                    why,
+                    connected: false,
+                };
+            }
+        };
+        if tx.send(NetEvent::Connected).is_err() {
+            return Ended::Done;
+        }
+        match self.serve(ws, out, tx).await {
+            Some(why) => Ended::Dropped {
+                why,
+                connected: true,
+            },
+            None => Ended::Done,
+        }
+    }
+
+    /// Returns why the connection ended, or `None` when the client is done.
+    async fn serve<S: AsyncRead + AsyncWrite + Unpin>(
+        &mut self,
+        ws: WebSocketStream<S>,
         out: &mut UnboundedReceiver<ClientMsg>,
         tx: &UnboundedSender<NetEvent>,
     ) -> Option<String> {

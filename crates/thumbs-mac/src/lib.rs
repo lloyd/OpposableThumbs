@@ -1,17 +1,17 @@
 //! A native macOS client for an opposablethumbs node.  It speaks `thumbs-proto`
-//! over the node's WebSocket and nothing else (README rule 3).
+//! over the node's WebSocket, and reaches the node through `thumbs-client`
+//! (README rule 3).
 
 pub mod app;
 pub mod bundle;
 pub mod clock;
 pub mod conn;
-pub mod launch;
 pub mod md;
 pub mod state;
 pub mod timeline;
 
-/// Where a node listens unless told otherwise.
-pub const DEFAULT_URL: &str = "ws://127.0.0.1:7878/ws";
+/// This Mac's node, started if it isn't running, unless told otherwise.
+pub const DEFAULT_URL: &str = thumbs_client::LOCAL;
 
 /// The node URL and session to open, from `--url` and `--session`, then
 /// `THUMBS_URL`, then the defaults.

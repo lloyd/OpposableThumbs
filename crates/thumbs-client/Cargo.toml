@@ -1,0 +1,9 @@
+[package]
+name = "thumbs-client"
+description = "How a client finds, starts and reaches an opposablethumbs node"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+serde_json.workspace = true

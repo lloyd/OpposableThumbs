@@ -1,13 +1,16 @@
 //! `thumbs node`: a long-running node, over HTTP (the WebSocket and the web
-//! UI) or over stdio for a parent process such as the Python driver.
+//! UI) and the Unix socket clients on this machine use, or over stdio for a
+//! parent process such as the Python driver.
 
 use std::net::SocketAddr;
 use std::path::PathBuf;
 use std::sync::Arc;
-use std::time::Duration;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::time::{Duration, Instant};
 
 use anyhow::Context;
-use clap::Args;
+use clap::{Args, Subcommand};
+use thumbs_client::{Home, Owner};
 use thumbs_core::Node;
 use thumbs_proto::{ClientMsg, ServerMsg, SessionState, to_line};
 use thumbs_web::{CaptureSink, Connect, TraceIndex, TracePage, WebOptions};
@@ -15,11 +18,16 @@ use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::net::TcpListener;
 use tokio::sync::mpsc;
 
-use crate::config::{self, ConfigFlags, ModelFlags};
+use crate::config::{self, ConfigFlags, ModelFlags, Settings};
 use crate::setup;
+
+/// How long a node a client started waits, unused, before it exits.
+const IDLE_EXIT: u64 = 600;
 
 #[derive(Args, Debug)]
 pub struct NodeArgs {
+    #[command(subcommand)]
+    pub action: Option<NodeAction>,
     #[command(flatten)]
     pub model: ModelFlags,
     /// Where to serve HTTP: the web UI at /, the WebSocket at /ws
@@ -38,9 +46,48 @@ pub struct NodeArgs {
     /// makes, unless the config has a system prompt of its own
     #[arg(long)]
     pub assistant: bool,
+    /// Started by a client: exit after `idle_exit` seconds (600 unless the
+    /// config says) with nobody attached and no turn running, or when this
+    /// binary is rebuilt and no turn is running, and step aside when
+    /// another node already has the socket
+    #[arg(long)]
+    pub auto: bool,
+}
+
+#[derive(Subcommand, Debug)]
+pub enum NodeAction {
+    /// Says whether a node is running, and where
+    Status,
+    /// Stops the running node
+    Stop,
 }
 
 pub async fn node(cf: &ConfigFlags, a: NodeArgs) -> anyhow::Result<()> {
+    let home = Home::user();
+    match a.action {
+        Some(NodeAction::Status) => {
+            match thumbs_client::status(&home) {
+                Some(r) => println!(
+                    "running: pid {}, {}, socket {}{}, log {}",
+                    r.pid,
+                    r.binary.display(),
+                    home.socket().display(),
+                    r.listen
+                        .map(|l| format!(", http://{l}/"))
+                        .unwrap_or_default(),
+                    home.log().display()
+                ),
+                None => println!("not running"),
+            }
+            return Ok(());
+        }
+        Some(NodeAction::Stop) => {
+            let stopped = thumbs_client::stop(&home).map_err(anyhow::Error::msg)?;
+            println!("{}", if stopped { "stopped" } else { "not running" });
+            return Ok(());
+        }
+        None => {}
+    }
     let mut settings = config::load(cf, &a.model)?;
     // Someone works here turn after turn, so name the goals unless the
     // config says not to.
@@ -65,23 +112,189 @@ pub async fn node(cf: &ConfigFlags, a: NodeArgs) -> anyhow::Result<()> {
             .with_context(|| format!("--cwd {}", d.display()))?,
         None => std::env::current_dir()?,
     };
-    let node = setup::node(&settings, cwd, true).await?;
     if a.stdio {
-        return stdio(node).await;
+        return stdio(setup::node(&settings, cwd, true).await?).await;
     }
-    let listener = TcpListener::bind(a.listen)
-        .await
-        .with_context(|| format!("can't listen on {}", a.listen))?;
-    let addr = listener.local_addr()?;
-    println!(
-        "thumbs node on http://{addr}/ (WebSocket ws://{addr}/ws), traces in {}, captures in {}",
-        settings.trace_dir.display(),
-        settings.captures.display()
-    );
-    let connect: Connect = {
-        let node = node.clone();
-        Arc::new(move || node.connect())
+    // Claimed before the node is built, which can take a second with many
+    // adapters: a client that connects meanwhile waits in the socket's
+    // backlog instead of starting a second node.
+    let owner = match Owner::claim(&home) {
+        Ok(Some(o)) => Some(o),
+        Ok(None) if a.auto => {
+            println!("thumbs node: another node has {}", home.socket().display());
+            return Ok(());
+        }
+        Ok(None) => {
+            eprintln!(
+                "thumbs node: another node has {}, so this one serves HTTP only",
+                home.socket().display()
+            );
+            None
+        }
+        Err(e) if a.auto => {
+            return Err(e).with_context(|| format!("can't listen on {}", home.socket().display()));
+        }
+        Err(e) => {
+            eprintln!(
+                "thumbs node: can't listen on {} ({e}), so this one serves HTTP only",
+                home.socket().display()
+            );
+            None
+        }
     };
+    if let Some(o) = &owner {
+        o.record(None)?;
+    }
+    let started = std::env::current_exe()
+        .ok()
+        .and_then(|b| Some((thumbs_client::stamp(&b)?, b)));
+    let node = setup::node(&settings, cwd, true).await?;
+    let tcp = match TcpListener::bind(a.listen).await {
+        Ok(l) => Some(l),
+        Err(e) if owner.is_some() => {
+            eprintln!("thumbs node: no HTTP, since {} is taken: {e}", a.listen);
+            None
+        }
+        Err(e) => return Err(e).with_context(|| format!("can't listen on {}", a.listen)),
+    };
+    let addr = tcp.as_ref().map(|l| l.local_addr()).transpose()?;
+    if let Some(addr) = addr {
+        println!(
+            "thumbs node on http://{addr}/ (WebSocket ws://{addr}/ws), traces in {}, captures in {}",
+            settings.trace_dir.display(),
+            settings.captures.display()
+        );
+    }
+    let live = Arc::new(AtomicUsize::new(0));
+    let connect: Connect = {
+        let (node, live) = (node.clone(), live.clone());
+        Arc::new(move || counted(node.connect(), live.clone()))
+    };
+    let unix = match &owner {
+        Some(o) => {
+            if addr.is_some() {
+                o.record(addr.map(|a| a.to_string()))?;
+            }
+            println!("thumbs node on {}", home.socket().display());
+            let l = o.listener.try_clone()?;
+            l.set_nonblocking(true)?;
+            Some(tokio::net::UnixListener::from_std(l)?)
+        }
+        None => None,
+    };
+    let idle = a
+        .auto
+        .then(|| settings.idle_exit.unwrap_or(IDLE_EXIT))
+        .filter(|&s| s > 0)
+        .map(Duration::from_secs);
+    let rebuilt = started.filter(|_| a.auto);
+    let http = async {
+        match tcp {
+            Some(l) => http(l, &settings, connect.clone(), a.test_site).await,
+            None => std::future::pending().await,
+        }
+    };
+    let local = async {
+        match unix {
+            Some(l) => thumbs_web::serve_unix(l, connect.clone()).await,
+            None => std::future::pending().await,
+        }
+    };
+    let mut term = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())?;
+    let r = tokio::select! {
+        r = http => r,
+        r = local => r,
+        why = watch(node.clone(), live, idle, rebuilt) => {
+            println!("thumbs node: exiting, {why}");
+            Ok(())
+        }
+        _ = term.recv() => Ok(()),
+        _ = tokio::signal::ctrl_c() => Ok(()),
+    };
+    drop(owner);
+    r
+}
+
+/// Counts a connection while it lasts, for idle exit.  It ends when the
+/// client's side lets go of its receiver, or the node's side closes.
+fn counted(
+    (tx, mut rx): (
+        mpsc::UnboundedSender<ClientMsg>,
+        mpsc::UnboundedReceiver<ServerMsg>,
+    ),
+    live: Arc<AtomicUsize>,
+) -> (
+    mpsc::UnboundedSender<ClientMsg>,
+    mpsc::UnboundedReceiver<ServerMsg>,
+) {
+    live.fetch_add(1, Ordering::SeqCst);
+    let (out, theirs) = mpsc::unbounded_channel();
+    tokio::spawn(async move {
+        loop {
+            tokio::select! {
+                msg = rx.recv() => {
+                    if msg.is_none_or(|m| out.send(m).is_err()) {
+                        break;
+                    }
+                }
+                _ = out.closed() => break,
+            }
+        }
+        live.fetch_sub(1, Ordering::SeqCst);
+    });
+    (tx, theirs)
+}
+
+/// Resolves when a node a client started should go: after `idle` with
+/// nobody attached and no turn running, or once its binary has been rebuilt
+/// and no turn is running.  Clients reconnect and start the new build.
+async fn watch(
+    node: Arc<Node>,
+    live: Arc<AtomicUsize>,
+    idle: Option<Duration>,
+    rebuilt: Option<(String, PathBuf)>,
+) -> &'static str {
+    if idle.is_none() && rebuilt.is_none() {
+        return std::future::pending().await;
+    }
+    let tick = idle.map_or(Duration::from_secs(1), |d| {
+        (d / 4).min(Duration::from_secs(1))
+    });
+    let mut quiet = Instant::now();
+    let mut changed: Option<String> = None;
+    loop {
+        tokio::time::sleep(tick).await;
+        let busy = node
+            .sessions()
+            .iter()
+            .any(|s| s.state == SessionState::Working);
+        if let Some((was, binary)) = &rebuilt
+            && !busy
+        {
+            let now = thumbs_client::stamp(binary).filter(|n| n != was);
+            // The same new build twice in a row, so one still being written
+            // has finished.
+            if now.is_some() && now == changed {
+                return "its binary was rebuilt";
+            }
+            changed = now;
+        }
+        if busy || live.load(Ordering::SeqCst) > 0 {
+            quiet = Instant::now();
+        } else if idle.is_some_and(|d| quiet.elapsed() >= d) {
+            return "nobody has used it";
+        }
+    }
+}
+
+/// The web UI, the WebSocket and the extension's endpoints, over TCP.
+async fn http(
+    listener: TcpListener,
+    settings: &Settings,
+    connect: Connect,
+    site: bool,
+) -> anyhow::Result<()> {
+    let addr = listener.local_addr()?;
     let link = |s: &str| format!("/trace/{s}");
     let dir = settings.trace_dir.clone();
     let trace_index: TraceIndex =
@@ -89,8 +302,8 @@ pub async fn node(cf: &ConfigFlags, a: NodeArgs) -> anyhow::Result<()> {
     let dir = settings.trace_dir.clone();
     let trace_page: TracePage =
         Arc::new(move |s| thumbs_trace::render_session_html_with(&dir, s, &link));
-    let store = setup::captures(&settings);
-    let vault = setup::vault(&settings);
+    let store = setup::captures(settings);
+    let vault = setup::vault(settings);
     let desk = thumbs_script::teach::Desk::global();
     desk.set_base(&format!("http://{addr}"));
     let capture: CaptureSink = {
@@ -139,7 +352,7 @@ pub async fn node(cf: &ConfigFlags, a: NodeArgs) -> anyhow::Result<()> {
             trace_page: Some(trace_page),
             capture: Some(capture),
             teach: Some(teach),
-            site: a.test_site.then(|| {
+            site: site.then(|| {
                 println!(
                     "test site on http://{addr}/site/ (sign in as {} / {})",
                     thumbs_script::testsite::EMAIL,

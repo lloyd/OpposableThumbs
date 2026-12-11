@@ -194,8 +194,10 @@ impl App {
             }
             return;
         }
-        let local = super::super::launch::host_port(&self.url)
-            .is_some_and(|h| h.starts_with("127.0.0.1") || h.starts_with("localhost"));
+        let local = self.url == thumbs_client::LOCAL
+            || ["ws://127.0.0.1", "ws://localhost"]
+                .iter()
+                .any(|h| self.url.starts_with(h));
         let x = left + 28.0;
         let small = sans(12.0, 400.0);
         let place = if local {

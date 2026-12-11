@@ -84,6 +84,26 @@ pub async fn serve_on(listener: TcpListener, opts: WebOptions) -> anyhow::Result
     Ok(())
 }
 
+/// The WebSocket alone, on the node's Unix socket, which is how clients on
+/// this machine reach it.  No pages: a browser can't open a Unix socket.
+pub async fn serve_unix(
+    listener: tokio::net::UnixListener,
+    connect: Connect,
+) -> anyhow::Result<()> {
+    let app = Router::new()
+        .route(
+            "/ws",
+            get(
+                |State(connect): State<Connect>, upgrade: WebSocketUpgrade| async move {
+                    upgrade.on_upgrade(move |socket| bridge(socket, connect))
+                },
+            ),
+        )
+        .with_state(connect);
+    axum::serve(listener, app).await?;
+    Ok(())
+}
+
 #[derive(Clone)]
 struct App {
     connect: Connect,

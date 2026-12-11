@@ -87,6 +87,9 @@ pub struct Settings {
     /// The model `adapter_research` runs its researcher on, merged over the
     /// session's: `[research.model]`.
     pub research: Option<serde_json::Value>,
+    /// Seconds a node a client started waits with nobody attached and no
+    /// turn running before it exits: `idle_exit = 600`.  0 means never.
+    pub idle_exit: Option<u64>,
 }
 
 fn home() -> PathBuf {
@@ -232,6 +235,12 @@ pub fn resolve(
             .map_err(|_| anyhow!("disabled_tools must be a list of tool names"))?,
         None => Vec::new(),
     };
+    let idle_exit = match table.remove("idle_exit") {
+        Some(v) => Some(
+            u64::deserialize(v).map_err(|_| anyhow!("idle_exit must be a number of seconds"))?,
+        ),
+        None => None,
+    };
     let mut sign_in = BTreeMap::new();
     match table.remove("sign_in") {
         Some(Value::Table(hosts)) => {
@@ -310,6 +319,7 @@ pub fn resolve(
         home: home(),
         sign_in,
         research,
+        idle_exit,
     })
 }
 

@@ -15,6 +15,7 @@ path = "src/bin/bundle.rs"
 
 [dependencies]
 thumbs-proto.workspace = true
+thumbs-client.workspace = true
 serde_json.workspace = true
 eframe = { version = "0.36.2", default-features = false, features = ["glow", "default_fonts"] }
 tungstenite = "0.28.0"

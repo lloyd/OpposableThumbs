@@ -1,4 +1,4 @@
-use thumbs_mac::{app::App, launch, parse_args};
+use thumbs_mac::{app::App, parse_args};
 
 fn main() -> eframe::Result {
     // `--view tools|sessions|models` and `--tool NAME` open the window
@@ -20,12 +20,9 @@ fn main() -> eframe::Result {
             std::process::exit(2);
         }
     };
-    // Starts the shared node if none answers; it outlives the window.
-    let node = launch::ensure_node(&url);
-    let note = node.describe();
-    if !note.is_empty() {
-        eprintln!("thumbs-mac: {note}");
-    }
+    // The link starts this Mac's node if none answers, and the node exits
+    // on its own once nothing has used it for a while.
+    let note = String::new();
     let options = eframe::NativeOptions {
         viewport: eframe::egui::ViewportBuilder::default()
             .with_title("thumbs")
