@@ -351,7 +351,8 @@ fn controls(app: &App, width: u16) -> (Vec<Line<'static>>, Option<(u16, u16)>) {
         ]));
     }
     lines.push(Line::styled(format!("╰{}╯", "─".repeat(inner + 2)), border));
-    let cursor_at = (4 + ccol as u16, top + 1 + crow as u16);
+    // `top` is the first row of text, under the box's top edge.
+    let cursor_at = (4 + ccol as u16, top + crow as u16);
     lines.extend(under(app, width));
     (lines, Some(cursor_at))
 }
@@ -537,6 +538,7 @@ pub fn history(app: &App, from: usize, to: usize, width: u16) -> Buffer {
 mod tests {
     use super::*;
     use crate::app::ToolOutcome;
+    use ratatui::backend::Backend;
 
     fn text(lines: &[Line]) -> String {
         lines
@@ -642,6 +644,15 @@ mod tests {
         assert!(screen.contains("claude-opus-5-5"));
         app.input.set("/mo".into());
         app.state = SessionState::Idle;
+        // The cursor sits on the prompt's row, just after what's typed.
+        term.draw(|f| render(&app, f)).unwrap();
+        let at = term.backend_mut().get_cursor_position().unwrap();
+        let buf = term.backend().buffer();
+        let row: String = (0..buf.area.width)
+            .map(|x| buf[(x, at.y)].symbol())
+            .collect();
+        assert!(row.starts_with("│ > /mo"), "the cursor is on {row:?}");
+        assert_eq!(at.x, 7);
         let shown = text(&controls(&app, 80).0);
         assert!(shown.contains("/model") && !shown.contains("/resume"));
     }
