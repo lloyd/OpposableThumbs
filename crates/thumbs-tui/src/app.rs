@@ -55,11 +55,13 @@ pub enum NetEvent {
     Msg(ServerMsg),
 }
 
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, Default, PartialEq)]
 pub struct ToolOutcome {
     pub ok: bool,
     pub ms: u64,
     pub preview: String,
+    /// When it returned, in ms since the epoch, from the event.
+    pub ended: u64,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -84,6 +86,10 @@ pub enum Entry {
         tool: String,
         args: String,
         outcome: Option<ToolOutcome>,
+        /// When it was called, in ms since the epoch, from the event.
+        started: u64,
+        /// What the model calls that led to it cost, in and out.
+        tokens: u64,
     },
     Inbox {
         from: String,
@@ -293,6 +299,13 @@ pub struct App {
     pub entries: Vec<Entry>,
     /// How many of `entries` are in the terminal's scrollback already.
     pub printed: usize,
+    /// How much of the next entry's text is, when it's a message still
+    /// streaming that goes up a paragraph at a time.
+    pub printed_text: usize,
+    /// What the session is working toward, as the node names it.
+    pub goal: String,
+    /// Tokens the model calls since the last tool call spent.
+    tokens_since_tool: u64,
     pub input: Input,
     pub history: Vec<String>,
     history_at: Option<usize>,
@@ -338,6 +351,9 @@ impl App {
             turn_ms: 0,
             entries: Vec::new(),
             printed: 0,
+            printed_text: 0,
+            goal: String::new(),
+            tokens_since_tool: 0,
             input: Input::default(),
             history: Vec::new(),
             history_at: None,
@@ -401,6 +417,7 @@ impl App {
         }
         if self.replaying {
             self.printed = self.entries.len();
+            self.printed_text = 0;
         }
     }
 
@@ -438,6 +455,7 @@ impl App {
                     }
                     self.switching = false;
                     self.session = session.id.clone();
+                    self.goal.clear();
                     self.last_seq = None;
                     self.live = false;
                     self.state = SessionState::Idle;
@@ -484,7 +502,7 @@ impl App {
                     }
                     self.last_seq = Some(e.seq);
                 }
-                self.event(e.kind);
+                self.event(&e.at, e.kind);
             }
             ServerMsg::Event(_) => {}
         }
@@ -557,7 +575,7 @@ impl App {
         self.accounts = Some(a);
     }
 
-    fn event(&mut self, kind: EventKind) {
+    fn event(&mut self, at: &str, kind: EventKind) {
         match kind {
             EventKind::SessionOpened { model, cwd, .. } => {
                 if !model.is_empty() {
@@ -571,8 +589,9 @@ impl App {
                 self.state = SessionState::Working;
                 self.working_since = Some(Instant::now());
                 self.turn_tokens = 0;
+                self.tokens_since_tool = 0;
             }
-            EventKind::Goal { .. } => {}
+            EventKind::Goal { title, .. } => self.goal = title,
             EventKind::TurnEnded { ms, .. } => {
                 self.state = SessionState::Idle;
                 self.working_since = None;
@@ -587,8 +606,9 @@ impl App {
                     {
                         *o = Some(ToolOutcome {
                             ok: false,
-                            ms: 0,
                             preview: "Interrupted".into(),
+                            ended: epoch_ms(at),
+                            ..ToolOutcome::default()
                         });
                     }
                 }
@@ -607,6 +627,7 @@ impl App {
                 self.tokens_out += tokens_out;
                 self.cached += cached;
                 self.turn_tokens += tokens_out;
+                self.tokens_since_tool += tokens_in + tokens_out;
             }
             EventKind::TextDelta { text } => match self.streaming() {
                 Some(i) => {
@@ -655,6 +676,8 @@ impl App {
                     tool,
                     args,
                     outcome: None,
+                    started: epoch_ms(at),
+                    tokens: std::mem::take(&mut self.tokens_since_tool),
                 });
             }
             EventKind::ToolReturned {
@@ -665,7 +688,13 @@ impl App {
                 preview,
                 ..
             } => {
-                let outcome = ToolOutcome { ok, ms, preview };
+                let ended = epoch_ms(at);
+                let outcome = ToolOutcome {
+                    ok,
+                    ms,
+                    preview,
+                    ended,
+                };
                 let slot = self.entries.iter_mut().rev().find_map(|e| match e {
                     Entry::Tool {
                         call_id: c,
@@ -681,6 +710,8 @@ impl App {
                         tool,
                         args: String::new(),
                         outcome: Some(outcome),
+                        started: ended.saturating_sub(ms),
+                        tokens: 0,
                     }),
                 }
             }
@@ -1261,6 +1292,41 @@ pub fn args_summary(args: &str) -> String {
         .or_else(|| o.values().find_map(|v| v.as_str()))
     });
     one_line(picked.unwrap_or(args), 100)
+}
+
+/// An event's time, RFC 3339 in UTC, in ms since the epoch; 0 when it
+/// doesn't parse.
+pub fn epoch_ms(at: &str) -> u64 {
+    let num = |r: std::ops::Range<usize>| at.get(r).and_then(|t| t.parse::<i64>().ok());
+    let (Some(y), Some(mo), Some(d), Some(h), Some(mi), Some(s)) = (
+        num(0..4),
+        num(5..7),
+        num(8..10),
+        num(11..13),
+        num(14..16),
+        num(17..19),
+    ) else {
+        return 0;
+    };
+    let ms = at
+        .get(19..)
+        .and_then(|t| t.strip_prefix('.'))
+        .map(|t| {
+            t.chars()
+                .take_while(char::is_ascii_digit)
+                .collect::<String>()
+        })
+        .map(|f| format!("{f:0<3}")[..3].parse::<i64>().unwrap_or(0))
+        .unwrap_or(0);
+    // Days from the civil date (Howard Hinnant's algorithm).
+    let y = if mo <= 2 { y - 1 } else { y };
+    let era = y.div_euclid(400);
+    let yoe = y - era * 400;
+    let doy = (153 * (if mo > 2 { mo - 3 } else { mo + 9 }) + 2) / 5 + d - 1;
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    let days = era * 146_097 + doe - 719_468;
+    let total = ((days * 24 + h) * 60 + mi) * 60 + s;
+    u64::try_from(total * 1000 + ms).unwrap_or(0)
 }
 
 pub fn one_line(s: &str, max: usize) -> String {
