@@ -124,6 +124,7 @@ pub(crate) async fn run(
     let deadline = tokio::time::sleep(budget.wall);
     tokio::pin!(deadline);
     let mut stopping = false;
+    let mut credited = std::time::Duration::ZERO;
     let halt = |why: Stop, tasks: &mut JoinSet<_>| {
         stop.store(why as u8, Ordering::SeqCst);
         let _ = to_vm.send(ToVm::Stop);
@@ -137,6 +138,13 @@ pub(crate) async fn run(
                 halt(Stop::Cancelled, &mut tasks);
             }
             _ = &mut deadline, if !stopping => {
+                // Time a person took to answer is given back.
+                let waited = host.waited();
+                if waited > credited {
+                    deadline.as_mut().reset(tokio::time::Instant::now() + (waited - credited));
+                    credited = waited;
+                    continue;
+                }
                 stopping = true;
                 halt(Stop::Wall, &mut tasks);
             }

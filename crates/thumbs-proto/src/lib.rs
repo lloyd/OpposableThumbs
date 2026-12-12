@@ -89,6 +89,12 @@ pub enum ClientMsg {
         #[serde(default)]
         value: Option<Hidden>,
     },
+    /// The user's answer to a `confirm.asked`.  The first answer from any
+    /// client settles it.
+    Confirm {
+        ask: String,
+        allow: bool,
+    },
     /// Connects, checks or drops a model account.  Every ask is answered
     /// with `accounts`, and one that takes a while with several.
     Account(AccountAsk),
@@ -538,6 +544,19 @@ pub enum EventKind {
     /// or nobody did in time.  A client takes its prompt down.
     #[serde(rename = "secret.settled")]
     SecretSettled { ask: String, given: bool },
+    /// A script is about to change something on a site: `what` is the
+    /// request, as `METHOD host/path`.  Every client shows it, and the
+    /// first `confirm` message decides.  Nothing is sent until then.
+    #[serde(rename = "confirm.asked")]
+    ConfirmAsked {
+        ask: String,
+        connection: String,
+        what: String,
+    },
+    /// A write's prompt is over: someone allowed it, or refused, or nobody
+    /// answered in time.  A client takes its prompt down.
+    #[serde(rename = "confirm.settled")]
+    ConfirmSettled { ask: String, allowed: bool },
     #[serde(rename = "script.step")]
     ScriptStep {
         what: String,
@@ -602,6 +621,8 @@ impl EventKind {
             EventKind::ScriptStep { .. } => "script.step",
             EventKind::SecretAsked { .. } => "secret.asked",
             EventKind::SecretSettled { .. } => "secret.settled",
+            EventKind::ConfirmAsked { .. } => "confirm.asked",
+            EventKind::ConfirmSettled { .. } => "confirm.settled",
             EventKind::VerifyRan { .. } => "verify.ran",
             EventKind::FilesRestored { .. } => "files.restored",
         }

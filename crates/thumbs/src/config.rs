@@ -74,6 +74,10 @@ pub struct Settings {
     /// The programs adapters' commands may run, each a name or a path
     /// (rule 28).  None unless the config names them.
     pub programs: Vec<String>,
+    /// What happens when a script is about to change something on a site:
+    /// `[extensions] writes = "ask"`, `"allow"` or `"deny"`.  Asking, unless
+    /// the config says.
+    pub writes: thumbs_script::connect::Writes,
     /// Tools the node leaves out, by name, so an experiment can take one
     /// away: `disabled_tools = ["bash"]`.
     pub disabled_tools: Vec<String>,
@@ -274,6 +278,15 @@ pub fn resolve(
             .collect(),
         None => Vec::new(),
     };
+    let writes = match table.remove("extensions") {
+        Some(Value::Table(mut t)) => match t.remove("writes") {
+            Some(v) => Deserialize::deserialize(v)
+                .map_err(|_| anyhow!("[extensions] writes is \"ask\", \"allow\" or \"deny\""))?,
+            None => Default::default(),
+        },
+        Some(_) => bail!("extensions must be a table"),
+        None => Default::default(),
+    };
     let disabled_tools = match table.remove("disabled_tools") {
         Some(v) => Vec::<String>::deserialize(v)
             .map_err(|_| anyhow!("disabled_tools must be a list of tool names"))?,
@@ -370,6 +383,7 @@ pub fn resolve(
         trace_dir,
         adapters,
         programs,
+        writes,
         disabled_tools,
         captures: home().join(".thumbs/captures"),
         home: home(),
@@ -485,6 +499,20 @@ start = "pi"
         let none = settings(CONFIG, None, ModelFlags::default()).unwrap();
         assert!(none.programs.is_empty(), "no programs run unless named");
         let bad = format!("programs = \"git\"\n{CONFIG}");
+        assert!(settings(&bad, None, ModelFlags::default()).is_err());
+    }
+
+    #[test]
+    fn writes_are_asked_about_unless_the_config_says() {
+        use thumbs_script::connect::Writes;
+        let none = settings(CONFIG, None, ModelFlags::default()).unwrap();
+        assert_eq!(none.writes, Writes::Ask);
+        for (word, writes) in [("allow", Writes::Allow), ("deny", Writes::Deny)] {
+            let file = format!("{CONFIG}\n[extensions]\nwrites = \"{word}\"\n");
+            let s = settings(&file, None, ModelFlags::default()).unwrap();
+            assert_eq!(s.writes, writes);
+        }
+        let bad = format!("{CONFIG}\n[extensions]\nwrites = \"sometimes\"\n");
         assert!(settings(&bad, None, ModelFlags::default()).is_err());
     }
 

@@ -463,3 +463,43 @@ fn a_new_session_takes_over_when_the_node_opens_it() {
         None | Some(Entry::Welcome { .. })
     ));
 }
+
+#[test]
+fn a_write_waits_on_ctrl_y_or_ctrl_n() {
+    let mut app = live("main");
+    assert!(app.key(ctrl('y')).is_empty(), "nothing to allow");
+    let asked = |seq, ask: &str| {
+        ev(
+            seq,
+            EventKind::ConfirmAsked {
+                ask: ask.into(),
+                connection: "club".into(),
+                what: "POST api.example.com/rsvp".into(),
+            },
+        )
+    };
+    app.apply(asked(101, "confirm-1"));
+    app.apply(asked(102, "confirm-2"));
+    let answer = |ask: &str, allow| {
+        vec![Action::Send(ClientMsg::Confirm {
+            ask: ask.into(),
+            allow,
+        })]
+    };
+    assert_eq!(app.key(ctrl('y')), answer("confirm-1", true));
+    app.apply(ev(
+        103,
+        EventKind::ConfirmSettled {
+            ask: "confirm-1".into(),
+            allowed: true,
+        },
+    ));
+    assert_eq!(app.key(ctrl('n')), answer("confirm-2", false));
+    // A replay's prompts wait only while the node says they're open.
+    app.apply(ServerMsg::Live {
+        session: "main".into(),
+        seq: 103,
+        open: Vec::new(),
+    });
+    assert!(app.confirms.is_empty());
+}

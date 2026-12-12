@@ -26,7 +26,7 @@ fn is_binary(ct: &str) -> bool {
 
 /// reqwest with redirects off, since `Connect` checks every hop itself, and
 /// the programs the node's config allows.
-pub struct RealNet(reqwest::Client, Vec<String>);
+pub struct RealNet(reqwest::Client, Vec<String>, crate::connect::Writes);
 
 impl RealNet {
     pub fn new() -> Result<RealNet, String> {
@@ -45,7 +45,7 @@ impl RealNet {
             .user_agent(concat!("opposablethumbs/", env!("CARGO_PKG_VERSION")))
             .timeout(std::time::Duration::from_secs(30))
             .build()
-            .map(|c| RealNet(c, Vec::new()))
+            .map(|c| RealNet(c, Vec::new(), Default::default()))
             .map_err(|e| e.to_string())
     }
 
@@ -56,10 +56,19 @@ impl RealNet {
         self.1 = programs;
         self
     }
+
+    /// What to do when a script makes a write; asking, unless told.
+    pub fn writes(mut self, writes: crate::connect::Writes) -> RealNet {
+        self.2 = writes;
+        self
+    }
 }
 
 #[async_trait]
 impl Net for RealNet {
+    fn writes(&self) -> crate::connect::Writes {
+        self.2
+    }
     async fn send(&self, req: &HttpRequest) -> Result<HttpResponse, String> {
         let method =
             reqwest::Method::from_bytes(req.method.as_bytes()).map_err(|e| e.to_string())?;

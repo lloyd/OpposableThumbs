@@ -357,6 +357,13 @@ auth = {
 
 The placeholders are filled from the vault, escaped for the body's type, and only in the login: a script that writes `{{cred:password}}` sends exactly that.  The harness logs in when it has no token, adds it to each request to the adapter's hosts, and on a `renew` status logs in once more and retries, so the script never sees a 401.  Parallel branches that all fail log in once between them.  The token is kept in the vault, and every vault value for the adapter is redacted from what a script, a trace or a fixture sees.  A login is an `auth` step in the trace, with its status and no body.
 
+A script's writes are confirmed before they're sent.  Any request but a GET is a write, except a GraphQL query, and a GraphQL mutation is one however it's sent.  A manifest's `reads = {"POST /search/*"}` names other requests that only read, in `only`'s form; a GraphQL query the server holds by hash says nothing of itself, so it's a write unless `reads` covers its path.  The node asks every client with a `confirm.asked` event, which carries the connection and the request as `METHOD host/path`.  The first `confirm {ask, allow}` decides, and `confirm.settled` takes the prompt down: a sheet in the Mac app, Ctrl-Y and Ctrl-N in the TUI, two buttons in the web UI.  A write nobody allows is never sent: `http.send` raises an error the script can catch, and the trace keeps a `denied` step.  With no client attached there is nobody to ask, so a write is refused, and a run cancelled while it asks takes its prompt with it.  The time a person takes to answer isn't charged to the run's wall budget.  A sign-in is the harness's own request, not a script's write.  The node's config can settle it for every script:
+
+```toml
+[extensions]
+writes = "ask"      # the default; "allow" sends writes unasked, as a headless run needs, and "deny" refuses them all
+```
+
 Operations and saved tools are registry tools named `<adapter>_<name>`, with the manifest's hosts as their domains, so `tool_search` finds them like any other.  `run {connection, source, args}` runs a script the model writes against any loaded adapter, and `tools.put` with the source `{"type": "script", "adapter": "demo", "source": "..."}` saves one as a tool.  Each request, store write and log line is a `script.step` event under the call, with bodies in blobs, and the last step says what the run used.  `thumbs tools` lists them all.
 
 ### Connectors that ship with thumbs

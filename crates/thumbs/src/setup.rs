@@ -247,7 +247,8 @@ pub fn net(s: &Settings) -> Option<Arc<dyn thumbs_script::connect::Net>> {
         std::sync::OnceLock::new();
     NET.get_or_init(|| match thumbs_script::net::RealNet::new() {
         Ok(n) => {
-            Some(Arc::new(n.programs(s.programs.clone())) as Arc<dyn thumbs_script::connect::Net>)
+            let n = n.programs(s.programs.clone()).writes(s.writes);
+            Some(Arc::new(n) as Arc<dyn thumbs_script::connect::Net>)
         }
         Err(e) => {
             eprintln!("thumbs: no network for adapters: {e}");

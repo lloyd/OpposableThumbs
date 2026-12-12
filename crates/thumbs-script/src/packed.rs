@@ -169,6 +169,7 @@ impl Net for Web {
                 name: WEB.into(),
                 hosts: vec![],
                 commands: Default::default(),
+                reads: Vec::new(),
             },
             self.0.clone(),
         );

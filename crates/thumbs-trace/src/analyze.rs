@@ -107,6 +107,12 @@ pub fn describe(kind: &EventKind) -> String {
                 if *given { "given" } else { "not given" }
             )
         }
+        EventKind::ConfirmAsked {
+            connection, what, ..
+        } => format!("confirm asked  {connection} {what}"),
+        EventKind::ConfirmSettled { ask, allowed } => {
+            format!("{ask} {}", if *allowed { "allowed" } else { "refused" })
+        }
         EventKind::Error { message } => format!("ERROR {}", clip(message, 100)),
         EventKind::VerifyRan {
             why,

@@ -121,6 +121,8 @@ pub struct Chat {
     /// Secrets the harness is waiting on, oldest first: the sheet shows the
     /// first until it's answered or settled, then the next.
     pub secrets: Vec<SecretPrompt>,
+    /// Writes a script waits to make, oldest first, each until it's settled.
+    pub confirms: Vec<ConfirmPrompt>,
     /// A researcher is out working for this session: its turn may have
     /// ended, but the work hasn't, until the researcher reports back.
     pub researching: bool,
@@ -151,6 +153,15 @@ pub struct SecretPrompt {
     pub what: String,
     pub why: String,
     pub hidden: bool,
+}
+
+/// What the sheet for a `confirm.asked` shows: the request, as
+/// `METHOD host/path`, and the connection whose script wants to make it.
+#[derive(Clone, Debug, PartialEq)]
+pub struct ConfirmPrompt {
+    pub ask: String,
+    pub connection: String,
+    pub what: String,
 }
 
 impl Chat {
@@ -295,6 +306,7 @@ impl Chat {
             ServerMsg::Live { session, seq, open } if session == self.session => {
                 // The replay asked for these; only the open ones still wait.
                 self.secrets.retain(|p| open.contains(&p.ask));
+                self.confirms.retain(|p| open.contains(&p.ask));
                 self.live = true;
                 self.last_seq = self.last_seq.max(seq);
             }
@@ -393,6 +405,27 @@ impl Chat {
                 }
             }
             EventKind::SecretSettled { ask, .. } => self.secrets.retain(|p| p.ask != ask),
+            EventKind::ConfirmAsked {
+                ask,
+                connection,
+                what,
+            } => {
+                if !self.confirms.iter().any(|p| p.ask == ask) {
+                    self.note(format!("{connection} asked to {what}"));
+                    self.confirms.push(ConfirmPrompt {
+                        ask,
+                        connection,
+                        what,
+                    });
+                }
+            }
+            EventKind::ConfirmSettled { ask, allowed } => {
+                if let Some(n) = self.confirms.iter().position(|p| p.ask == ask) {
+                    let p = self.confirms.remove(n);
+                    let how = if allowed { "Allowed" } else { "Refused" };
+                    self.note(format!("{how}: {}", p.what));
+                }
+            }
             // A turn can end while a prompt still waits: an interrupted
             // call goes on as a job.  The prompt stays until it's settled.
             EventKind::TurnEnded { reason, .. } => {
@@ -594,7 +627,7 @@ impl Chat {
         }
     }
 
-    fn note(&mut self, text: String) {
+    pub(crate) fn note(&mut self, text: String) {
         self.items.push(Item::Note { text });
     }
 
@@ -1211,6 +1244,50 @@ mod tests {
         // Asked again, it's the same prompt, not a second sheet.
         c.apply(asked(5, "secret-4", "cred:password"));
         assert_eq!(c.secrets.len(), 1);
+    }
+
+    #[test]
+    fn a_write_waits_in_its_own_line_until_its_settled() {
+        let mut c = Chat::new("main");
+        let asked = |seq, ask: &str| {
+            ev(
+                seq,
+                EventKind::ConfirmAsked {
+                    ask: ask.into(),
+                    connection: "club".into(),
+                    what: "POST api.example.com/rsvp".into(),
+                },
+            )
+        };
+        c.apply(asked(1, "confirm-1"));
+        c.apply(asked(2, "confirm-1"));
+        c.apply(asked(3, "confirm-2"));
+        let waiting: Vec<_> = c.confirms.iter().map(|p| p.ask.as_str()).collect();
+        assert_eq!(
+            waiting,
+            ["confirm-1", "confirm-2"],
+            "asked again, one prompt"
+        );
+        c.apply(ev(
+            4,
+            EventKind::ConfirmSettled {
+                ask: "confirm-1".into(),
+                allowed: false,
+            },
+        ));
+        assert_eq!(c.confirms.len(), 1);
+        assert_eq!(
+            c.items.last(),
+            Some(&Item::Note {
+                text: "Refused: POST api.example.com/rsvp".into()
+            })
+        );
+        c.apply(ServerMsg::Live {
+            session: "main".into(),
+            seq: 4,
+            open: Vec::new(),
+        });
+        assert!(c.confirms.is_empty());
     }
 
     #[test]

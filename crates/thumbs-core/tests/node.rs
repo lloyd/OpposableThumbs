@@ -2519,3 +2519,134 @@ async fn the_same_secret_asked_twice_is_one_prompt_answered_once() {
     assert_eq!(settled, [(asks[0].clone(), true)]);
     assert_eq!(results, ["got 3 chars", "got 3 chars"]);
 }
+
+/// Asks whether a write may go out, as a script's host functions do.
+struct WriteAsk;
+
+#[async_trait]
+impl Tool for WriteAsk {
+    fn spec(&self) -> ToolSpec {
+        spec("write_ask", "asks before a write")
+    }
+    async fn call(&self, cx: ToolCx, _input: Value) -> ToolResult {
+        let what = "POST api.example.com/rsvp";
+        match cx.host.confirm(&cx.session, "club", what).await {
+            Ok(true) => ToolResult::ok("sent"),
+            Ok(false) => ToolResult::err("refused"),
+            Err(e) => ToolResult::err(e.to_string()),
+        }
+    }
+}
+
+#[tokio::test]
+async fn a_write_is_asked_of_every_client_and_the_first_answer_decides() {
+    let model = FakeModel::new(
+        "fake",
+        vec![
+            Reply::Calls(vec![("write_ask", "{}".into())]),
+            Reply::Text("done"),
+            Reply::Calls(vec![("write_ask", "{}".into())]),
+        ],
+    );
+    let (node, trace_dir) = node_with("confirm", vec![model], vec![Arc::new(WriteAsk)]);
+    let s = node.open_session(Some("rsvp".into()), None, None).unwrap();
+
+    // Nobody watching: nothing can be confirmed.
+    let alone = thumbs_core::Host::confirm(&*node, &s, "club", "POST x/y").await;
+    assert!(alone.is_err());
+
+    let attach = || {
+        let (tx, rx) = node.connect();
+        tx.send(ClientMsg::Attach {
+            session: s.clone(),
+            from: 0,
+        })
+        .unwrap();
+        (tx, rx)
+    };
+    let (tx, mut rx) = attach();
+    let (tx2, mut rx2) = attach();
+    tx.send(ClientMsg::Say {
+        session: s.clone(),
+        text: "rsvp yes".into(),
+    })
+    .unwrap();
+    let next = |m: Option<ServerMsg>| match m {
+        Some(ServerMsg::Event(e)) => Some(e.kind),
+        _ => None,
+    };
+    // Both clients are asked; the first says yes, and the second's no comes
+    // too late to count.
+    let asked = loop {
+        if let Some(EventKind::ConfirmAsked { ask, what, .. }) = next(rx2.recv().await) {
+            assert_eq!(what, "POST api.example.com/rsvp");
+            break ask;
+        }
+    };
+    let mut settled = vec![];
+    let mut results = vec![];
+    loop {
+        let m = tokio::time::timeout(Duration::from_secs(5), rx.recv())
+            .await
+            .unwrap();
+        match next(m) {
+            Some(EventKind::ConfirmAsked { ask, .. }) => {
+                assert_eq!(ask, asked);
+                for (tx, allow) in [(&tx, true), (&tx2, false)] {
+                    let ask = ask.clone();
+                    tx.send(ClientMsg::Confirm { ask, allow }).unwrap();
+                }
+            }
+            Some(EventKind::ConfirmSettled { ask, allowed }) => settled.push((ask, allowed)),
+            Some(EventKind::ToolReturned { preview, .. }) => results.push(preview),
+            Some(EventKind::TurnEnded { .. }) => break,
+            _ => {}
+        }
+    }
+    assert_eq!(settled, [(asked.clone(), true)]);
+    assert_eq!(results, ["sent"]);
+    let late = loop {
+        match rx2.recv().await {
+            Some(ServerMsg::Error { message }) => break message,
+            Some(_) => {}
+            None => panic!("the second client was dropped"),
+        }
+    };
+    assert!(late.contains("nothing is waiting"), "{late}");
+
+    // A turn cancelled while it asks takes its prompt down: the write will
+    // never be sent, so there is nothing left to allow.
+    tx.send(ClientMsg::Say {
+        session: s.clone(),
+        text: "and again".into(),
+    })
+    .unwrap();
+    let mut down = None;
+    loop {
+        let m = tokio::time::timeout(Duration::from_secs(5), rx.recv())
+            .await
+            .unwrap();
+        match next(m) {
+            Some(EventKind::ConfirmAsked { .. }) => {
+                let session = s.clone();
+                tx.send(ClientMsg::Cancel { session }).unwrap();
+            }
+            Some(EventKind::ConfirmSettled { ask, allowed }) => down = Some((ask, allowed)),
+            Some(EventKind::TurnEnded { .. }) => break,
+            _ => {}
+        }
+    }
+    if down.is_none() {
+        // The prompt may be let go just after the turn's end.
+        while let Ok(m) = tokio::time::timeout(Duration::from_secs(5), rx.recv()).await {
+            if let Some(EventKind::ConfirmSettled { ask, allowed }) = next(m) {
+                down = Some((ask, allowed));
+                break;
+            }
+        }
+    }
+    let (ask, allowed) = down.expect("the prompt was never taken down");
+    assert!(ask != asked && !allowed);
+    let trace = std::fs::read_to_string(trace_dir.join("rsvp.jsonl")).unwrap();
+    assert!(trace.contains("confirm.asked") && trace.contains("confirm.settled"));
+}

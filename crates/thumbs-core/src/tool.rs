@@ -160,6 +160,19 @@ pub trait Host: Send + Sync {
         let _ = (session, ask);
         anyhow::bail!("no client can ask here")
     }
+    /// Asks whoever watches `session` (or the nearest watched session
+    /// above it) whether a script may make a write: `what` is the request.
+    /// Every client is asked and the first answer decides.  An error when
+    /// no client can ask.
+    async fn confirm(
+        &self,
+        session: &SessionId,
+        connection: &str,
+        what: &str,
+    ) -> anyhow::Result<bool> {
+        let _ = (session, connection, what);
+        anyhow::bail!("no client can ask here")
+    }
     fn sessions(&self) -> Vec<SessionInfo>;
     /// Every tool in the registry, whether or not a session has it loaded.
     fn tools(&self) -> Vec<ToolSpec>;

@@ -118,6 +118,11 @@ pub struct Run {
 #[async_trait]
 pub trait HostFns: Send + Sync + 'static {
     async fn call(&self, name: &str, args: Json) -> Result<Json, String>;
+    /// How long its calls have spent waiting on a person so far.  A run's
+    /// wall budget doesn't count it: the script isn't what's slow.
+    fn waited(&self) -> Duration {
+        Duration::ZERO
+    }
 }
 
 /// Why the VM thread must stop, shared with its slice check.

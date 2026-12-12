@@ -34,6 +34,29 @@ pub struct Manifest {
     /// The program runs its scripts may make, by operation name.
     #[serde(skip)]
     pub commands: BTreeMap<String, Command>,
+    /// Requests that only read though they aren't GETs, as `METHOD /path`,
+    /// where a path that ends in `*` covers what it begins: a search that
+    /// takes a POST, a GraphQL endpoint the server holds the queries of.
+    #[serde(default)]
+    pub reads: Vec<String>,
+}
+
+/// What a node does when a script is about to change something on a site.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Writes {
+    /// Ask whoever is watching, and refuse when nobody is.
+    #[default]
+    Ask,
+    Allow,
+    Deny,
+}
+
+/// Asks the people watching a run whether it may make a write.
+#[async_trait]
+pub trait Confirm: Send + Sync {
+    /// `Ok` when someone allowed it; else why not, for the script's error.
+    async fn ask(&self, connection: &str, what: &str) -> Result<(), String>;
 }
 
 /// A program run: the words that start it and the options it takes.  A
@@ -157,6 +180,11 @@ pub trait Net: Send + Sync {
             argv.first().map_or("", String::as_str)
         ))
     }
+    /// What the node's config says about writes.  Only the real network
+    /// has anything to ask about: fixtures change nothing.
+    fn writes(&self) -> Writes {
+        Writes::Allow
+    }
 }
 
 /// An adapter's store, kept between runs.
@@ -241,6 +269,11 @@ pub struct Connect {
     pub only: Vec<String>,
     /// Reaches any host: the harness's own `web` connector, and no other.
     pub any_host: bool,
+    /// Who to ask before a write, where the node asks; none refuses it.
+    pub confirm: Option<Arc<dyn Confirm>>,
+    /// How long this run has waited on a person, and since when it's
+    /// waiting now.  Its wall budget doesn't count that time.
+    waited: Arc<Mutex<(Duration, Option<Instant>)>>,
 }
 
 impl Connect {
@@ -260,6 +293,63 @@ impl Connect {
             signed_out: false,
             only: Vec::new(),
             any_host: false,
+            confirm: None,
+            waited: Arc::default(),
+        }
+    }
+
+    /// The same host functions for one run, with someone to ask before a
+    /// write.  The time spent asking is this run's alone.
+    pub fn asking(mut self, confirm: Arc<dyn Confirm>) -> Connect {
+        self.confirm = Some(confirm);
+        self.waited = Arc::default();
+        self
+    }
+
+    /// Whether the request changes something: anything but a GET that
+    /// isn't a GraphQL query, unless the manifest calls it a read.
+    fn is_write(&self, req: &HttpRequest, url: &Url) -> bool {
+        let get = matches!(req.method.as_str(), "GET" | "HEAD" | "OPTIONS");
+        let asked = match get {
+            true => url
+                .query_pairs()
+                .find(|(k, _)| k == "query")
+                .map(|(_, v)| v.into_owned()),
+            false => req.body.clone(),
+        };
+        match asked.as_deref().and_then(graphql_reads) {
+            Some(reads) => !reads,
+            None if get => false,
+            None => !covers(&self.manifest.reads, &req.method, url),
+        }
+    }
+
+    /// Settles a write before it's sent, as the node's config says.
+    async fn confirm_write(&self, req: &HttpRequest, url: &Url) -> Result<(), String> {
+        let what = format!(
+            "{} {}{}",
+            req.method,
+            url.host_str().unwrap_or(""),
+            self.redact(url.path())
+        );
+        let name = &self.manifest.name;
+        match (self.net.writes(), &self.confirm) {
+            (Writes::Allow, _) => Ok(()),
+            (Writes::Deny, _) => Err(format!(
+                "{what} is a write, and this node's config refuses writes"
+            )),
+            (Writes::Ask, None) => Err(format!(
+                "{what} is a write, and nobody is here to confirm it"
+            )),
+            (Writes::Ask, Some(c)) => {
+                self.waited.lock().unwrap().1 = Some(Instant::now());
+                let answer = c.ask(name, &what).await;
+                let mut w = self.waited.lock().unwrap();
+                if let Some(since) = w.1.take() {
+                    w.0 += since.elapsed();
+                }
+                answer
+            }
         }
     }
 
@@ -393,16 +483,7 @@ impl Connect {
 
     /// Whether the manifest's `only` lets a script make this request.
     fn may(&self, method: &str, url: &Url) -> Result<(), String> {
-        let ok = self.only.is_empty()
-            || self.only.iter().any(|o| {
-                let (m, path) = o.split_once(' ').unwrap_or(("GET", o));
-                m == method
-                    && match path.strip_suffix('*') {
-                        Some(start) => url.path().starts_with(start),
-                        None => url.path() == path,
-                    }
-            });
-        if ok {
+        if self.only.is_empty() || covers(&self.only, method, url) {
             Ok(())
         } else {
             Err(format!(
@@ -450,6 +531,20 @@ impl Connect {
                     return Err(format!("http.send: {why}"));
                 }
             };
+            // Asked once: a redirect that keeps the method repeats a write
+            // someone already allowed.
+            if hops == 0
+                && !renewed
+                && self.is_write(&req, &url)
+                && let Err(why) = self.confirm_write(&req, &url).await
+            {
+                (self.sink)(Event::Denied {
+                    method: req.method.clone(),
+                    url: self.redact(&req.url),
+                    why: why.clone(),
+                });
+                return Err(format!("http.send: {why}"));
+            }
             // The token goes on the wire, never into `req`, which the script built.
             let mut wire = req.clone();
             let mut token = None;
@@ -583,6 +678,10 @@ impl Connect {
 
 #[async_trait]
 impl HostFns for Connect {
+    fn waited(&self) -> Duration {
+        let w = self.waited.lock().unwrap();
+        w.0 + w.1.map_or(Duration::ZERO, |since| since.elapsed())
+    }
     async fn call(&self, name: &str, args: Json) -> Result<Json, String> {
         match name {
             "http.send" => self.http(args).await,
@@ -624,6 +723,74 @@ impl HostFns for Connect {
             }
             _ => Err(format!("no host function {name}")),
         }
+    }
+}
+
+/// Whether one of `list`'s `METHOD /path` entries names this request,
+/// where a path that ends in `*` covers what it begins.
+fn covers(list: &[String], method: &str, url: &Url) -> bool {
+    list.iter().any(|o| {
+        let (m, path) = o.split_once(' ').unwrap_or(("GET", o));
+        m == method
+            && match path.strip_suffix('*') {
+                Some(start) => url.path().starts_with(start),
+                None => url.path() == path,
+            }
+    })
+}
+
+/// Whether a GraphQL request only reads: `text` is its body (one request
+/// or a batch) or a document.  None when it isn't GraphQL, or holds no
+/// document to judge by, as one the server keeps by hash doesn't.
+fn graphql_reads(text: &str) -> Option<bool> {
+    let doc = |d: &str| {
+        let (mut depth, mut reads, mut found) = (0usize, true, false);
+        // Strings and comments can hold braces and the word itself.
+        let mut clean = String::new();
+        let mut chars = d.chars().peekable();
+        while let Some(c) = chars.next() {
+            match c {
+                '#' => while chars.next_if(|&n| n != '\n').is_some() {},
+                '"' => {
+                    while let Some(n) = chars.next() {
+                        match n {
+                            '\\' => drop(chars.next()),
+                            '"' => break,
+                            _ => {}
+                        }
+                    }
+                    clean.push(' ');
+                }
+                _ => clean.push(c),
+            }
+        }
+        for word in clean
+            .replace('{', " { ")
+            .replace('}', " } ")
+            .replace('(', " ( ")
+            .split_whitespace()
+        {
+            match word {
+                "{" => {
+                    found |= depth == 0;
+                    depth += 1;
+                }
+                "}" => depth = depth.saturating_sub(1),
+                "mutation" | "subscription" if depth == 0 => reads = false,
+                _ => {}
+            }
+        }
+        found.then_some(reads)
+    };
+    let one = |v: &Json| v.get("query").and_then(Json::as_str).and_then(doc);
+    match serde_json::from_str::<Json>(text) {
+        Ok(Json::Array(batch)) if !batch.is_empty() => {
+            let each: Option<Vec<bool>> = batch.iter().map(one).collect();
+            each.map(|e| e.iter().all(|r| *r))
+        }
+        Ok(v @ Json::Object(_)) => one(&v),
+        Ok(_) => None,
+        Err(_) => doc(text),
     }
 }
 

@@ -315,6 +315,8 @@ pub struct App {
     replaying: bool,
     want_mcp: bool,
     last_attempt: u64,
+    /// Writes waiting on a yes or no, oldest first: the ask and the request.
+    pub confirms: Vec<(String, String)>,
     last_seq: Option<Seq>,
 }
 
@@ -352,6 +354,7 @@ impl App {
             replaying: false,
             want_mcp: false,
             last_attempt: 0,
+            confirms: Vec::new(),
             last_seq: None,
         }
     }
@@ -446,7 +449,9 @@ impl App {
                 }
                 self.adopt_session_info(std::slice::from_ref(&session));
             }
-            ServerMsg::Live { session, .. } if session == self.session => {
+            ServerMsg::Live { session, open, .. } if session == self.session => {
+                // The replay asked for these; only the open ones still wait.
+                self.confirms.retain(|(ask, _)| open.contains(ask));
                 self.live = true;
                 self.replaying = false;
             }
@@ -738,6 +743,26 @@ impl App {
                     self.secret = None;
                 }
             }
+            EventKind::ConfirmAsked {
+                ask,
+                connection,
+                what,
+            } => {
+                if !self.confirms.iter().any(|(a, _)| *a == ask) {
+                    self.note(
+                        format!("{connection} wants to {what}: Ctrl-Y allows it, Ctrl-N refuses"),
+                        false,
+                    );
+                    self.confirms.push((ask, what));
+                }
+            }
+            EventKind::ConfirmSettled { ask, allowed } => {
+                if let Some(n) = self.confirms.iter().position(|(a, _)| *a == ask) {
+                    let (_, what) = self.confirms.remove(n);
+                    let how = if allowed { "allowed" } else { "refused" };
+                    self.note(format!("{what} {how}"), false);
+                }
+            }
         }
     }
 
@@ -794,6 +819,17 @@ impl App {
         })]
     }
 
+    /// Answers the oldest write waiting on a yes or no.
+    fn confirm(&mut self, allow: bool) -> Vec<Action> {
+        match self.confirms.first() {
+            Some((ask, _)) => vec![Action::Send(ClientMsg::Confirm {
+                ask: ask.clone(),
+                allow,
+            })],
+            None => vec![],
+        }
+    }
+
     pub fn key(&mut self, key: KeyEvent) -> Vec<Action> {
         let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
         let alt = key.modifiers.contains(KeyModifiers::ALT);
@@ -815,6 +851,8 @@ impl App {
                 self.expanded = !self.expanded;
                 vec![]
             }
+            KeyCode::Char('y') if ctrl && !self.confirms.is_empty() => self.confirm(true),
+            KeyCode::Char('n') if ctrl && !self.confirms.is_empty() => self.confirm(false),
             KeyCode::Char('j') if ctrl => {
                 self.input.insert("\n");
                 vec![]
