@@ -93,11 +93,15 @@ impl Options {
 
 type Term = Terminal<tty::Tty>;
 
-/// An inline viewport `height` tall, from the cursor, which is asked of
-/// the terminal only when `at` doesn't say.
-fn inline(height: u16, at: Option<ratatui::layout::Position>) -> std::io::Result<Term> {
+/// An inline viewport `height` tall, from the cursor, in a terminal of
+/// `size`.  The terminal is asked for either only when they aren't given.
+fn inline(
+    height: u16,
+    at: Option<ratatui::layout::Position>,
+    size: Option<ratatui::layout::Size>,
+) -> std::io::Result<Term> {
     Terminal::with_options(
-        tty::Tty::new(at),
+        tty::Tty::new(at, size)?,
         TerminalOptions {
             viewport: Viewport::Inline(height),
         },
@@ -113,7 +117,12 @@ fn reshape(term: &mut Term, height: u16) -> std::io::Result<()> {
         cursor::MoveTo(0, top),
         terminal::Clear(terminal::ClearType::FromCursorDown)
     )?;
-    *term = inline(height, Some(ratatui::layout::Position::new(0, top)))?;
+    let size = term.size()?;
+    *term = inline(
+        height,
+        Some(ratatui::layout::Position::new(0, top)),
+        Some(size),
+    )?;
     Ok(())
 }
 
@@ -182,7 +191,7 @@ pub async fn interactive(o: Options) -> anyhow::Result<()> {
     execute!(stdout(), EnableBracketedPaste)?;
     let width = terminal::size()?.0;
     let mut height = ui::live_height(&app, width);
-    let mut term = inline(height, None)?;
+    let mut term = inline(height, None, None)?;
     let result = run_loop(&mut term, &mut app, &mut height, &out_tx, &mut net_rx).await;
     // Leave the transcript, and the cursor under it.
     let _ = reshape(&mut term, 1);
@@ -242,7 +251,8 @@ async fn run_loop(
                     }
                 }
                 Some(Ok(Event::Paste(text))) => app.paste(&text),
-                Some(Ok(Event::Resize(..))) => {
+                Some(Ok(Event::Resize(w, h))) => {
+                    term.backend_mut().resized(w, h);
                     term.autoresize()?;
                 }
                 Some(Ok(_)) => {}
