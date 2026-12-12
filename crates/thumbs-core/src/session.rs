@@ -1343,7 +1343,7 @@ pub fn preview(s: &str) -> String {
 
 const GOAL_PROMPT: &str = "You name what a person is trying to get done. Reply with two lines and \
 nothing else. Line 1: same, if the new message carries on the goal so far, or new, if it starts a \
-different one. Line 2: the goal in three to five plain words, sentence case, no punctuation, \
+different one. Line 2: the goal in one to three plain words, sentence case, no punctuation, \
 like: Fastest Strava runs";
 
 /// (new, title) from a reply to `GOAL_PROMPT`; the first goal is always new.
