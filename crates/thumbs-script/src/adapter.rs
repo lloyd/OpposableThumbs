@@ -44,6 +44,10 @@ pub struct Spec {
     /// it's left out.
     #[serde(default, deserialize_with = "list")]
     pub only: Vec<String>,
+    /// Requests that only read though they aren't GETs, in `only`'s form.
+    /// Any other, but a GraphQL query, is a write the node confirms.
+    #[serde(default, deserialize_with = "list")]
+    pub reads: Vec<String>,
     #[serde(default)]
     pub base_url: String,
     #[serde(default)]
@@ -361,6 +365,7 @@ impl Adapter {
                         (n.clone(), Command { argv, options })
                     })
                     .collect(),
+                reads: spec.reads.clone(),
             },
             net,
         );

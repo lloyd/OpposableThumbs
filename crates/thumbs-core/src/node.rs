@@ -105,19 +105,30 @@ pub struct Node {
     icon_hook: RwLock<Option<IconHook>>,
     next_conn: AtomicU64,
     next_id: AtomicU64,
-    /// Secrets asked of a client and not yet answered, by ask id.
+    /// Prompts shown to a client and not yet answered, by ask id: secrets
+    /// (`secret-N`) and writes to confirm (`confirm-N`).
     secrets: Mutex<HashMap<String, Pending>>,
     /// What each connected system (an adapter or MCP server) says it holds.
     about: RwLock<BTreeMap<String, String>>,
 }
 
-/// A secret prompt a client shows: the session it's shown in, the
-/// connection and name it fills, and every call waiting on the answer.  A
-/// second ask for the same secret joins the first, so the user answers once.
+/// A prompt a client shows: the session it's shown in, what it's about (a
+/// secret's connection and name, a write's connection and request), and
+/// every call waiting on the answer.  A second ask for the same thing joins
+/// the first, so the user answers once.
 struct Pending {
     session: SessionId,
     key: (String, String),
     waiters: Vec<tokio::sync::oneshot::Sender<Option<String>>>,
+}
+
+/// Lets a prompt go when the call waiting on it is dropped.
+struct LetGo<'a>(&'a Node, SessionId, String);
+
+impl Drop for LetGo<'_> {
+    fn drop(&mut self) {
+        self.0.let_go(&self.1, &self.2);
+    }
 }
 
 impl Node {
@@ -438,11 +449,108 @@ impl Node {
         open
     }
 
-    /// Tells the session a secret prompt is over: answered, or let go.
+    /// Tells the session a prompt is over: answered, or let go.
     fn settled(&self, session: &str, ask: String, given: bool) {
         if let Some(s) = self.session(session) {
-            s.emit(None, EventKind::SecretSettled { ask, given });
+            let kind = match ask.starts_with("confirm-") {
+                true => EventKind::ConfirmSettled {
+                    ask,
+                    allowed: given,
+                },
+                false => EventKind::SecretSettled { ask, given },
+            };
+            s.emit(None, kind);
         }
+    }
+
+    /// A client's answer to prompt `ask`, handed to every call waiting on it.
+    fn answer(&self, kind: &str, ask: String, value: Option<String>) -> anyhow::Result<()> {
+        let pending = match ask.starts_with(kind) {
+            true => self.secrets.lock().unwrap().remove(&ask),
+            false => None,
+        };
+        let Some(pending) = pending else {
+            bail!("nothing is waiting on {ask:?}");
+        };
+        for tx in pending.waiters {
+            let _ = tx.send(value.clone());
+        }
+        self.settled(&pending.session, ask, value.is_some());
+        Ok(())
+    }
+
+    /// Stops waiting on prompt `ask`, and when no other call waits on it,
+    /// tells the client to take it down.
+    fn let_go(&self, session: &str, ask: &str) {
+        let mut secrets = self.secrets.lock().unwrap();
+        let gone = secrets.get_mut(ask).is_some_and(|p| {
+            p.waiters.retain(|w| !w.is_closed());
+            p.waiters.is_empty()
+        });
+        if gone {
+            secrets.remove(ask);
+            drop(secrets);
+            self.settled(session, ask.to_string(), false);
+        }
+    }
+
+    /// Shows a prompt in `session`, or the nearest session above it that
+    /// someone watches, and waits for a client's answer: none when they
+    /// said no or nobody answered in time.
+    async fn prompt(
+        &self,
+        session: &SessionId,
+        kind: &str,
+        key: (String, String),
+        asked: impl FnOnce(String) -> EventKind,
+    ) -> anyhow::Result<Option<String>> {
+        // The user watches main, not the researcher under it.
+        let mut at = self.session_or_err(session)?;
+        while !at.watched() {
+            let up = at.parent.clone().and_then(|p| self.session(&p));
+            match up {
+                Some(p) => at = p,
+                None => bail!("no client is attached to ask"),
+            }
+        }
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        let id = {
+            let mut secrets = self.secrets.lock().unwrap();
+            let joined = secrets
+                .iter_mut()
+                .find(|(id, p)| id.starts_with(kind) && p.key == key && p.session == at.id);
+            match joined {
+                Some((id, p)) => {
+                    p.waiters.push(tx);
+                    id.clone()
+                }
+                None => {
+                    let id = format!("{kind}-{}", self.next_id.fetch_add(1, Ordering::SeqCst));
+                    let session = at.id.clone();
+                    let waiters = vec![tx];
+                    let pending = Pending {
+                        session,
+                        key,
+                        waiters,
+                    };
+                    secrets.insert(id.clone(), pending);
+                    id
+                }
+            }
+        };
+        // Asked again, the prompt is shown again: a client that lost it
+        // gets it back, and one that has it keeps the one sheet.
+        at.emit(None, asked(id.clone()));
+        // A write whose script was cancelled will never be sent, so its
+        // prompt goes with it.  A secret's stays: the answer is still worth
+        // keeping.  `rx` is named again so it's dropped before the guard looks.
+        let _gone = (kind == "confirm").then(|| LetGo(self, at.id.clone(), id.clone()));
+        let rx = rx;
+        let answer = tokio::time::timeout(SECRET_WAIT, rx).await;
+        if answer.is_err() {
+            self.let_go(&at.id, &id);
+        }
+        Ok(answer.ok().and_then(Result::ok).flatten())
     }
 
     pub(crate) fn session(&self, id: &str) -> Option<Arc<Session>> {
@@ -717,16 +825,10 @@ impl Node {
                 });
             }
             ClientMsg::Secret { ask, value } => {
-                let pending = self.secrets.lock().unwrap().remove(&ask);
-                let Some(pending) = pending else {
-                    bail!("nothing is waiting on {ask:?}");
-                };
-                let given = value.is_some();
-                let value = value.map(|v| v.0);
-                for tx in pending.waiters {
-                    let _ = tx.send(value.clone());
-                }
-                self.settled(&pending.session, ask, given);
+                self.answer("secret-", ask, value.map(|v| v.0))?;
+            }
+            ClientMsg::Confirm { ask, allow } => {
+                self.answer("confirm-", ask, allow.then(String::new))?;
             }
             ClientMsg::Account(ask) => {
                 let hook = self.account_hook.read().unwrap().clone();
@@ -1173,7 +1275,7 @@ fn check_id(id: &str) -> anyhow::Result<()> {
     }
 }
 
-/// The longest the harness waits for someone to answer a secret prompt.
+/// The longest the harness waits for someone to answer a prompt.
 const SECRET_WAIT: std::time::Duration = std::time::Duration::from_secs(600);
 
 #[async_trait]
@@ -1183,69 +1285,30 @@ impl Host for Node {
         session: &SessionId,
         ask: SecretAsk,
     ) -> anyhow::Result<Option<String>> {
-        // The user watches main, not the researcher under it.
-        let mut at = self.session_or_err(session)?;
-        while !at.watched() {
-            let up = at.parent.clone().and_then(|p| self.session(&p));
-            match up {
-                Some(p) => at = p,
-                None => bail!("no client is attached to ask"),
-            }
-        }
-        let (tx, rx) = tokio::sync::oneshot::channel();
         let key = (ask.connection.clone(), ask.name.clone());
-        let id = {
-            let mut secrets = self.secrets.lock().unwrap();
-            let joined = secrets
-                .iter_mut()
-                .find(|(_, p)| p.key == key && p.session == at.id);
-            match joined {
-                Some((id, p)) => {
-                    p.waiters.push(tx);
-                    id.clone()
-                }
-                None => {
-                    let id = format!("secret-{}", self.next_id.fetch_add(1, Ordering::SeqCst));
-                    let session = at.id.clone();
-                    let waiters = vec![tx];
-                    let pending = Pending {
-                        session,
-                        key,
-                        waiters,
-                    };
-                    secrets.insert(id.clone(), pending);
-                    id
-                }
-            }
+        let asked = |id| EventKind::SecretAsked {
+            ask: id,
+            connection: ask.connection,
+            name: ask.name,
+            why: ask.why,
+            hidden: ask.hidden,
         };
-        // Asked again, the prompt is shown again: a client that lost it
-        // gets it back, and one that has it keeps the one sheet.
-        at.emit(
-            None,
-            EventKind::SecretAsked {
-                ask: id.clone(),
-                connection: ask.connection,
-                name: ask.name,
-                why: ask.why,
-                hidden: ask.hidden,
-            },
-        );
-        let answer = tokio::time::timeout(SECRET_WAIT, rx).await;
-        if answer.is_err() {
-            // Nobody answered in time: stop waiting, and when no other call
-            // waits on this prompt, tell the client to take it down.
-            let mut secrets = self.secrets.lock().unwrap();
-            let gone = secrets.get_mut(&id).is_some_and(|p| {
-                p.waiters.retain(|w| !w.is_closed());
-                p.waiters.is_empty()
-            });
-            if gone {
-                secrets.remove(&id);
-                drop(secrets);
-                self.settled(&at.id, id, false);
-            }
-        }
-        Ok(answer.ok().and_then(Result::ok).flatten())
+        self.prompt(session, "secret", key, asked).await
+    }
+
+    async fn confirm(
+        &self,
+        session: &SessionId,
+        connection: &str,
+        what: &str,
+    ) -> anyhow::Result<bool> {
+        let key = (connection.to_string(), what.to_string());
+        let asked = |id| EventKind::ConfirmAsked {
+            ask: id,
+            connection: connection.to_string(),
+            what: what.to_string(),
+        };
+        Ok(self.prompt(session, "confirm", key, asked).await?.is_some())
     }
 
     async fn invoke(&self, parent: &ToolCx, name: &str, input: Value) -> ToolResult {

@@ -490,7 +490,7 @@ impl Tool for AdapterTest {
             let what = input["tool"].as_str().unwrap_or("a new tool");
             crate::map::status(&cx, &format!("Trying {what} on {name}"));
         }
-        let mut c: Connect = if live {
+        let c: Connect = if live {
             let mut c = a.connect_for(&cx.session);
             c.signed_out |= input["source"].is_null()
                 && input["tool"]
@@ -505,6 +505,7 @@ impl Tool for AdapterTest {
         };
         let lines = Arc::new(Mutex::new(Vec::new()));
         let (tcx, keep) = (cx.clone(), lines.clone());
+        let mut c = c.asking(Arc::new(crate::tool::Asker(cx.clone())));
         c.sink = Arc::new(move |e| {
             let line = step(&tcx, e);
             keep.lock().unwrap().push(line);

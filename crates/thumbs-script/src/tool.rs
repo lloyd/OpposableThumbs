@@ -319,12 +319,30 @@ impl Tool for RunTool {
 }
 
 /// Runs `src` with `connect`'s host functions, each step an event under the call.
-async fn traced_run(cx: &ToolCx, mut c: Connect, src: &str, args: Json) -> ToolResult {
+async fn traced_run(cx: &ToolCx, c: Connect, src: &str, args: Json) -> ToolResult {
+    let mut c = c.asking(Arc::new(Asker(cx.clone())));
     let tcx = cx.clone();
     c.sink = Arc::new(move |e| {
         step(&tcx, e);
     });
     traced(cx, Arc::new(c), src, args, Budget::default()).await
+}
+
+/// Asks the clients watching a call's session before its script writes.
+pub(crate) struct Asker(pub ToolCx);
+
+#[async_trait]
+impl crate::connect::Confirm for Asker {
+    async fn ask(&self, connection: &str, what: &str) -> Result<(), String> {
+        let cx = &self.0;
+        match cx.host.confirm(&cx.session, connection, what).await {
+            Ok(true) => Ok(()),
+            Ok(false) => Err(format!("{what} is a write, and it wasn't allowed")),
+            Err(_) => Err(format!(
+                "{what} is a write, and nobody is here to confirm it"
+            )),
+        }
+    }
 }
 
 /// Runs `src` with `host`'s functions, its output and end as events under the call.

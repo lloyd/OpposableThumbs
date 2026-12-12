@@ -681,6 +681,7 @@ impl App {
             }
         }
         self.secret_sheet(ui.ctx());
+        self.confirm_sheet(ui.ctx());
         self.connect_sheet(ui.ctx());
     }
 
@@ -727,6 +728,82 @@ impl App {
         egui::CentralPanel::default_margins()
             .frame(frame(0, 0))
             .show(ui, |ui| self.transcript(ui));
+    }
+
+    /// The harness's own prompt before a script changes something on a
+    /// site.  Nothing is sent until someone allows it, here or in another
+    /// client, and a secret's sheet goes first.
+    fn confirm_sheet(&mut self, ctx: &egui::Context) {
+        let Some(p) = self.chat.confirms.first().cloned() else {
+            return;
+        };
+        if !self.chat.secrets.is_empty() {
+            return;
+        }
+        let waiting = self.chat.confirms.len();
+        let mut answer = None;
+        egui::Modal::new(egui::Id::new("confirm-sheet"))
+            .frame(
+                egui::Frame::new()
+                    .fill(Color32::WHITE)
+                    .stroke(Stroke::new(1.0, BORDER))
+                    .corner_radius(CornerRadius::same(20))
+                    .inner_margin(Margin::same(28)),
+            )
+            .show(ctx, |ui| {
+                ui.set_width(380.0);
+                ui.label(
+                    RichText::new(format!("Let {} make a change?", p.connection))
+                        .size(18.0)
+                        .strong()
+                        .variation(b"wght", 600.0)
+                        .color(TEXT),
+                );
+                let by = if waiting > 1 {
+                    format!("Asked by thumbs, not by the model · 1 of {waiting}")
+                } else {
+                    "Asked by thumbs, not by the model".to_string()
+                };
+                ui.label(RichText::new(by).small().color(MUTED));
+                ui.add_space(10.0);
+                ui.label(RichText::new(&p.what).monospace().color(TEXT));
+                ui.add_space(6.0);
+                ui.label(
+                    RichText::new(
+                        "This request can change something on the site.                          Nothing is sent unless you allow it.",
+                    )
+                    .color(MUTED),
+                );
+                ui.add_space(14.0);
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    let allow = egui::Button::new(
+                        RichText::new("Allow")
+                            .color(TEXT)
+                            .strong()
+                            .variation(b"wght", 600.0),
+                    )
+                    .fill(COPPER)
+                    .corner_radius(CornerRadius::same(16));
+                    if ui.add(allow).clicked() {
+                        answer = Some(true);
+                    }
+                    let no = egui::Button::new("Don't allow").corner_radius(CornerRadius::same(16));
+                    let escaped = ui.input(|i| i.key_pressed(egui::Key::Escape));
+                    if ui.add(no).clicked() || escaped {
+                        answer = Some(false);
+                    }
+                });
+            });
+        if let Some(allow) = answer {
+            self.conn.send(ClientMsg::Confirm {
+                ask: p.ask.clone(),
+                allow,
+            });
+            // Its `confirm.settled` finds the prompt gone, so say it here.
+            let how = if allow { "Allowed" } else { "Refused" };
+            self.chat.note(format!("{how}: {}", p.what));
+            self.chat.confirms.retain(|q| q.ask != p.ask);
+        }
     }
 
     /// The harness's own prompt for a token or password.  What is typed goes

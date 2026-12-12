@@ -139,4 +139,7 @@ impl Net for Recorder {
     async fn run(&self, argv: &[String]) -> Result<Exit, String> {
         self.inner.run(argv).await
     }
+    fn writes(&self) -> crate::connect::Writes {
+        self.inner.writes()
+    }
 }

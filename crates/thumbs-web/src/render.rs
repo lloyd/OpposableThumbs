@@ -224,7 +224,7 @@ pub fn chat_page(session: &str) -> String {
          <iframe src=\"/status?session={s}\" title=status></iframe>\
          <nav><a href=\"/sessions\">sessions</a><a href=\"/traces\">traces</a></nav></header>\
          <main><iframe src=\"/stream?session={s}\" title=transcript></iframe></main>\
-         <footer><iframe src=\"/compose?session={s}\" title=composer></iframe></footer>"
+         <footer><iframe src=\"/compose?session={s}\" name=composer title=composer></iframe></footer>"
     );
     page(&format!("{session} - opposable thumbs"), CHAT_CSS, &body)
 }
@@ -434,6 +434,8 @@ fn bytes(n: u64) -> String {
 /// Turns a session's events into transcript HTML, one fragment per event.
 #[derive(Default)]
 pub struct Transcript {
+    /// The session shown, which a prompt's answer names.
+    pub session: String,
     /// Seconds east of UTC for the times shown beside messages.
     pub offset: i64,
     /// An assistant bubble is open and taking `text.delta` spans.
@@ -754,6 +756,28 @@ impl Transcript {
                 esc(name)
             ),
             EventKind::SecretSettled { .. } => String::new(),
+            // The answer goes to the composer's frame, so the transcript
+            // keeps streaming.  A prompt already settled answers nothing.
+            EventKind::ConfirmAsked {
+                ask,
+                connection,
+                what,
+            } => format!(
+                "<form class=meta method=post action=\"/confirm\" target=composer>{} wants to {} \
+                 <input type=hidden name=session value=\"{}\">\
+                 <input type=hidden name=ask value=\"{}\">\
+                 <button name=allow value=yes>Allow</button> \
+                 <button name=allow value=no>Refuse</button></form>\n",
+                esc(connection),
+                esc(what),
+                esc(&self.session),
+                esc(ask)
+            ),
+            EventKind::ConfirmSettled { ask, allowed } => format!(
+                "<div class=meta>{} {}</div>\n",
+                esc(ask),
+                if *allowed { "allowed" } else { "refused" }
+            ),
             EventKind::VerifyRan {
                 why, exit, score, ..
             } => format!(
@@ -972,6 +996,24 @@ mod tests {
             urgent: false,
         }));
         assert!(agent.contains("agent:helper · steer"));
+    }
+
+    #[test]
+    fn a_write_is_a_form_that_answers_in_the_composers_frame() {
+        let mut t = Transcript {
+            session: "main".into(),
+            ..Transcript::default()
+        };
+        let form = t.event(&ev(EventKind::ConfirmAsked {
+            ask: "confirm-7".into(),
+            connection: "club".into(),
+            what: "POST api.example.com/rsvp<b>".into(),
+        }));
+        assert!(form.contains("action=\"/confirm\" target=composer"));
+        assert!(form.contains("club wants to POST api.example.com/rsvp&lt;b&gt;"));
+        assert!(form.contains("name=ask value=\"confirm-7\""));
+        assert!(form.contains("name=allow value=yes") && form.contains("name=allow value=no"));
+        assert!(chat_page("main").contains("name=composer"));
     }
 
     #[test]

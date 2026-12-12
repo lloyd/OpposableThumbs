@@ -131,6 +131,7 @@ fn router(opts: WebOptions) -> Router {
         .route("/compose", get(compose))
         .route("/say", post(say))
         .route("/cancel", post(cancel))
+        .route("/confirm", post(confirm))
         .route("/sessions", get(sessions))
         .route("/traces", get(traces))
         .route("/trace/{session}", get(trace))
@@ -524,6 +525,7 @@ async fn stream(State(app): State<App>, Query(q): Query<SessionQuery>) -> Respon
             return;
         }
         let mut transcript = render::Transcript::new(clock::local_offset());
+        transcript.session = session.clone();
         let why = pump(out.clone(), rx, |msg| match msg {
             ServerMsg::Event(e) if e.session == session => {
                 Some(transcript.event(&e)).filter(|h| !h.is_empty())
@@ -639,6 +641,31 @@ async fn cancel(State(app): State<App>, Form(form): Form<SayForm>) -> Response {
     });
     let _ = tx.send(ClientMsg::Cancel {
         session: session.clone(),
+    });
+    back_to_composer(&session)
+}
+
+#[derive(Deserialize)]
+struct ConfirmForm {
+    session: Option<String>,
+    ask: String,
+    allow: String,
+}
+
+/// Allows or refuses a write a script is waiting to make.
+async fn confirm(State(app): State<App>, Form(form): Form<ConfirmForm>) -> Response {
+    let session = SessionQuery {
+        session: form.session,
+    }
+    .id();
+    let (tx, _) = (app.connect)();
+    let _ = tx.send(ClientMsg::Hello {
+        client: CLIENT.into(),
+        filter: None,
+    });
+    let _ = tx.send(ClientMsg::Confirm {
+        ask: form.ask,
+        allow: form.allow == "yes",
     });
     back_to_composer(&session)
 }
