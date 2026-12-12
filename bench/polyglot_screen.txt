@@ -1,4 +1,4 @@
-# Screen subset for the hill climb (wip/20261205-hill-climb.md): the 12 tasks of
+# Screen subset for the hill climb: the 12 tasks of
 # polyglot_subset.txt where gemma-4-e4b runs disagreed, between harnesses or between runs of
 # one harness, in every gemma run up to 2026-12-05 02:00.  A task both harnesses always
 # score the same on (all zeros, or word-count's 0.71) can't tell two configs apart on

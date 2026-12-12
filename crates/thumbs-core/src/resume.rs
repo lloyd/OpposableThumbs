@@ -1,7 +1,7 @@
 //! Resuming a session from its trace.  The trace is the only thing a session
-//! saves (the SOW's one source of truth), so the conversation is rebuilt from
-//! it: the last model call's request holds every message up to that call, and
-//! its response and the events after it say what happened next.
+//! saves, so the conversation is rebuilt from it: the last model call's
+//! request holds every message up to that call, and its response and the
+//! events after it say what happened next.
 
 use std::path::{Path, PathBuf};
 

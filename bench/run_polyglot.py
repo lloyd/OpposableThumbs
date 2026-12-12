@@ -74,7 +74,7 @@ file's name, so that run lands in ot-pi-equiv-<timestamp> (and +guards.toml in
 ot-plus-guards-<timestamp>).  The config is
 copied into the run dir, and each trace's session.opened has all of it.
 
-The screen (wip/20261205-hill-climb.md) trades one long serial run for many
+The screen trades one long serial run for many
 short parallel ones:
     python3 bench/run_polyglot.py run --agent ot --tasks-file bench/polyglot_screen.txt \
         --jobs 4 --repeat 3 --base-url http://127.0.0.1:8081
