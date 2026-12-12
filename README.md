@@ -103,7 +103,7 @@ Made to make tools.  Ask for the outcome, keep the tool.  The mark is an ink gor
 
 ## How it works
 
-The first version is on master: a node with sessions, inboxes and a live registry, Pi's tools plus search, MCP, traces you can read and draw, three UIs and a Python driver for benchmarks.  [`wip/20261204-first-node.md`](wip/20261204-first-node.md) tracks what's left of the first SOW.
+The first version is on master: a node with sessions, inboxes and a live registry, Pi's tools plus search, MCP, traces you can read and draw, three UIs and a Python driver for benchmarks.
 
 ### Parts
 

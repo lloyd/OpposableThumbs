@@ -1,6 +1,6 @@
 """How fast an OpenAI-compatible server generates with N requests at once.
 
-The hill climb (wip/20261205-hill-climb.md) runs many tasks at once to iterate faster, and
+The hill climb runs many tasks at once to iterate faster, and
 that only pays while the server's total output rate grows with the number of requests in
 flight.  This sends N identical-shaped requests together, several rounds, and prints the
 per-request and total generation rate for each N.
