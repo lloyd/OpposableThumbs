@@ -126,18 +126,16 @@ fn reshape(term: &mut Term, height: u16) -> std::io::Result<()> {
     Ok(())
 }
 
-/// Moves finished entries into the scrollback, in order, stopping at the
-/// first one still changing.
+/// Moves what can't change any more into the scrollback, in order: whole
+/// entries, runs of tools that are over, and the paragraphs of a message
+/// still streaming that have settled.
 fn flush(term: &mut Term, app: &mut App) -> std::io::Result<()> {
-    let end = app.entries[app.printed..]
-        .iter()
-        .position(|e| !e.done())
-        .map_or(app.entries.len(), |i| app.printed + i);
-    if end == app.printed {
+    let (end, text) = ui::flushable(app);
+    if end == app.printed && text <= app.printed_text {
         return Ok(());
     }
     let width = term.size()?.width;
-    let buf = ui::history(app, app.printed, end, width);
+    let buf = ui::history(app, end, text, width);
     let screen = term.size()?.height;
     let live = term.get_frame().area().height;
     let step = screen.saturating_sub(live).max(1);
@@ -157,7 +155,41 @@ fn flush(term: &mut Term, app: &mut App) -> std::io::Result<()> {
         row += n;
     }
     app.printed = end;
+    app.printed_text = text;
     Ok(())
+}
+
+/// The window's title: the session's goal in a few words, as Claude Code
+/// names its window after the work.
+fn window_title(app: &App) -> String {
+    let words: Vec<&str> = app.goal.split_whitespace().take(3).collect();
+    if words.is_empty() {
+        "thumbs".into()
+    } else {
+        words.join(" ")
+    }
+}
+
+/// The terminal's size, asked every half second on a thread of its own:
+/// resize events can be missed, and an ask can take long enough to hold up
+/// a key if the loop made it.
+fn sizes() -> tokio::sync::mpsc::UnboundedReceiver<(u16, u16)> {
+    let (tx, rx) = unbounded_channel();
+    std::thread::spawn(move || {
+        let mut last = None;
+        while !tx.is_closed() {
+            if let Ok(size) = terminal::size()
+                && last != Some(size)
+            {
+                last = Some(size);
+                if tx.send(size).is_err() {
+                    return;
+                }
+            }
+            std::thread::sleep(Duration::from_millis(500));
+        }
+    });
+    rx
 }
 
 /// The interactive client, until the person exits.
@@ -188,6 +220,8 @@ pub async fn interactive(o: Options) -> anyhow::Result<()> {
         }
     }
     terminal::enable_raw_mode()?;
+    // Keep the window's title to give back on the way out (xterm's title stack).
+    print!("\x1b[22;0t");
     execute!(stdout(), EnableBracketedPaste)?;
     let width = terminal::size()?.0;
     let mut height = ui::live_height(&app, width);
@@ -197,6 +231,7 @@ pub async fn interactive(o: Options) -> anyhow::Result<()> {
     let _ = reshape(&mut term, 1);
     let _ = execute!(stdout(), DisableBracketedPaste);
     let _ = terminal::disable_raw_mode();
+    print!("\x1b[23;0t");
     let _ = stdout().flush();
     result
 }
@@ -209,9 +244,16 @@ async fn run_loop(
     net_rx: &mut tokio::sync::mpsc::UnboundedReceiver<NetEvent>,
 ) -> anyhow::Result<()> {
     let mut keys = EventStream::new();
+    let mut resized = sizes();
     let mut tick = tokio::time::interval(Duration::from_millis(500));
+    let mut titled = String::new();
     loop {
         flush(term, app)?;
+        let t = window_title(app);
+        if t != titled {
+            execute!(stdout(), terminal::SetTitle(&t))?;
+            titled = t;
+        }
         if let Some(text) = app.ready_prompt() {
             let session = app.session.clone();
             let _ = out.send(ClientMsg::Say { session, text });
@@ -229,6 +271,12 @@ async fn run_loop(
             _ = tick.tick(), if app.state == SessionState::Working || app.quit_armed.is_some() => {
                 if app.quit_armed.is_some_and(|t| t.elapsed() > Duration::from_secs(2)) {
                     app.quit_armed = None;
+                }
+            }
+            Some((w, h)) = resized.recv() => {
+                if term.size()? != ratatui::layout::Size::new(w, h) {
+                    term.backend_mut().resized(w, h);
+                    term.autoresize()?;
                 }
             }
             ev = net_rx.recv() => {
