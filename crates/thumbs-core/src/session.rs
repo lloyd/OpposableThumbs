@@ -90,9 +90,20 @@ pub(crate) struct Session {
     /// of those in a row with no file changed between, and `changes` at the
     /// last of them.
     seen: Mutex<HashMap<CallKey, (u32, u32, u64)>>,
+    /// This turn's reads that worked, by name and normalized arguments, since
+    /// the last call that may have written (`tools.cache_reads`).
+    pub(crate) reads: Mutex<HashMap<ReadKey, crate::tool::ToolResult>>,
+    /// One lock per read key, so two scripts making the same read at once
+    /// make it once: the second waits and takes the first's result.
+    /// Results kept whole when only their start went to the model; `r1` is
+    /// the first (`tools.keep_big_results`).
+    pub(crate) kept: Mutex<Vec<String>>,
+    pub(crate) reading: Mutex<HashMap<ReadKey, Arc<tokio::sync::Mutex<()>>>>,
     /// Failures in a row this turn, by tool, since its last success, and
     /// `changes` when the first of them came back.
     streak: Mutex<HashMap<String, (u32, u64)>>,
+    /// Reads this turn by tool, for the note that a list may do it in one.
+    fanout: Mutex<HashMap<String, u32>>,
     /// The goal the last turn worked toward, by name.
     goal: Mutex<Option<String>>,
     /// Calls that changed or may have changed files, so a guard can tell
@@ -144,6 +155,14 @@ struct Tally {
     fails: u32,
     /// Model calls this turn whose stream broke, each asked again.
     broken: u32,
+    /// The guard that stopped this turn, while it gets its reply step.
+    wrapping: Option<&'static str>,
+    /// `code_run` scripts this turn that ran without an error.
+    scripts: u32,
+    /// The turn's reply, kept while the keep step saves scripts.
+    kept: Option<String>,
+    /// Steps the keep step has taken.
+    keeping: u32,
     track: Track,
 }
 
@@ -202,7 +221,11 @@ impl Session {
             cancel: Mutex::new(CancellationToken::new()),
             found: Mutex::new(HashMap::new()),
             seen: Mutex::new(HashMap::new()),
+            reads: Mutex::new(HashMap::new()),
+            reading: Mutex::new(HashMap::new()),
+            kept: Mutex::new(Vec::new()),
             streak: Mutex::new(HashMap::new()),
+            fanout: Mutex::new(HashMap::new()),
             goal: Mutex::new(None),
             changes: AtomicU64::new(0),
             turn_from: AtomicUsize::new(0),
@@ -440,7 +463,51 @@ impl Session {
         (*n, *idle)
     }
 
+    /// Keeps a big result whole and gives the model its start and its id.
+    fn keep_result(&self, content: &str) -> String {
+        let mut kept = self.kept.lock().unwrap();
+        kept.push(content.to_string());
+        let id = kept.len();
+        let mut cut = KEPT_HEAD.min(content.len());
+        while !content.is_char_boundary(cut) {
+            cut -= 1;
+        }
+        format!(
+            "{}\n[{} bytes in all; only the start is shown. The whole result is kept as \
+             `results.r{id}`: a code_run script can read it there, parsed when it's JSON. Work on it \
+             in a script rather than calling again.]",
+            &content[..cut],
+            content.len()
+        )
+    }
+
     /// Counts a tool's failures in a row this turn; a success resets them.
+    /// The note for the `FANOUT_NOTE`th read of one tool this turn, made a
+    /// call at a time by the model, as fetching records one by one by id
+    /// spends a call on each where a list or search would fetch them all.
+    fn fanned(&self, call: &ToolCall) -> Option<String> {
+        let name = match call.name.as_str() {
+            TOOL_CALL => serde_json::from_str::<serde_json::Value>(&call.arguments)
+                .ok()?
+                .get("name")?
+                .as_str()?
+                .to_string(),
+            n => n.to_string(),
+        };
+        if !crate::node::is_get(&name) {
+            return None;
+        }
+        let mut fan = self.fanout.lock().unwrap();
+        let n = fan.entry(name.clone()).or_default();
+        *n += 1;
+        (*n == FANOUT_NOTE).then(|| {
+            format!(
+                "[That is {n} {name} calls this turn. If you need more records like these, a list or \
+                 search tool may return them all in one call: use it rather than one call per record.]"
+            )
+        })
+    }
+
     /// Also says whether no file has changed since the streak began.
     fn note_streak(&self, name: &str, ok: bool) -> (u32, bool) {
         let changes = self.changes.load(Ordering::SeqCst);
@@ -485,8 +552,11 @@ impl Session {
             && !matches!(&t.start, crate::config::ToolStart::List(l) if l.iter().any(|n| n == name))
     }
 
+    /// A found tool answers a direct call too, whatever `loading` says:
+    /// models call by name what a search showed them, and turning that away
+    /// only costs a step to make the same call again through tool_call.
     pub fn can_call_directly(&self, name: &str) -> bool {
-        self.is_loaded(name) || (self.config.tools.loading == Loading::List && self.has_found(name))
+        self.is_loaded(name) || self.has_found(name)
     }
 
     fn request_tools(&self, node: &Node) -> Vec<ToolSpec> {
@@ -590,6 +660,7 @@ impl Session {
         *self.cancel.lock().unwrap() = token.clone();
         self.turn.fetch_add(1, Ordering::SeqCst);
         self.seen.lock().unwrap().clear();
+        self.fanout.lock().unwrap().clear();
         self.streak.lock().unwrap().clear();
         self.turn_from.store(convo.len(), Ordering::SeqCst);
         self.working.store(true, Ordering::SeqCst);
@@ -601,6 +672,8 @@ impl Session {
             self.name_goal(cause, m.text.clone());
         }
         let mut tally = Tally::default();
+        // What a read said last turn may not hold now.
+        self.reads.lock().unwrap().clear();
         self.verify_start(cause, &token, &mut tally.track, pending, inbox)
             .await;
         let mut text = String::new();
@@ -628,23 +701,65 @@ impl Session {
             if token.is_cancelled() {
                 break "cancelled";
             }
-            if tally.steps >= self.config.max_steps {
+            if tally.steps >= self.config.max_steps && tally.wrapping.is_none() {
                 break "max_steps";
             }
-            tally.steps += 1;
+            // The keep step ends after a few steps whatever it's doing: the
+            // reply is already made.
+            if tally.kept.is_some() {
+                tally.keeping += 1;
+                if tally.keeping > KEEP_STEPS {
+                    text = tally.kept.take().unwrap_or_default();
+                    break "done";
+                }
+            }
+            // Neither the reply step nor the keep step is a step of the work.
+            if tally.wrapping.is_none() && tally.kept.is_none() {
+                tally.steps += 1;
+            }
             match self
                 .step(node, convo, pending, inbox, &token, cause, &mut tally)
                 .await
             {
                 Step::Again(seq) => cause = seq,
+                Step::Done(seq, t)
+                    if tally.kept.is_none()
+                        && tally.wrapping.is_none()
+                        && tally.scripts > 0
+                        && self.config.keep_scripts
+                        && self.is_loaded("code_save") =>
+                {
+                    tally.kept = Some(t);
+                    push_user(convo, KEEP_SCRIPTS.into());
+                    let msg = EventKind::Message {
+                        role: "user".into(),
+                        text: KEEP_SCRIPTS.into(),
+                        from: Some("thumbs".into()),
+                    };
+                    cause = self.emit(Some(seq), msg);
+                }
                 Step::Done(seq, t) => {
                     cause = seq;
-                    text = t;
-                    break "done";
+                    text = tally.kept.take().unwrap_or(t);
+                    break tally.wrapping.unwrap_or("done");
+                }
+                Step::Stop(seq, why)
+                    if why.starts_with("stuck")
+                        && self.config.guards.reply_on_stuck
+                        && tally.wrapping.is_none() =>
+                {
+                    tally.wrapping = Some(why);
+                    push_user(convo, STUCK_REPLY.into());
+                    let msg = EventKind::Message {
+                        role: "user".into(),
+                        text: STUCK_REPLY.into(),
+                        from: Some("thumbs".into()),
+                    };
+                    cause = self.emit(Some(seq), msg);
                 }
                 Step::Stop(seq, why) => {
                     cause = seq;
-                    break why;
+                    break tally.wrapping.unwrap_or(why);
                 }
             }
         };
@@ -671,6 +786,7 @@ impl Session {
                 cached: tally.cached,
             },
         );
+        node.note_usage(&self.id);
         let turns = {
             let mut spent = self.spent.lock().unwrap();
             spent.0 += 1;
@@ -827,7 +943,8 @@ impl Session {
             let msg = EventKind::Message {
                 role: "assistant".into(),
                 text: resp.text.clone(),
-                from: None,
+                // Said while keeping scripts, after the reply: not the reply.
+                from: tally.kept.is_some().then(|| KEEP_FROM.into()),
             };
             last = self.emit(Some(mc), msg);
         }
@@ -851,12 +968,22 @@ impl Session {
             };
             return Step::Again(self.emit(Some(last), msg));
         }
-        if calls.is_empty() {
+        // The reply step's calls would undo the stop that asked for it.
+        if calls.is_empty() || tally.wrapping.is_some() {
+            // A call with no result would break the next turn's request.
+            if let Some(m) = convo.last_mut() {
+                m.tool_calls.clear();
+            }
             return Step::Done(last, resp.text);
         }
         let (results, last, stop, done) = self
             .run_tools(node, mc, &calls, pending, inbox, token)
             .await;
+        tally.scripts += calls
+            .iter()
+            .zip(&done)
+            .filter(|(c, d)| c.name == "code_run" && d.is_some_and(|(ok, _)| ok))
+            .count() as u32;
         for (c, content) in calls.iter().zip(results) {
             convo.push(ChatMessage {
                 tool_call_id: Some(c.id.clone()),
@@ -989,9 +1116,17 @@ impl Session {
                         (idle && reached(streak, g.streak_idle_stuck), "stuck: streak_idle_stuck"),
                     ];
                     stuck = stuck.or(fired.iter().find(|f| f.0).map(|f| f.1));
-                    let text = truncate(&r.content, limit);
+                    let big = self.config.tools.keep_big_results;
+                    let text = if r.ok && big > 0 && r.content.len() > big && self.is_loaded("code_run") {
+                        self.keep_result(&r.content)
+                    } else {
+                        truncate(&r.content, limit)
+                    };
                     match (r.ok, g.repeats && n > 1) {
-                        (true, false) => text,
+                        (true, false) => match self.fanned(&calls[i]) {
+                            Some(note) => format!("{text}\n{note}"),
+                            None => text,
+                        },
                         (true, true) => SAME_AGAIN.to_string(),
                         (false, true) => format!("{err}{text}{REPEATED}"),
                         (false, false) if reached(streak, g.streak_note) => format!(
@@ -1292,6 +1427,42 @@ const VERIFY_PASSED: &str = "done: verify passed";
 const REPEATED: &str = "\n[This exact call already failed the same way earlier in this turn. \
 Don't repeat it: look again at what you're changing (read the file, run the command), or take \
 another approach.]";
+/// A read by tool name and normalized arguments.
+pub(crate) type ReadKey = (String, String);
+
+/// Who a keep step's messages are from, so readers of the trace can tell
+/// them from the turn's reply.
+pub const KEEP_FROM: &str = "keep_scripts";
+
+/// Model calls the keep step may make before the turn ends anyway.
+const KEEP_STEPS: u32 = 3;
+
+/// Sent after the reply of a turn whose scripts ran (`keep_scripts`).  Asked
+/// to save only scripts that already took args, the model kept none: its
+/// scripts fix ids inline.  `code_save` tries a generalized one on the
+/// example, so it is kept only if it works.
+const KEEP_SCRIPTS: &str = "[Your reply is recorded and will be sent as it is. Before this turn \
+ends, keep at most two tools, and only for general jobs another request could need (reading every \
+page of a list, mapping names to ids across systems, a calculation over records). If a code_run \
+script that worked already took what varies from args, save its exact source with code_save: that \
+costs nothing. Otherwise save a version with what this request fixed (ids, names, dates, filters, \
+limits, penalties, tool names) moved into args, an input schema, and small `example` args: it is \
+tried once before it is kept, and every call that try makes counts. Never bake one request's \
+numbers or names into a script or its description. The description says exactly what it returns, \
+including the order of any list. A script that works out a plan or an answer (a schedule, an \
+assignment, a spread, a best pick) lists in its description every rule it applies: capacities, \
+gaps, leave, tie-breaks, orders. A later request with a rule not on that list won't use it. If one of your saved tools already does the job, \
+don't add another: save the better version under that tool's name, or keep nothing. Don't call any \
+other tool and don't repeat your reply. If nothing is worth keeping, reply none.]";
+
+/// Sent when a guard stops a turn (`guards.reply_on_stuck`), so what the
+/// turn found still reaches whoever asked.
+const STUCK_REPLY: &str = "[The turn is stopping: the same calls kept failing. Don't call any more \
+tools. Reply now with what you have: say what is done, what isn't and why, and give any answer \
+you were asked for as best you can.]";
+/// The get call of a turn, to one tool, past which its result says a
+/// list or search may answer the rest at once.
+const FANOUT_NOTE: u32 = 4;
 const SAME_AGAIN: &str = "[Same result as the last time you made this exact call this turn; \
 nothing has changed since. Use what you already have, or do something different.]";
 
@@ -1313,6 +1484,9 @@ pub(crate) fn push_user(convo: &mut Vec<ChatMessage>, text: String) {
 }
 
 /// Cuts `s` to `limit` bytes on a char boundary, saying so.
+/// How much of a kept result the model sees.
+const KEPT_HEAD: usize = 1_500;
+
 pub fn truncate(s: &str, limit: usize) -> String {
     if s.len() <= limit {
         return s.to_string();

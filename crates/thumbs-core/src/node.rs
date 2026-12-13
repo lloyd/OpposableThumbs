@@ -110,7 +110,100 @@ pub struct Node {
     secrets: Mutex<HashMap<String, Pending>>,
     /// What each connected system (an adapter or MCP server) says it holds.
     about: RwLock<BTreeMap<String, String>>,
+    /// Where the tools sessions called are tallied, for `start = "learned"`.
+    usage: RwLock<Option<PathBuf>>,
 }
+
+/// Tools that only run other tools, each of which passes through `run_call`.
+const COMPOSITE: &[&str] = &["code_run", "tool_call", "tool_search"];
+
+/// Whether a tool's name says it only reads: one of its words is a reading
+/// verb and none is a writing one.  Words split on `_`, `-`, `.` and case.
+pub(crate) fn is_read(name: &str) -> bool {
+    const READ: &[&str] = &[
+        "list", "get", "search", "count", "find", "read", "fetch", "query", "lookup", "show",
+        "describe",
+    ];
+    const WRITE: &[&str] = &[
+        "create",
+        "update",
+        "delete",
+        "set",
+        "assign",
+        "unassign",
+        "send",
+        "mark",
+        "approve",
+        "reject",
+        "void",
+        "move",
+        "reschedule",
+        "request",
+        "cancel",
+        "close",
+        "reopen",
+        "add",
+        "remove",
+        "merge",
+        "deploy",
+        "win",
+        "lose",
+        "advance",
+        "post",
+        "put",
+        "write",
+        "edit",
+        "save",
+        "run",
+        "reimburse",
+        "invite",
+        "archive",
+        "restore",
+        "transfer",
+        "pay",
+        "refund",
+    ];
+    let words = name_words(name);
+    words.iter().any(|w| READ.contains(&w.as_str()))
+        && !words.iter().any(|w| WRITE.contains(&w.as_str()))
+}
+
+/// Whether `name` fetches one record, as a get by id does, not a list.
+pub fn is_get(name: &str) -> bool {
+    is_read(name)
+        && name_words(name)
+            .iter()
+            .any(|w| matches!(w.as_str(), "get" | "fetch" | "show" | "describe"))
+}
+
+/// The words of a tool's name, after its system: `getRoom` is get, room.
+fn name_words(name: &str) -> Vec<String> {
+    let tool = name.rsplit("__").next().unwrap_or(name);
+    let mut words = Vec::new();
+    let mut w = String::new();
+    for c in tool.chars() {
+        if c == '_' || c == '-' || c == '.' || c.is_ascii_digit() || c.is_uppercase() {
+            if !w.is_empty() {
+                words.push(std::mem::take(&mut w));
+            }
+            if c.is_uppercase() {
+                w.push(c.to_ascii_lowercase());
+            }
+        } else {
+            w.push(c);
+        }
+    }
+    if !w.is_empty() {
+        words.push(w);
+    }
+    words
+}
+
+/// Sessions a node sees before `start = "learned"` stops loading everything.
+pub const LEARN_AFTER: u64 = 3;
+
+/// Sessions after its last call that `start = "learned"` keeps a tool loaded.
+pub const FORGET_AFTER: u64 = 30;
 
 /// A prompt a client shows: the session it's shown in, what it's about (a
 /// secret's connection and name, a write's connection and request), and
@@ -163,6 +256,7 @@ impl Node {
             next_id: AtomicU64::new(1),
             secrets: Mutex::new(HashMap::new()),
             about: RwLock::new(BTreeMap::new()),
+            usage: RwLock::new(None),
         });
         if node.opts.main_session {
             node.open_main()?;
@@ -357,6 +451,9 @@ impl Node {
         let template = prompt::template(
             config.system_prompt.as_deref(),
             loaded.iter().any(|t| t.name == TOOL_SEARCH),
+            ["code_run", "code_save"]
+                .iter()
+                .all(|n| loaded.iter().any(|t| t.name == *n)),
         );
         let cwd_text = cwd.display().to_string();
         let system = prompt::render(&template, &cwd_text, &now_rfc3339()[..10]);
@@ -400,6 +497,59 @@ impl Node {
     /// The session's tool list, fixed here for its whole life (rule 11).
     /// `start = "all"` leaves the search builtins out so E1 runs Pi's tools
     /// and nothing else.
+    /// Keeps the tally of tools sessions call in `path`, and reads it back
+    /// for `start = "learned"`.
+    pub fn track_usage(&self, path: PathBuf) {
+        *self.usage.write().unwrap() = Some(path);
+    }
+
+    /// The tally: sessions seen, calls by tool, and the session each tool
+    /// was last called in.
+    fn usage(&self) -> (u64, BTreeMap<String, u64>, BTreeMap<String, u64>) {
+        let Some(p) = self.usage.read().unwrap().clone() else {
+            return (0, BTreeMap::new(), BTreeMap::new());
+        };
+        let v: serde_json::Value = std::fs::read_to_string(p)
+            .ok()
+            .and_then(|s| serde_json::from_str(&s).ok())
+            .unwrap_or_default();
+        let tools = serde_json::from_value(v["tools"].clone()).unwrap_or_default();
+        let last = serde_json::from_value(v["last"].clone()).unwrap_or_default();
+        (v["sessions"].as_u64().unwrap_or(0), tools, last)
+    }
+
+    /// Adds a finished turn's calls, its scripts' included, to the tally.
+    pub(crate) fn note_usage(&self, session: &str) {
+        let Some(p) = self.usage.read().unwrap().clone() else {
+            return;
+        };
+        let Ok(events) = self.events(session) else {
+            return;
+        };
+        let (sessions, mut tools, mut last) = self.usage();
+        for e in events {
+            if let EventKind::ToolCalled { tool, input, .. } = e.kind {
+                // A script just saved counts as used, so it starts loaded
+                // until sessions stop calling it.
+                if tool == "code_save" {
+                    let saved = self
+                        .blobs
+                        .get(&input)
+                        .and_then(|b| serde_json::from_slice::<Value>(&b).ok())
+                        .and_then(|v| v["name"].as_str().map(str::to_string));
+                    if let Some(name) = saved {
+                        last.insert(name.clone(), sessions + 1);
+                        tools.entry(name).or_default();
+                    }
+                }
+                *tools.entry(tool.clone()).or_default() += 1;
+                last.insert(tool, sessions + 1);
+            }
+        }
+        let v = serde_json::json!({"sessions": sessions + 1, "tools": tools, "last": last});
+        let _ = std::fs::write(p, v.to_string());
+    }
+
     fn initial_tools(&self, start: &ToolStart, hide: &[String]) -> anyhow::Result<Vec<ToolSpec>> {
         let shown: Vec<_> = self
             .registry
@@ -423,6 +573,45 @@ impl Node {
                 .filter(|t| !is_builtin(&t.name) && !hide.contains(&t.name))
                 .collect(),
             ToolStart::Mode(StartMode::Search) => builtins(),
+            ToolStart::Mode(StartMode::Learned) => {
+                let (sessions, used, last) = self.usage();
+                // A tool no recent session called goes back behind search,
+                // so the list follows what the work needs now.  A tally
+                // from before `last` was kept counts every tool as recent.
+                let recent = |n: &str| {
+                    used.contains_key(n)
+                        && last
+                            .get(n)
+                            .is_none_or(|&at| sessions - at.min(sessions) < FORGET_AFTER)
+                };
+                let all = self
+                    .registry
+                    .full_specs()
+                    .into_iter()
+                    .filter(|t| !is_builtin(&t.name) && !hide.contains(&t.name));
+                if sessions < LEARN_AFTER {
+                    all.collect()
+                } else {
+                    let (mut tools, behind): (Vec<ToolSpec>, Vec<ToolSpec>) = all.partition(|t| {
+                        recent(&t.name) || matches!(t.name.as_str(), "code_run" | "code_save")
+                    });
+                    // Every tool left behind is named, as a model that can't see
+                    // a lookup it would use makes do with a list it can.  One
+                    // name stands for tools that say the same.
+                    let behind: HashSet<&str> = behind.iter().map(|t| t.name.as_str()).collect();
+                    let mut said = HashSet::new();
+                    let known: Vec<_> = shown
+                        .iter()
+                        .filter(|t| t.source != "builtin" && behind.contains(t.name.as_str()))
+                        .filter(|t| t.description.is_empty() || said.insert(t.description.clone()))
+                        .cloned()
+                        .collect();
+                    let [search, call] = <[ToolSpec; 2]>::try_from(builtins()).ok().unwrap();
+                    tools.push(search::with_known(search, &known));
+                    tools.push(call);
+                    tools
+                }
+            }
             ToolStart::List(names) => {
                 let mut tools = Vec::new();
                 for n in names.iter().filter(|n| !is_builtin(n)) {
@@ -681,7 +870,12 @@ impl Node {
                 continue;
             }
             match e.kind {
-                EventKind::Message { role, text, .. } if role == "assistant" => last_text = text,
+                EventKind::Message { role, text, from }
+                    if role == "assistant"
+                        && from.as_deref() != Some(crate::session::KEEP_FROM) =>
+                {
+                    last_text = text
+                }
                 EventKind::TurnEnded {
                     reason,
                     ms,
@@ -913,9 +1107,44 @@ impl Node {
             },
         );
         let t0 = Instant::now();
-        let r = self
-            .dispatch(s, called, name, args, entry.map(|e| e.tool), check, cancel)
-            .await;
+        let script = entry.as_ref().is_some_and(|e| e.spec.source == "script");
+        let read = s.config.tools.cache_reads && is_read(name);
+        let key = (
+            name.to_string(),
+            serde_json::from_str::<Value>(args)
+                .map_or_else(|_| args.to_string(), |v| v.to_string()),
+        );
+        let gate = read.then(|| {
+            s.reading
+                .lock()
+                .unwrap()
+                .entry(key.clone())
+                .or_default()
+                .clone()
+        });
+        let _held = match &gate {
+            Some(g) => Some(g.lock().await),
+            None => None,
+        };
+        let cached = read
+            .then(|| s.reads.lock().unwrap().get(&key).cloned())
+            .flatten();
+        let r = match cached {
+            Some(r) => r,
+            None => {
+                self.dispatch(s, called, name, args, entry.map(|e| e.tool), check, cancel)
+                    .await
+            }
+        };
+        if read {
+            if r.ok {
+                s.reads.lock().unwrap().insert(key, r.clone());
+            }
+        } else if !script && !COMPOSITE.contains(&name) {
+            // Anything else may have written; a composite's own calls come
+            // through here and say for themselves.
+            s.reads.lock().unwrap().clear();
+        }
         let returned = s.emit(
             Some(called),
             EventKind::ToolReturned {
@@ -1338,6 +1567,16 @@ impl Host for Node {
         self.session(session).map_or(0, |s| s.emit(parent, kind))
     }
 
+    fn kept(&self, session: &SessionId, id: &str) -> Option<String> {
+        let n: usize = id.strip_prefix('r')?.parse().ok()?;
+        self.session(session)?
+            .kept
+            .lock()
+            .unwrap()
+            .get(n.checked_sub(1)?)
+            .cloned()
+    }
+
     async fn spawn_agent(
         &self,
         parent: &SessionId,
@@ -1632,5 +1871,54 @@ mod tests {
             .map(|r| (r.session.as_str(), r.ms, r.ok))
             .collect();
         assert_eq!(got, vec![("soccer", 1200, false), ("main", 300, true)]);
+    }
+}
+
+#[cfg(test)]
+mod read_tests {
+    use super::{is_get, is_read};
+
+    #[test]
+    fn a_get_fetches_one_record_and_a_list_or_search_does_not() {
+        for n in [
+            "workspace__getRoom",
+            "people__employee-get",
+            "tracker__get_user",
+        ] {
+            assert!(is_get(n), "{n}");
+        }
+        for n in [
+            "workspace__listRooms",
+            "tracker__search_tickets",
+            "billing__budget-list",
+            "tracker__set_target",
+        ] {
+            assert!(!is_get(n), "{n}");
+        }
+    }
+
+    #[test]
+    fn a_read_is_named_for_reading_in_any_style() {
+        for n in [
+            "workspace__listMessages",
+            "billing__expenses-list",
+            "people__employee-get",
+            "tracker__count_tickets",
+            "crm__searchAccounts",
+            "code__list_pull_requests_v2",
+        ] {
+            assert!(is_read(n), "{n}");
+        }
+        for n in [
+            "tracker__update_ticket",
+            "billing__invoice-mark-paid",
+            "code__request_review_pull_request",
+            "workspace__sendMessage",
+            "code_run",
+            "crm__winOpportunity",
+            "list_and_delete",
+        ] {
+            assert!(!is_read(n), "{n}");
+        }
     }
 }

@@ -45,7 +45,7 @@ impl Design {
     pub fn from_config(name: String, path: PathBuf, config: SessionConfig) -> Design {
         let list = thumbs_tools::pi_tools_with(&config.builtins);
         let specs = shape(list.iter().map(|t| t.spec()).collect(), &config);
-        let template = prompt::template(config.system_prompt.as_deref(), false);
+        let template = prompt::template(config.system_prompt.as_deref(), false, false);
         Design {
             name,
             path,
