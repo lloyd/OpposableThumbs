@@ -4860,6 +4860,7 @@ dependencies = [
  "serde_json",
  "sha2",
  "thumbs-proto",
+ "thumbs-search",
  "tokio",
  "tokio-util",
 ]
@@ -4952,6 +4953,17 @@ dependencies = [
  "thumbs-proto",
  "tokio",
  "tokio-util",
+]
+
+[[package]]
+name = "thumbs-search"
+version = "0.1.0"
+dependencies = [
+ "async-trait",
+ "serde",
+ "serde_json",
+ "thumbs-proto",
+ "tokio",
 ]
 
 [[package]]
