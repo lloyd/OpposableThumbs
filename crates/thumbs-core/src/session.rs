@@ -1123,10 +1123,13 @@ impl Session {
                         truncate(&r.content, limit)
                     };
                     match (r.ok, g.repeats && n > 1) {
-                        (true, false) => match self.fanned(&calls[i]) {
-                            Some(note) => format!("{text}\n{note}"),
-                            None => text,
-                        },
+                        (true, false) => {
+                            let mut text = text;
+                            for note in [utc_times(&r.content), self.fanned(&calls[i])].into_iter().flatten() {
+                                text = format!("{text}\n{note}");
+                            }
+                            text
+                        }
                         (true, true) => SAME_AGAIN.to_string(),
                         (false, true) => format!("{err}{text}{REPEATED}"),
                         (false, false) if reached(streak, g.streak_note) => format!(
@@ -1463,6 +1466,87 @@ you were asked for as best you can.]";
 /// The get call of a turn, to one tool, past which its result says a
 /// list or search may answer the rest at once.
 const FANOUT_NOTE: u32 = 4;
+/// The most times a result's UTC note reads out.
+const UTC_MOST: usize = 12;
+
+/// A note reading out, in UTC, the Unix times in a JSON result: fields
+/// named for a time (`startsAt`, `created_at`, `due`, …) holding seconds or
+/// milliseconds since 1970. Turning one into a date in its head, a model
+/// can be days off; the note costs a few tokens and nothing when there is
+/// none.
+pub(crate) fn utc_times(content: &str) -> Option<String> {
+    fn timey(key: &str) -> bool {
+        let k = key.to_ascii_lowercase();
+        [
+            "at",
+            "time",
+            "timestamp",
+            "date",
+            "start",
+            "starts",
+            "end",
+            "ends",
+            "due",
+            "until",
+            "since",
+            "from",
+            "to",
+        ]
+        .iter()
+        .any(|w| k == *w || k.ends_with(&format!("_{w}")))
+            || ["At", "Time", "Date", "Start", "End", "Until", "Since"]
+                .iter()
+                .any(|w| key.ends_with(w))
+    }
+    fn walk(v: &serde_json::Value, key: Option<&str>, out: &mut Vec<(i64, String)>) {
+        match v {
+            serde_json::Value::Object(m) => m.iter().for_each(|(k, v)| walk(v, Some(k), out)),
+            serde_json::Value::Array(a) => a.iter().for_each(|v| walk(v, key, out)),
+            serde_json::Value::Number(n) if key.is_some_and(timey) => {
+                let Some(n) = n.as_i64() else { return };
+                // 2001 to 2100, in seconds or in milliseconds.
+                let secs = match n {
+                    1_000_000_000..=4_102_444_800 => n,
+                    1_000_000_000_000..=4_102_444_800_000 if n % 1000 == 0 => n / 1000,
+                    _ => return,
+                };
+                if out.len() < UTC_MOST && !out.iter().any(|(m, _)| *m == n) {
+                    out.push((n, iso_utc(secs)));
+                }
+            }
+            _ => {}
+        }
+    }
+    let v: serde_json::Value = serde_json::from_str(content.trim()).ok()?;
+    let mut out = Vec::new();
+    walk(&v, None, &mut out);
+    (!out.is_empty()).then(|| {
+        let list: Vec<String> = out.iter().map(|(n, s)| format!("{n} = {s}")).collect();
+        format!("[Those Unix times in UTC: {}.]", list.join(", "))
+    })
+}
+
+/// Seconds since 1970 as `YYYY-MM-DDTHH:MM:SSZ`.
+fn iso_utc(secs: i64) -> String {
+    let (days, rem) = (secs.div_euclid(86_400), secs.rem_euclid(86_400));
+    // Howard Hinnant's days-to-civil.
+    let z = days + 719_468;
+    let era = z.div_euclid(146_097);
+    let doe = z - era * 146_097;
+    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = doy - (153 * mp + 2) / 5 + 1;
+    let m = if mp < 10 { mp + 3 } else { mp - 9 };
+    let y = yoe + era * 400 + i64::from(m <= 2);
+    format!(
+        "{y:04}-{m:02}-{d:02}T{:02}:{:02}:{:02}Z",
+        rem / 3600,
+        rem % 3600 / 60,
+        rem % 60
+    )
+}
+
 const SAME_AGAIN: &str = "[Same result as the last time you made this exact call this turn; \
 nothing has changed since. Use what you already have, or do something different.]";
 
@@ -1535,6 +1619,33 @@ fn read_goal(reply: &str, first: bool) -> Option<(bool, String)> {
         return None;
     }
     Some((first || verdict.starts_with("new"), title))
+}
+
+#[cfg(test)]
+mod utc_tests {
+    use super::utc_times;
+
+    #[test]
+    fn a_result_with_unix_times_reads_them_out_in_utc() {
+        let r = r#"{"data": [{"id": 54, "startsAt": 1773851400, "durationMinutes": 15},
+                   {"id": 55, "created_at": 1773851400000, "count": 1773851400}]}"#;
+        assert_eq!(
+            utc_times(r).as_deref(),
+            Some(
+                "[Those Unix times in UTC: 1773851400 = 2026-03-18T16:30:00Z, 1773851400000 = 2026-03-18T16:30:00Z.]"
+            )
+        );
+        assert_eq!(utc_times(r#"{"count": 1773851400, "id": 3}"#), None);
+        assert_eq!(utc_times("not json"), None);
+        assert!(
+            utc_times(r#"{"due": 951782400}"#).is_none(),
+            "before 2001 is likely not a time"
+        );
+        assert_eq!(
+            utc_times(r#"{"due": 1709251200}"#).as_deref(),
+            Some("[Those Unix times in UTC: 1709251200 = 2024-03-01T00:00:00Z.]")
+        );
+    }
 }
 
 #[cfg(test)]
