@@ -471,6 +471,37 @@ pub fn tool_search_spec(systems: &[String], about: &BTreeMap<String, String>) ->
     }
 }
 
+/// Adds to tool_search's description the tools this session starts without,
+/// by name under their system: a model that can't see a lookup it would use
+/// makes do by paging through a list instead.
+pub fn with_known(mut spec: ToolSpec, known: &[Arc<ToolSpec>]) -> ToolSpec {
+    if known.is_empty() {
+        return spec;
+    }
+    let mut by: std::collections::BTreeMap<&str, Vec<&str>> = Default::default();
+    for t in known {
+        let sys = system(t).unwrap_or("");
+        let name = match sys {
+            "" => t.name.as_str(),
+            s => t
+                .name
+                .strip_prefix(s)
+                .map_or(t.name.as_str(), |n| n.trim_start_matches('_')),
+        };
+        by.entry(sys).or_default().push(name);
+    }
+    spec.description += " Other tools connected, not in your list (search by name to get one):";
+    for (sys, mut names) in by {
+        names.sort();
+        names.dedup();
+        spec.description += &match sys {
+            "" => format!("\n- {}", names.join(", ")),
+            s => format!("\n- {s}: {}", names.join(", ")),
+        };
+    }
+    spec
+}
+
 pub fn tool_call_spec() -> ToolSpec {
     ToolSpec {
         name: TOOL_CALL.into(),
@@ -851,5 +882,36 @@ mod tests {
         assert_eq!(s.matches("\ninput schema: ").count(), 1);
         assert!(s.contains("## b\ndoes b") && s.contains("search for another's exact name"));
         assert!(!render(&found, None, 3).contains("exact name"));
+    }
+
+    /// Tools a learned start leaves behind search are still named in
+    /// tool_search, under their system, so a lookup isn't made from a list.
+    #[test]
+    fn tool_search_names_the_tools_left_behind() {
+        let t = |name: &str, src: &str| {
+            Arc::new(ToolSpec {
+                name: name.into(),
+                description: String::new(),
+                input_schema: json!({"type": "object"}),
+                version: 1,
+                source: src.into(),
+                domains: vec![],
+                chest: None,
+                keywords: String::new(),
+            })
+        };
+        let base = tool_search_spec(&[], &BTreeMap::new());
+        assert_eq!(with_known(base.clone(), &[]).description, base.description);
+        let d = with_known(
+            base,
+            &[
+                t("tracker__search_tickets", "mcp:tracker"),
+                t("tracker__get_user", "mcp:tracker"),
+                t("my_script", "script"),
+            ],
+        )
+        .description;
+        assert!(d.contains("\n- tracker: get_user, search_tickets"), "{d}");
+        assert!(d.contains("\n- my_script"), "{d}");
     }
 }
