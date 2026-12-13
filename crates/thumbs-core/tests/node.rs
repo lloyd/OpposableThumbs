@@ -1163,7 +1163,7 @@ async fn a_repeated_failing_call_is_called_out_then_ends_the_turn() {
 
 /// The guards as they were before `stuck_after_fail` and `streak_idle_stuck`.
 fn old_guards() -> Value {
-    json!({"guards": {"stuck_after_fail": 0, "streak_idle_stuck": 0}})
+    json!({"guards": {"stuck_after_fail": 0, "streak_idle_stuck": 0, "reply_on_stuck": false}})
 }
 
 /// Fails with a different message every time, like tests rerun after a fix.
@@ -1352,13 +1352,14 @@ async fn a_resumed_session_keeps_its_error_prefix_setting() {
 }
 
 #[tokio::test]
-async fn a_failed_call_repeated_once_ends_the_turn() {
+async fn a_failed_call_repeated_after_its_warning_ends_the_turn_with_a_reply() {
     let model = FakeModel::new(
         "fake",
         vec![
             Reply::Calls(vec![("fail", r#"{"a":1}"#.into())]),
             Reply::Calls(vec![("fail", r#"{ "a": 1 }"#.into())]),
-            Reply::Text("unreached"),
+            Reply::Calls(vec![("fail", r#"{"a":1}"#.into())]),
+            Reply::Calls(vec![("fail", r#"{"a":1}"#.into())]),
         ],
     );
     let (node, _) = node_with("repeat2", vec![model.clone()], vec![]);
@@ -1367,7 +1368,51 @@ async fn a_failed_call_repeated_once_ends_the_turn() {
     let turn = node.run_turn(&s, "go").await.unwrap();
     assert_eq!(
         (turn.reason.as_str(), turn.steps),
-        ("stuck: stuck_after_fail", 2)
+        ("stuck: stuck_after", 3)
+    );
+    let reqs = model.requests();
+    assert!(tool_messages(&reqs[2])[1].contains("already failed"));
+    assert_eq!(reqs.len(), 4, "one reply step after the stop");
+    let asked = &reqs[3].messages.last().unwrap().content;
+    assert!(asked.contains("Reply now"), "{asked}");
+    assert_eq!(
+        tool_messages(&reqs[3]).len(),
+        3,
+        "the reply step's calls never ran"
+    );
+}
+
+#[tokio::test]
+async fn a_stuck_turn_replies_with_what_it_has() {
+    let model = FakeModel::new(
+        "fake",
+        vec![
+            Reply::Calls(vec![("fail", r#"{"a":1}"#.into())]),
+            Reply::Calls(vec![("fail", r#"{"a":1}"#.into())]),
+            Reply::Calls(vec![("fail", r#"{"a":1}"#.into())]),
+            Reply::Text("half done: the tool is down"),
+        ],
+    );
+    let (node, _) = node_with("wrap", vec![model.clone()], vec![]);
+    node.register(Arc::new(Fail));
+    let s = node.open_session(None, None, None).unwrap();
+    let turn = node.run_turn(&s, "go").await.unwrap();
+    assert_eq!(turn.reason, "stuck: stuck_after");
+    assert_eq!(turn.text, "half done: the tool is down");
+    let off = json!({"guards": {"reply_on_stuck": false}});
+    let model = FakeModel::new(
+        "fake",
+        (0..3)
+            .map(|_| Reply::Calls(vec![("fail", "{}".into())]))
+            .collect(),
+    );
+    let (node, _) = node_with("nowrap", vec![model.clone()], vec![]);
+    node.register(Arc::new(Fail));
+    let s = node.open_session(None, None, Some(off)).unwrap();
+    let turn = node.run_turn(&s, "go").await.unwrap();
+    assert_eq!(
+        (turn.reason.as_str(), model.requests().len()),
+        ("stuck: stuck_after", 3)
     );
 }
 
@@ -2649,4 +2694,191 @@ async fn a_write_is_asked_of_every_client_and_the_first_answer_decides() {
     assert!(ask != asked && !allowed);
     let trace = std::fs::read_to_string(trace_dir.join("rsvp.jsonl")).unwrap();
     assert!(trace.contains("confirm.asked") && trace.contains("confirm.settled"));
+}
+
+#[tokio::test]
+async fn a_turn_whose_scripts_ran_gets_a_step_to_keep_them_and_keeps_its_reply() {
+    let model = FakeModel::new(
+        "fake",
+        vec![
+            Reply::Calls(vec![("code_run", r#"{"source":"return 1"}"#.into())]),
+            Reply::Text("the answer"),
+            Reply::Calls(vec![("code_save", r#"{"name":"one"}"#.into())]),
+            Reply::Text("saved one"),
+        ],
+    );
+    let (node, _) = node_with("keep", vec![model.clone()], vec![]);
+    node.register(echo("code_run", "runs a script"));
+    node.register(echo("code_save", "saves a script"));
+    let s = node.open_session(None, None, None).unwrap();
+    let turn = node.run_turn(&s, "go").await.unwrap();
+    assert_eq!(
+        (turn.reason.as_str(), turn.text.as_str()),
+        ("done", "the answer")
+    );
+    assert_eq!(turn.steps, 2, "the keep step isn't part of the work");
+    let reqs = model.requests();
+    assert_eq!(reqs.len(), 4);
+    assert!(
+        reqs[2]
+            .messages
+            .last()
+            .unwrap()
+            .content
+            .contains("Your reply is recorded")
+    );
+    let off = json!({"keep_scripts": false});
+    let model = FakeModel::new(
+        "fake",
+        vec![
+            Reply::Calls(vec![("code_run", r#"{"source":"return 1"}"#.into())]),
+            Reply::Text("the answer"),
+        ],
+    );
+    let (node, _) = node_with("nokeep", vec![model.clone()], vec![]);
+    node.register(echo("code_run", "runs a script"));
+    node.register(echo("code_save", "saves a script"));
+    let s = node.open_session(None, None, Some(off)).unwrap();
+    assert_eq!(node.run_turn(&s, "go").await.unwrap().text, "the answer");
+    assert_eq!(model.requests().len(), 2);
+}
+
+#[tokio::test]
+async fn a_learned_start_loads_what_earlier_sessions_called_once_it_has_seen_enough() {
+    let replies = (0..3)
+        .flat_map(|_| [Reply::Calls(vec![("used", "{}".into())]), Reply::Text("ok")])
+        .chain([Reply::Text("ok")])
+        .collect();
+    let model = FakeModel::new("fake", replies);
+    let (node, dir) = node_with("learned", vec![model.clone()], vec![]);
+    node.register(echo("used", "a tool sessions call"));
+    node.register(echo("idle", "a tool nothing calls"));
+    node.track_usage(dir.join("usage.json"));
+    let learned = json!({"tools": {"start": "learned"}});
+    let names = |i: usize| -> Vec<String> {
+        model.requests()[i]
+            .tools
+            .iter()
+            .map(|t| t.name.clone())
+            .collect()
+    };
+    for turn in 0..3 {
+        let s = node
+            .open_session(None, None, Some(learned.clone()))
+            .unwrap();
+        node.run_turn(&s, "go").await.unwrap();
+        assert!(
+            names(turn * 2).contains(&"idle".to_string()),
+            "cold: everything"
+        );
+    }
+    let s = node.open_session(None, None, Some(learned)).unwrap();
+    node.run_turn(&s, "go").await.unwrap();
+    let last = names(6);
+    assert!(last.contains(&"used".to_string()), "{last:?}");
+    assert!(!last.contains(&"idle".to_string()), "{last:?}");
+    assert!(last.contains(&"tool_search".to_string()), "{last:?}");
+}
+
+/// Counts its calls, so a test can see which reached it.
+struct Counted(&'static str, Arc<std::sync::atomic::AtomicU32>);
+
+#[async_trait]
+impl Tool for Counted {
+    fn spec(&self) -> ToolSpec {
+        spec(self.0, "counts its calls")
+    }
+    async fn call(&self, _cx: ToolCx, _input: Value) -> ToolResult {
+        let n = self.1.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        ToolResult::ok(format!("call {n}"))
+    }
+}
+
+#[tokio::test]
+async fn a_repeated_read_is_answered_from_the_turn_until_something_may_have_written() {
+    let model = FakeModel::new(
+        "fake",
+        vec![
+            Reply::Calls(vec![("crm__listDeals", r#"{"a":1}"#.into())]),
+            Reply::Calls(vec![("crm__listDeals", r#"{ "a": 1 }"#.into())]),
+            Reply::Calls(vec![("crm__updateDeal", "{}".into())]),
+            Reply::Calls(vec![("crm__listDeals", r#"{"a":1}"#.into())]),
+            Reply::Text("done"),
+            Reply::Calls(vec![("crm__listDeals", r#"{"a":1}"#.into())]),
+            Reply::Text("done again"),
+        ],
+    );
+    let (node, _) = node_with("reads", vec![model.clone()], vec![]);
+    let reads: Arc<std::sync::atomic::AtomicU32> = Arc::default();
+    let writes: Arc<std::sync::atomic::AtomicU32> = Arc::default();
+    node.register(Arc::new(Counted("crm__listDeals", reads.clone())));
+    node.register(Arc::new(Counted("crm__updateDeal", writes.clone())));
+    let s = node.open_session(None, None, None).unwrap();
+    node.run_turn(&s, "go").await.unwrap();
+    let n = |c: &Arc<std::sync::atomic::AtomicU32>| c.load(std::sync::atomic::Ordering::SeqCst);
+    assert_eq!(
+        (n(&reads), n(&writes)),
+        (2, 1),
+        "the repeat came from the turn, the read after the write didn't"
+    );
+    node.run_turn(&s, "again").await.unwrap();
+    assert_eq!(n(&reads), 3, "a new turn reads again");
+}
+
+#[tokio::test]
+async fn the_same_read_made_twice_at_once_reaches_the_tool_once() {
+    let model = FakeModel::new(
+        "fake",
+        vec![
+            Reply::Calls(vec![
+                ("crm__listDeals", "{}".into()),
+                ("crm__listDeals", "{}".into()),
+            ]),
+            Reply::Text("done"),
+        ],
+    );
+    let (node, _) = node_with("reads-at-once", vec![model], vec![]);
+    let reads: Arc<std::sync::atomic::AtomicU32> = Arc::default();
+    node.register(Arc::new(Counted("crm__listDeals", reads.clone())));
+    let s = node.open_session(None, None, None).unwrap();
+    node.run_turn(&s, "go").await.unwrap();
+    assert_eq!(reads.load(std::sync::atomic::Ordering::SeqCst), 1);
+}
+
+/// Returns a result far over `tools.keep_big_results`.
+struct Big;
+
+#[async_trait]
+impl Tool for Big {
+    fn spec(&self) -> ToolSpec {
+        spec("crm__listDeals", "every deal")
+    }
+    async fn call(&self, _cx: ToolCx, _input: Value) -> ToolResult {
+        ToolResult::ok(format!("[{}0]", "1,".repeat(10_000)))
+    }
+}
+
+#[tokio::test]
+async fn a_big_result_goes_to_the_model_as_its_start_and_scripts_read_it_whole() {
+    let model = FakeModel::new(
+        "fake",
+        vec![
+            Reply::Calls(vec![("crm__listDeals", "{}".into())]),
+            Reply::Text("done"),
+        ],
+    );
+    let (node, _) = node_with("big", vec![model.clone()], vec![]);
+    node.register(Arc::new(Big));
+    node.register(echo("code_run", "runs scripts"));
+    let s = node.open_session(None, None, None).unwrap();
+    node.run_turn(&s, "go").await.unwrap();
+    let sent = serde_json::to_string(&model.requests()[1].messages).unwrap();
+    assert!(sent.contains("results.r1"), "names the kept result");
+    assert!(
+        sent.len() < 10_000,
+        "only the start went to the model: {}",
+        sent.len()
+    );
+    let host: &dyn thumbs_core::Host = &*node;
+    assert_eq!(host.kept(&s, "r1").unwrap().len(), 20_003, "kept whole");
 }
