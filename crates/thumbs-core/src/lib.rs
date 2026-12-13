@@ -1,6 +1,6 @@
 //! The engine: a node that owns sessions, each with an inbox and a loop, a
-//! live tool registry, tool search and the trace writer.  It defines the
-//! `Tool`, `Host`, `Model` and `Searcher` traits and implements none of the
+//! live tool registry and the trace writer, with tool search from
+//! `thumbs-search`.  It defines the `Tool`, `Host` and `Model` traits and implements none of the
 //! sources.
 
 pub mod config;
@@ -9,7 +9,7 @@ pub mod node;
 pub mod prompt;
 pub mod registry;
 mod resume;
-pub mod search;
+pub use thumbs_search as search;
 mod session;
 pub mod sources;
 pub mod tool;
