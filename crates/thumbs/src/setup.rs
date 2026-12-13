@@ -72,6 +72,7 @@ pub async fn node(s: &Settings, cwd: PathBuf, main: bool) -> anyhow::Result<Arc<
     for (name, text) in &about {
         node.describe_system(name, text);
     }
+    node.track_usage(s.home.join(".thumbs/usage.json"));
     let asked = accounts.clone();
     node.set_account_hook(Arc::new(move |ask, client| asked.ask(ask, client)));
     let traces = s.trace_dir.clone();

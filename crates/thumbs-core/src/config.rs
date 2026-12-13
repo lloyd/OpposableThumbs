@@ -36,6 +36,10 @@ pub struct SessionConfig {
     /// call after a whole-file write is nearly always a closing reply no one
     /// reads) and nothing interactive, so it is off unless a profile says.
     pub end_after_write: bool,
+    /// Whether a turn that ran a `code_run` script without an error gets one
+    /// more step, after its reply, to save the scripts worth keeping.  A
+    /// small model asked to save as it goes answers and forgets.
+    pub keep_scripts: bool,
     pub verify: Verify,
     pub max_steps: u32,
     /// What the session may spend over its whole life; a subagent's cap.
@@ -65,6 +69,7 @@ impl Default for SessionConfig {
             on_length: OnLength::Nudge,
             builtins: Builtins::default(),
             end_after_write: false,
+            keep_scripts: true,
             verify: Verify::default(),
             max_steps: 50,
             budget: Budget::default(),
@@ -186,7 +191,8 @@ pub struct Guards {
     pub stuck_after: u32,
     /// The same, for a call that failed the same way each time with no file
     /// changed between.  Benches show no recovery once a failed call is
-    /// repeated word for word.
+    /// repeated word for word, but the warning lands on the second, so the
+    /// stop waits for the third: at two the model never read it.
     pub stuck_after_fail: u32,
     /// Failures in a row of one tool before the turn ends "stuck".
     pub streak_stuck: u32,
@@ -202,6 +208,10 @@ pub struct Guards {
     /// turn "stuck".  A retry turn that opens with failed edits rarely
     /// recovers, and the first turn sometimes does, so it is left alone.
     pub retry_fail_stop: u32,
+    /// Whether a turn a guard stopped gets one more model call to reply with
+    /// what it has.  Its tool calls aren't run.  A stuck turn that ends
+    /// silent throws away everything it found.
+    pub reply_on_stuck: bool,
 }
 
 impl Default for Guards {
@@ -210,11 +220,12 @@ impl Default for Guards {
             repeats: true,
             streak_note: 3,
             stuck_after: 3,
-            stuck_after_fail: 2,
+            stuck_after_fail: 3,
             streak_stuck: 6,
             streak_idle_stuck: 4,
             exit_code_streak: false,
             retry_fail_stop: 0,
+            reply_on_stuck: true,
         }
     }
 }
@@ -391,6 +402,16 @@ pub struct ToolsConfig {
     /// exact name brings its schema.  Schemas are most of what a search
     /// costs, so fewer is cheaper.
     pub schemas: usize,
+    /// Within a turn, a read already made with the same arguments is
+    /// answered from that result until any call that may write.  A read is
+    /// a tool whose name says list, get, search, count and the like.
+    /// Scripts that each read the same pages made a fifth of a bench's calls.
+    pub cache_reads: bool,
+    /// A result over this many bytes goes to the model as its start and an
+    /// id, and code_run scripts read the whole of it as `results.<id>`, when
+    /// code_run is loaded.  0 sends every result whole.  A list read whole
+    /// into the conversation is paid for again on every later step.
+    pub keep_big_results: usize,
 }
 
 impl Default for ToolsConfig {
@@ -403,6 +424,8 @@ impl Default for ToolsConfig {
             searcher: "lexical".into(),
             chests: None,
             schemas: usize::MAX,
+            cache_reads: true,
+            keep_big_results: 6_000,
         }
     }
 }
@@ -422,6 +445,11 @@ pub enum StartMode {
     All,
     /// Only `tool_search` and `tool_call`.
     Search,
+    /// The tools earlier sessions on this node called, the saved scripts and
+    /// code mode, plus `tool_search` and `tool_call` for the rest.  All of
+    /// them until the node has seen `LEARN_AFTER` sessions.  A big tool
+    /// surface is mostly tools no task touches, sent on every call.
+    Learned,
 }
 
 #[derive(Serialize, Deserialize, Clone, Copy, Debug, PartialEq, Eq)]
@@ -527,7 +555,7 @@ mod tests {
         );
         assert_eq!(
             (d.guards.stuck_after_fail, d.guards.streak_idle_stuck),
-            (2, 4)
+            (3, 4)
         );
         assert!(!d.guards.exit_code_streak);
         let b = &d.builtins;
@@ -575,7 +603,7 @@ mod tests {
         assert!(on.end_after_write && on.verify.restore_best);
         assert_eq!(on.guards.retry_fail_stop, 2);
         assert_eq!(
-            on.guards.stuck_after_fail, 2,
+            on.guards.stuck_after_fail, 3,
             "the other guards keep their defaults"
         );
         assert_eq!(on.verify.command.as_deref(), Some("pytest -q"));

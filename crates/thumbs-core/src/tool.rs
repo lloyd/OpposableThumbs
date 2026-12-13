@@ -119,6 +119,11 @@ pub trait Host: Send + Sync {
     async fn invoke(&self, parent: &ToolCx, name: &str, input: Value) -> ToolResult;
     /// Emits an event into a session, returning its sequence number.
     fn emit(&self, session: &SessionId, parent: Option<Seq>, kind: EventKind) -> Seq;
+    /// A tool result kept whole when only its start went to the model
+    /// (`tools.keep_big_results`), by its id (`r1`, `r2`, ...).
+    fn kept(&self, _session: &SessionId, _id: &str) -> Option<String> {
+        None
+    }
     /// Starts a subagent session under `parent` and gives it `task` (rule 13).
     async fn spawn_agent(
         &self,

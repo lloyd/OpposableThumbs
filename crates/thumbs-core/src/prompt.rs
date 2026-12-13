@@ -15,7 +15,9 @@ Guidelines:
 - Read a file before you change it.
 - Change files only with your tools. Code you show in a reply is not saved anywhere.
 - When you're done, say what you changed in one or two sentences. Don't paste code into the \
-reply.";
+reply.
+- When the user asks for the reply to end in a set form, end it with exactly that form, bare: \
+not in a code block, with nothing after it.";
 
 /// What a node behind the app runs with when the config names no prompt: an
 /// assistant for someone's sites and accounts, that keeps the tools it
@@ -55,7 +57,32 @@ Current date: {date}";
 /// told about a tool it can't call.
 pub const SEARCH_HINT: &str = "
 - When you need a tool you don't have, call tool_search with what you're looking for, the goal \
-behind it and any domains, then call what it finds with tool_call.";
+behind it and any domains, then call what it finds with tool_call. The tools you have are only some of those connected: \
+when none of them holds the kind of record the request is about, search before making do with \
+one that roughly fits. Likewise, to find one record by its name, title or id, search for a tool that \
+looks it up before paging through a list of them.";
+
+/// Added when the session has `code_run` and `code_save`.  On a big, messy
+/// tool surface the model paged through lists a call at a time, worked out
+/// exact answers in its head, and never kept a script, so every session
+/// started from nothing.
+pub const CODE_HINT: &str = "
+- For work over many records (reading every page of a list, joining records across tools, \
+counting, exact arithmetic, trying every combination), write one Lua script with code_run instead \
+of calling tools one at a time or working it out in your head. Return only what the answer needs.
+- Write scripts that read what varies (ids, names, dates, filters) from `args`, and pass the \
+values in code_run's args, so a script that worked can be kept as it is.
+- Every tool call a script makes counts like any other call: use the filters a tool offers rather \
+than reading everything, and stop paging once you have what you need.
+- Check your tools for a saved script that already does the job before writing one, and call it \
+rather than redoing its work. A script that reads every page of a list is for jobs over many \
+records: for one record or a count, a search, get or count call is cheaper. A saved script does only what its description says: when the \
+request has a rule the description doesn't name (a capacity, a tie-break, an order, a gap), don't use \
+it for the answer: write a script for this request instead, and save it under that name if it \
+does the job better.
+- When a script that just worked does a general job another request could need, such as reading \
+every page of a list or mapping names to ids across systems, save it with code_save: name and \
+describe the general job, not this request, and take what varies as args.";
 
 pub const CONTEXT: &str = "
 
@@ -65,12 +92,15 @@ Current date: {date}";
 /// The template a session runs with, before `{cwd}` and `{date}`.
 /// `system_prompt = "assistant"` names [`ASSISTANT_PROMPT`], so a client
 /// can ask for it per session without carrying its text.
-pub fn template(custom: Option<&str>, has_search: bool) -> String {
+pub fn template(custom: Option<&str>, has_search: bool, has_code: bool) -> String {
     match custom {
         Some("assistant") => ASSISTANT_PROMPT.to_string(),
         Some(c) => c.to_string(),
-        None if has_search => format!("{SYSTEM_PROMPT}{SEARCH_HINT}{CONTEXT}"),
-        None => format!("{SYSTEM_PROMPT}{CONTEXT}"),
+        None => {
+            let search = if has_search { SEARCH_HINT } else { "" };
+            let code = if has_code { CODE_HINT } else { "" };
+            format!("{SYSTEM_PROMPT}{search}{code}{CONTEXT}")
+        }
     }
 }
 
