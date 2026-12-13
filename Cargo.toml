@@ -4,6 +4,7 @@ members = [
   "crates/thumbs-proto",
   "crates/thumbs-client",
   "crates/thumbs-core",
+  "crates/thumbs-search",
   "crates/thumbs-model",
   "crates/thumbs-tools",
   "crates/thumbs-mcp",
@@ -27,6 +28,7 @@ thumbs-proto = { path = "crates/thumbs-proto" }
 thumbs-client = { path = "crates/thumbs-client" }
 thumbs-tui = { path = "crates/thumbs-tui" }
 thumbs-core = { path = "crates/thumbs-core" }
+thumbs-search = { path = "crates/thumbs-search" }
 thumbs-model = { path = "crates/thumbs-model" }
 thumbs-tools = { path = "crates/thumbs-tools" }
 thumbs-mcp = { path = "crates/thumbs-mcp" }

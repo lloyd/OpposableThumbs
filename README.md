@@ -111,7 +111,8 @@ The first version is on master: a node with sessions, inboxes and a live registr
 |---|---|
 | `thumbs-proto` | The wire types.  serde and nothing else |
 | `thumbs-client` | How a client finds, starts and reaches the node: the socket, the lock and `node.json` in `~/.thumbs` |
-| `thumbs-core` | The node: sessions, the loop, inboxes, the registry, `tool_search` and `tool_call`, the trace writer, config.  It defines the `Tool`, `Host`, `Model` and `Searcher` traits |
+| `thumbs-core` | The node: sessions, the loop, inboxes, the registry, the trace writer, config.  It defines the `Tool`, `Host` and `Model` traits |
+| `thumbs-search` | Tool search (rule 10): the `tool_search` and `tool_call` specs, the `Searcher` trait and the `all` and `lexical` searchers |
 | `thumbs-model` | Streaming clients for OpenAI-compatible servers, OpenAI's Responses API and the Anthropic Messages API |
 | `thumbs-tools` | read, write, edit, bash, grep, find, ls (Pi's set, in pure Rust), the edit designs (`edit_lines`, `edit_anchor`, `apply_patch`), the agent tools and `tool_put` |
 | `thumbs-mcp` | MCP servers as tools, over stdio or streamable HTTP |
