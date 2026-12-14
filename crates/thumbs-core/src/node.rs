@@ -19,7 +19,7 @@ use thumbs_proto::{
 use tokio::sync::mpsc::{self, UnboundedReceiver, UnboundedSender};
 use tokio_util::sync::CancellationToken;
 
-use crate::config::{Loading, ModelConfig, Scope, SessionConfig, StartMode, ToolStart, ToolWords};
+use crate::config::{Loading, ModelConfig, SessionConfig, StartMode, ToolStart, ToolWords};
 use crate::model::{ChatMessage, Model};
 use crate::prompt;
 use crate::registry::Registry;
@@ -197,6 +197,38 @@ fn name_words(name: &str) -> Vec<String> {
         words.push(w);
     }
     words
+}
+
+/// Makes a value its schema calls a number or a boolean one, when the model
+/// sent it as a string that says so: `"1773831600"` for an integer.  Models
+/// quote numbers often enough, and a strict tool refuses them, so the model
+/// retries the same call, sure it sent a number.
+pub(crate) fn fit_types(schema: &Value, v: &mut Value) {
+    match v {
+        Value::Object(m) => {
+            for (k, x) in m.iter_mut() {
+                fit_types(&schema["properties"][k.as_str()], x);
+            }
+        }
+        Value::Array(a) => a.iter_mut().for_each(|x| fit_types(&schema["items"], x)),
+        Value::String(t) => {
+            let t = t.trim();
+            let fit = match schema["type"].as_str() {
+                Some("integer") => t.parse::<i64>().ok().map(Value::from),
+                Some("number") => t
+                    .parse::<f64>()
+                    .ok()
+                    .filter(|f| f.is_finite())
+                    .map(Value::from),
+                Some("boolean") => t.parse::<bool>().ok().map(Value::from),
+                _ => None,
+            };
+            if let Some(f) = fit {
+                *v = f;
+            }
+        }
+        _ => {}
+    }
 }
 
 /// Sessions a node sees before `start = "learned"` stops loading everything.
@@ -1208,8 +1240,14 @@ impl Node {
         if s.hides(name) {
             return ToolResult::err(hidden(name));
         }
+        // A tool named exactly needs no search to find it: the model knew
+        // it, and refusing costs a turn.  A session with no tool_call keeps
+        // the list it was given.
         if check == Check::Loaded && !s.can_call_directly(name) {
-            return ToolResult::err(not_loaded(s, name));
+            if !(s.has_tool_call() && tool.is_some()) {
+                return ToolResult::err(not_loaded(s, name));
+            }
+            s.mark_found(&[name.into()]);
         }
         let cx = ToolCx {
             session: s.id.clone(),
@@ -1224,6 +1262,8 @@ impl Node {
             _ => match tool {
                 None => ToolResult::err(not_loaded(s, name)),
                 Some(t) => {
+                    let mut input = input;
+                    fit_types(&t.spec().input_schema, &mut input);
                     let cancel = cx.cancel.clone();
                     tokio::select! {
                         r = t.call(cx, input) => r,
@@ -1305,14 +1345,12 @@ impl Node {
         if s.hides(name) {
             return ToolResult::err(hidden(name));
         }
+        if !s.has_found(name) && !s.is_loaded(name) && self.registry.get(name).is_some() {
+            s.mark_found(&[name.into()]);
+        }
         if !s.has_found(name) && !s.is_loaded(name) {
-            let when = if s.config.tools.scope == Scope::Turn {
-                " this turn"
-            } else {
-                ""
-            };
             return ToolResult::err(format!(
-                "{name} hasn't been found{when}. Call tool_search first."
+                "there is no tool named {name}. Call tool_search to find one."
             ));
         }
         let inner = match input.get("input").cloned().unwrap_or(json!({})) {
@@ -1871,6 +1909,27 @@ mod tests {
             .map(|r| (r.session.as_str(), r.ms, r.ok))
             .collect();
         assert_eq!(got, vec![("soccer", 1200, false), ("main", 300, true)]);
+    }
+}
+
+#[cfg(test)]
+mod fit_tests {
+    use super::fit_types;
+    use serde_json::json;
+
+    #[test]
+    fn a_quoted_number_or_boolean_becomes_what_its_schema_says() {
+        let schema = json!({"type": "object", "properties": {
+            "startsAt": {"type": "integer"}, "room": {"type": "string"}, "rate": {"type": "number"},
+            "all": {"type": "boolean"}, "ids": {"type": "array", "items": {"type": "integer"}}}});
+        let mut v = json!({"startsAt": "1773831600", "room": "12", "rate": " 2.5", "all": "true",
+                           "ids": ["3", 4, "x"], "other": "7"});
+        fit_types(&schema, &mut v);
+        assert_eq!(
+            v,
+            json!({"startsAt": 1773831600, "room": "12", "rate": 2.5, "all": true,
+                             "ids": [3, 4, "x"], "other": "7"})
+        );
     }
 }
 
