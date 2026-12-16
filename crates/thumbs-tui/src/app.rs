@@ -886,15 +886,21 @@ impl App {
             KeyCode::Char('n') if ctrl && !self.confirms.is_empty() => self.confirm(false),
             KeyCode::Char('j') if ctrl => {
                 self.input.insert("\n");
+                self.slash = 0;
+                self.history_at = None;
                 vec![]
             }
             KeyCode::Enter if shift || alt => {
                 self.input.insert("\n");
+                self.slash = 0;
+                self.history_at = None;
                 vec![]
             }
             KeyCode::Enter if self.input.text[..self.input.cursor].ends_with('\\') => {
                 let at = self.input.cursor - 1;
                 self.input.text.replace_range(at..self.input.cursor, "\n");
+                self.slash = 0;
+                self.history_at = None;
                 vec![]
             }
             KeyCode::Tab if !matches.is_empty() => {

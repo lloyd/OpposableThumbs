@@ -360,7 +360,23 @@ impl App {
         }
         let focused = ui.memory(|m| m.has_focus(id));
         let mut send = focused
-            && ui.input_mut(|i| !i.modifiers.shift && i.consume_key(Modifiers::NONE, Key::Enter));
+            && ui.input_mut(|i| {
+                let mut hit = false;
+                i.events.retain(|e| {
+                    let enter = matches!(
+                        e,
+                        egui::Event::Key {
+                            key: Key::Enter,
+                            pressed: true,
+                            modifiers,
+                            ..
+                        } if modifiers.is_none()
+                    );
+                    hit |= enter;
+                    !enter
+                });
+                hit
+            });
         // A click on a button takes the focus from the text, so it goes
         // back once the text has been drawn.
         let mut refocus = false;
@@ -1786,11 +1802,17 @@ mod tests {
         h.step();
         h.get_by_role(Role::MultilineTextInput).type_text("hello");
         h.step();
+        h.key_press_modifiers(Modifiers::SHIFT, Key::Enter);
+        h.step();
+        assert!(sent.try_recv().is_err(), "Shift+Enter inserts a newline");
+        h.get_by_role(Role::MultilineTextInput).type_text("world");
+        h.step();
+        assert_eq!(h.state().input, "hello\nworld");
         h.key_press(Key::Enter);
         h.step();
         let say = ClientMsg::Say {
             session: "main".into(),
-            text: "hello".into(),
+            text: "hello\nworld".into(),
         };
         assert_eq!(sent.try_recv().unwrap(), Command::Send(say));
         assert!(h.state().input.is_empty());
