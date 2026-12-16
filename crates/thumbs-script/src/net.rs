@@ -4,8 +4,21 @@ use std::path::Path;
 use std::process::Stdio;
 
 use async_trait::async_trait;
+use tokio::io::AsyncWriteExt;
 
 use crate::connect::{Exit, HttpRequest, HttpResponse, Net};
+
+/// Cap each stream returned to Lantern so a noisy command stays well inside
+/// the VM's memory budget.
+const MAX_CLI_OUTPUT: usize = 4 << 20;
+
+fn cap_utf8(bytes: &[u8]) -> String {
+    if bytes.len() <= MAX_CLI_OUTPUT {
+        return String::from_utf8_lossy(bytes).into_owned();
+    }
+    let head = String::from_utf8_lossy(&bytes[..MAX_CLI_OUTPUT]);
+    format!("{head}\n... [truncated, {} bytes total]", bytes.len())
+}
 
 /// The header a response gets when its body is base64 of bytes that
 /// weren't text.
@@ -134,6 +147,10 @@ impl Net for RealNet {
     }
 
     async fn run(&self, argv: &[String]) -> Result<Exit, String> {
+        self.run_stdin(argv, None).await
+    }
+
+    async fn run_stdin(&self, argv: &[String], stdin: Option<&[u8]>) -> Result<Exit, String> {
         let name = argv.first().ok_or("an empty command")?;
         let Some(program) = self
             .1
@@ -145,17 +162,39 @@ impl Net for RealNet {
             ));
         };
         // A cancelled run drops this future, which kills the program.
-        let out = tokio::process::Command::new(program)
-            .args(&argv[1..])
-            .stdin(Stdio::null())
-            .kill_on_drop(true)
-            .output()
-            .await
-            .map_err(|e| format!("could not start {name}: {e}"))?;
+        let out = match stdin {
+            None => tokio::process::Command::new(program)
+                .args(&argv[1..])
+                .stdin(Stdio::null())
+                .kill_on_drop(true)
+                .output()
+                .await
+                .map_err(|e| format!("could not start {name}: {e}"))?,
+            Some(bytes) => {
+                let mut child = tokio::process::Command::new(program)
+                    .args(&argv[1..])
+                    .stdin(Stdio::piped())
+                    .stdout(Stdio::piped())
+                    .stderr(Stdio::piped())
+                    .kill_on_drop(true)
+                    .spawn()
+                    .map_err(|e| format!("could not start {name}: {e}"))?;
+                // Write stdin alongside draining stdout and stderr so a large
+                // payload cannot fill both pipe buffers and deadlock the child.
+                let stdin_pipe = child.stdin.take();
+                let write_stdin = async move {
+                    if let Some(mut pipe) = stdin_pipe {
+                        let _ = pipe.write_all(bytes).await;
+                    }
+                };
+                let ((), out) = tokio::join!(write_stdin, child.wait_with_output());
+                out.map_err(|e| format!("could not wait for {name}: {e}"))?
+            }
+        };
         Ok(Exit {
             code: out.status.code().unwrap_or(-1),
-            stdout: String::from_utf8_lossy(&out.stdout).into_owned(),
-            stderr: String::from_utf8_lossy(&out.stderr).into_owned(),
+            stdout: cap_utf8(&out.stdout),
+            stderr: cap_utf8(&out.stderr),
         })
     }
 }

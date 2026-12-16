@@ -70,6 +70,10 @@ pub struct Command {
     /// Shared with the operation, since a big adapter's options weigh more
     /// than the rest of it.
     pub options: Arc<BTreeMap<String, Opt>>,
+    /// Whether running this command changes state and needs write confirmation.
+    pub write: bool,
+    /// Fixed words placed right after `--`, before any `rest` arguments.
+    pub rest_prefix: Vec<String>,
 }
 
 /// One option of a command.
@@ -85,46 +89,87 @@ pub struct Opt {
     /// `--name`, with `_` as `-`, unless given.
     #[serde(default)]
     pub flag: Option<String>,
+    /// 1-based position after flags, for commands that take positional args.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub positional: Option<usize>,
+    /// Passed after `--` as trailing argv words.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub rest: bool,
+    /// Repeat `--flag=value` per element instead of comma-joining an array.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub repeated: bool,
+    /// Sent on the program's stdin rather than in argv.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub stdin: bool,
 }
 
 impl Command {
-    /// The argv for one run: the command's words, then one `--flag=value`
-    /// per option given (a bare `--flag` for true), so a value never becomes
-    /// a flag or a word of its own.
-    pub fn argv(&self, given: &Json) -> Result<Vec<String>, String> {
-        let empty = serde_json::Map::new();
+    /// Builds the argv and optional stdin for one run: the command's words,
+    /// one `--flag=value` per flag option (a bare `--flag` for true), then
+    /// positional args in order, then `--`, any fixed `rest_prefix` words and
+    /// trailing `rest` words.
+    pub fn prepare(&self, given: &Json) -> Result<(Vec<String>, Option<String>), String> {
+        static EMPTY: std::sync::LazyLock<serde_json::Map<String, Json>> =
+            std::sync::LazyLock::new(serde_json::Map::new);
         let given = match given {
             Json::Object(m) => m,
-            Json::Null => &empty,
-            Json::Array(a) if a.is_empty() => &empty,
+            Json::Null => &EMPTY,
+            Json::Array(a) if a.is_empty() => &EMPTY,
             _ => return Err("options are a table of name = value".into()),
         };
         let mut argv = self.argv.clone();
+        let mut positionals: Vec<(usize, &str, &Json)> = Vec::new();
+        let mut rest: Vec<String> = Vec::new();
+        let mut stdin: Option<String> = None;
+        let as_str = |x: &Json| x.as_str().map_or_else(|| x.to_string(), str::to_string);
         for (name, v) in given {
             let opt = self.options.get(name).ok_or_else(|| {
                 let names: Vec<&str> = self.options.keys().map(String::as_str).collect();
                 format!("no option {name}; it takes {}", names.join(", "))
             })?;
+            if opt.stdin {
+                if !v.is_null() {
+                    stdin = Some(as_str(v));
+                }
+                continue;
+            }
+            if let Some(pos) = opt.positional {
+                if !v.is_null() {
+                    positionals.push((pos, name.as_str(), v));
+                }
+                continue;
+            }
+            if opt.rest {
+                match v {
+                    Json::Null => {}
+                    Json::Array(a) => rest.extend(a.iter().map(as_str)),
+                    other => rest.push(as_str(other)),
+                }
+                continue;
+            }
             let flag = opt
                 .flag
                 .clone()
                 .filter(|f| f.starts_with("--"))
                 .unwrap_or_else(|| format!("--{}", name.replace('_', "-")));
-            let value = match v {
+            match v {
                 Json::Null | Json::Bool(false) => continue,
                 Json::Bool(true) => {
                     argv.push(flag);
                     continue;
                 }
-                Json::String(s) => s.clone(),
-                Json::Array(a) => a
-                    .iter()
-                    .map(|x| x.as_str().map_or_else(|| x.to_string(), str::to_string))
-                    .collect::<Vec<_>>()
-                    .join(","),
-                other => other.to_string(),
-            };
-            argv.push(format!("{flag}={value}"));
+                Json::Array(a) if opt.repeated => {
+                    for x in a {
+                        argv.push(format!("{flag}={}", as_str(x)));
+                    }
+                    continue;
+                }
+                Json::Array(a) => {
+                    let joined = a.iter().map(as_str).collect::<Vec<_>>().join(",");
+                    argv.push(format!("{flag}={joined}"));
+                }
+                other => argv.push(format!("{flag}={}", as_str(other))),
+            }
         }
         let missing: Vec<&str> = self
             .options
@@ -135,7 +180,23 @@ impl Command {
         if !missing.is_empty() {
             return Err(format!("missing {}", missing.join(", ")));
         }
-        Ok(argv)
+        positionals.sort_by_key(|(pos, name, _)| (*pos, *name));
+        for (_, _, v) in positionals {
+            match v {
+                Json::Array(a) => argv.extend(a.iter().map(as_str)),
+                other => argv.push(as_str(other)),
+            }
+        }
+        if !self.rest_prefix.is_empty() || !rest.is_empty() {
+            argv.push("--".into());
+            argv.extend(self.rest_prefix.iter().cloned());
+            argv.extend(rest);
+        }
+        Ok((argv, stdin))
+    }
+
+    pub fn argv(&self, given: &Json) -> Result<Vec<String>, String> {
+        self.prepare(given).map(|(argv, _)| argv)
     }
 }
 
@@ -179,6 +240,13 @@ pub trait Net: Send + Sync {
             "this node runs no programs; {} needs to be in `programs` in its config",
             argv.first().map_or("", String::as_str)
         ))
+    }
+    /// Runs `argv`, optionally writing `stdin` to the program's standard input.
+    async fn run_stdin(&self, argv: &[String], stdin: Option<&[u8]>) -> Result<Exit, String> {
+        if stdin.is_some() {
+            return Err("this node does not pass stdin to programs".into());
+        }
+        self.run(argv).await
     }
     /// What the node's config says about writes.  Only the real network
     /// has anything to ask about: fixtures change nothing.
@@ -332,6 +400,10 @@ impl Connect {
             url.host_str().unwrap_or(""),
             self.redact(url.path())
         );
+        self.confirm_write_what(&what).await
+    }
+
+    async fn confirm_write_what(&self, what: &str) -> Result<(), String> {
         let name = &self.manifest.name;
         match (self.net.writes(), &self.confirm) {
             (Writes::Allow, _) => Ok(()),
@@ -343,7 +415,7 @@ impl Connect {
             )),
             (Writes::Ask, Some(c)) => {
                 self.waited.lock().unwrap().1 = Some(Instant::now());
-                let answer = c.ask(name, &what).await;
+                let answer = c.ask(name, what).await;
                 let mut w = self.waited.lock().unwrap();
                 if let Some(since) = w.1.take() {
                     w.0 += since.elapsed();
@@ -651,13 +723,33 @@ impl Connect {
             });
             return Err(format!("cli.run: {why}"));
         };
-        let argv = cmd
-            .argv(&args["args"])
+        let (argv, stdin) = cmd
+            .prepare(&args["args"])
             .map_err(|e| format!("{name}: {e}"))?;
+        if cmd.write {
+            let line = self.redact(&argv.join(" "));
+            let what = if line.len() > 160 {
+                let mut end = 160;
+                while !line.is_char_boundary(end) {
+                    end -= 1;
+                }
+                format!("{}...", &line[..end])
+            } else {
+                line
+            };
+            if let Err(why) = self.confirm_write_what(&what).await {
+                (self.sink)(Event::Denied {
+                    method: "RUN".into(),
+                    url: what,
+                    why: why.clone(),
+                });
+                return Err(format!("cli.run: {why}"));
+            }
+        }
         let started = Instant::now();
         let r = self
             .net
-            .run(&argv)
+            .run_stdin(&argv, stdin.as_deref().map(str::as_bytes))
             .await
             .map_err(|e| format!("{name}: {}", self.redact(&e)))?;
         let exit = Exit {

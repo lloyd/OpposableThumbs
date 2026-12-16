@@ -421,7 +421,7 @@ impl ToolSave {
                 .get("input")
                 .cloned()
                 .unwrap_or(json!({"type": "object"})),
-            public: false,
+            ..ToolMeta::default()
         };
         let tools = dir.join("tools");
         let err = |e: std::io::Error| format!("{}: {e}", tools.display());

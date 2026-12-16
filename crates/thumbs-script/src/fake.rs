@@ -139,6 +139,9 @@ impl Net for Recorder {
     async fn run(&self, argv: &[String]) -> Result<Exit, String> {
         self.inner.run(argv).await
     }
+    async fn run_stdin(&self, argv: &[String], stdin: Option<&[u8]>) -> Result<Exit, String> {
+        self.inner.run_stdin(argv, stdin).await
+    }
     fn writes(&self) -> crate::connect::Writes {
         self.inner.writes()
     }

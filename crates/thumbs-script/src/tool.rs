@@ -6,6 +6,7 @@
 
 use std::collections::BTreeMap;
 use std::sync::{Arc, RwLock};
+use std::time::Duration;
 
 use async_trait::async_trait;
 use serde_json::{Value as Json, json};
@@ -93,13 +94,15 @@ pub fn adapter_tools(a: &Arc<Adapter>) -> Vec<Arc<dyn Tool>> {
             }));
         }
         for (name, meta) in &a.spec.tools {
+            let mut s = spec(
+                a,
+                name,
+                meta.description.clone(),
+                schema_or_any(&meta.input),
+            );
+            s.keywords = meta.keywords.clone();
             out.push(Arc::new(ScriptTool {
-                spec: spec(
-                    a,
-                    name,
-                    meta.description.clone(),
-                    schema_or_any(&meta.input),
-                ),
+                spec: s,
                 adapter: a.clone(),
                 source: a.sources[name].clone(),
                 short: name.clone(),
@@ -193,7 +196,15 @@ impl Tool for OpTool {
     async fn call(&self, cx: ToolCx, input: Json) -> ToolResult {
         let op = &self.adapter.spec.operations[&self.name];
         let src = self.adapter.operation_source(&self.name, op);
-        traced_run(&cx, self.adapter.connect_for(&cx.session), &src, input).await
+        let budget = budget_for(op.timeout_s.or(self.adapter.spec.timeout_s));
+        traced_run(
+            &cx,
+            self.adapter.connect_for(&cx.session),
+            &src,
+            input,
+            budget,
+        )
+        .await
     }
 }
 
@@ -243,7 +254,14 @@ impl Tool for ScriptTool {
         let src = self.adapter.with_ops(&self.source);
         let mut connect = self.adapter.connect_for(&cx.session);
         connect.signed_out |= self.adapter.public(&self.spec.name);
-        traced_run(&cx, connect, &src, input).await
+        let timeout_s = self
+            .adapter
+            .spec
+            .tools
+            .get(&self.short)
+            .and_then(|m| m.timeout_s)
+            .or(self.adapter.spec.timeout_s);
+        traced_run(&cx, connect, &src, input, budget_for(timeout_s)).await
     }
 }
 
@@ -314,18 +332,34 @@ impl Tool for RunTool {
             return ToolResult::err("run needs a Lua `source`");
         };
         let args = input.get("args").cloned().unwrap_or(Json::Null);
-        traced_run(&cx, a.connect_for(&cx.session), &a.with_ops(src), args).await
+        let budget = budget_for(a.spec.timeout_s);
+        traced_run(
+            &cx,
+            a.connect_for(&cx.session),
+            &a.with_ops(src),
+            args,
+            budget,
+        )
+        .await
     }
 }
 
+fn budget_for(timeout_s: Option<u64>) -> Budget {
+    let mut b = Budget::default();
+    if let Some(secs) = timeout_s {
+        b.wall = Duration::from_secs(secs.max(1));
+    }
+    b
+}
+
 /// Runs `src` with `connect`'s host functions, each step an event under the call.
-async fn traced_run(cx: &ToolCx, c: Connect, src: &str, args: Json) -> ToolResult {
+async fn traced_run(cx: &ToolCx, c: Connect, src: &str, args: Json, budget: Budget) -> ToolResult {
     let mut c = c.asking(Arc::new(Asker(cx.clone())));
     let tcx = cx.clone();
     c.sink = Arc::new(move |e| {
         step(&tcx, e);
     });
-    traced(cx, Arc::new(c), src, args, Budget::default()).await
+    traced(cx, Arc::new(c), src, args, budget).await
 }
 
 /// Asks the clients watching a call's session before its script writes.

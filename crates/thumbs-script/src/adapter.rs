@@ -57,6 +57,9 @@ pub struct Spec {
     /// How the harness logs in for the adapter's scripts.
     #[serde(default)]
     pub auth: Option<Recipe>,
+    /// Default wall-time budget in seconds for this adapter's operations and tools.
+    #[serde(default)]
+    pub timeout_s: Option<u64>,
 }
 
 /// One HTTP call or one program run.  For a call, `{name}` in the path takes
@@ -109,6 +112,19 @@ pub struct Operation {
     /// Words a person might use to ask for it, for search alone.
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub keywords: String,
+    /// For command operations: running it changes state and needs write confirmation.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub write: bool,
+    /// Wall-time budget in seconds, overriding the default 30s.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub timeout_s: Option<u64>,
+    /// Fixed words placed after `--`, before any `rest` option, to pin a remote binary.
+    #[serde(
+        default,
+        deserialize_with = "list",
+        skip_serializing_if = "Vec::is_empty"
+    )]
+    pub rest_prefix: Vec<String>,
 }
 
 fn shared<'de, D, T>(d: D) -> Result<Arc<BTreeMap<String, T>>, D::Error>
@@ -181,6 +197,12 @@ pub struct ToolMeta {
     /// Runs signed out, whatever the vault holds.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub public: bool,
+    /// Words a person might use to ask for it, for search alone.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub keywords: String,
+    /// Wall-time budget in seconds, overriding the default 30s.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub timeout_s: Option<u64>,
 }
 
 /// What a manifest's Lua returns, run with no host functions.
@@ -362,7 +384,17 @@ impl Adapter {
                     .map(|(n, op)| {
                         let argv = op.command.clone();
                         let options = op.options.clone();
-                        (n.clone(), Command { argv, options })
+                        let write = op.write;
+                        let rest_prefix = op.rest_prefix.clone();
+                        (
+                            n.clone(),
+                            Command {
+                                argv,
+                                options,
+                                write,
+                                rest_prefix,
+                            },
+                        )
                     })
                     .collect(),
                 reads: spec.reads.clone(),
