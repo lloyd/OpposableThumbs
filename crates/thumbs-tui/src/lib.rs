@@ -19,6 +19,7 @@ use anyhow::bail;
 use app::{Action, App, NetEvent, transcript_text};
 use crossterm::event::{
     DisableBracketedPaste, EnableBracketedPaste, Event, EventStream, KeyEventKind,
+    KeyboardEnhancementFlags, PopKeyboardEnhancementFlags, PushKeyboardEnhancementFlags,
 };
 use crossterm::{cursor, execute, terminal};
 use futures_util::StreamExt;
@@ -226,9 +227,21 @@ pub async fn interactive(o: Options) -> anyhow::Result<()> {
     let width = terminal::size()?.0;
     let mut height = ui::live_height(&app, width);
     let mut term = inline(height, None, None)?;
+    // Ask for the Kitty keyboard protocol so Shift+Enter reaches us distinct
+    // from Enter in terminals that support it.
+    let enhanced = terminal::supports_keyboard_enhancement().unwrap_or(false);
+    if enhanced {
+        let _ = execute!(
+            stdout(),
+            PushKeyboardEnhancementFlags(KeyboardEnhancementFlags::DISAMBIGUATE_ESCAPE_CODES)
+        );
+    }
     let result = run_loop(&mut term, &mut app, &mut height, &out_tx, &mut net_rx).await;
     // Leave the transcript, and the cursor under it.
     let _ = reshape(&mut term, 1);
+    if enhanced {
+        let _ = execute!(stdout(), PopKeyboardEnhancementFlags);
+    }
     let _ = execute!(stdout(), DisableBracketedPaste);
     let _ = terminal::disable_raw_mode();
     print!("\x1b[23;0t");

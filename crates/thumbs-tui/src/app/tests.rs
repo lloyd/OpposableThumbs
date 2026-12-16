@@ -295,6 +295,22 @@ fn keys_edit_like_a_shell_prompt() {
         app.input.text, ">hello \nx\n",
         "a backslash then Enter is a new line"
     );
+    let shift_enter = KeyEvent {
+        modifiers: KeyModifiers::SHIFT,
+        ..key(KeyCode::Enter)
+    };
+    let mut live_app = live("main");
+    typed(&mut live_app, "first");
+    assert!(live_app.key(shift_enter).is_empty());
+    typed(&mut live_app, "second");
+    assert_eq!(live_app.input.text, "first\nsecond");
+    assert_eq!(
+        live_app.key(key(KeyCode::Enter)),
+        [Action::Send(ClientMsg::Say {
+            session: "main".into(),
+            text: "first\nsecond".into()
+        })]
+    );
 }
 
 #[test]
