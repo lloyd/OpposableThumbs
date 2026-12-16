@@ -11,7 +11,7 @@ use thumbs_core::{Host, Tool, ToolCx, ToolResult};
 use thumbs_proto::{BlobRef, EventKind, Seq, SessionId, SessionInfo, ToolSource, ToolSpec};
 use thumbs_script::adapter::Adapter;
 use thumbs_script::auth::MemVault;
-use thumbs_script::connect::{Exit, HttpRequest, HttpResponse, Net};
+use thumbs_script::connect::{Exit, HttpRequest, HttpResponse, Net, Writes};
 use thumbs_script::fake::FakeNet;
 use thumbs_script::net::RealNet;
 use thumbs_script::tool::{Adapters, saved, tools};
@@ -507,4 +507,305 @@ async fn a_tool_saved_on_top_goes_beside_its_adapter_wherever_it_was_loaded() {
         .call(cx(Arc::new(Rec::default())), json!({"team": "u17"}))
         .await;
     assert_eq!(r.content, "\"vs Rovers\"");
+}
+
+#[tokio::test]
+async fn positional_repeat_and_rest_options_build_the_expected_argv() {
+    let prog = Prog::new("{}", 0);
+    let d = tempfile::tempdir().unwrap();
+    write(
+        d.path(),
+        r#"return {name = "ops", hosts = {}, operations = {
+            cp = {
+                command = {"ctl", "fs", "cp"},
+                options = {
+                    src = {type = "string", required = true, positional = 1},
+                    dst = {type = "string", required = true, positional = 2},
+                    tag = {type = "array", repeated = true},
+                    extra = {type = "array", rest = true},
+                },
+            },
+            mark = {
+                command = {"ctl", "read"},
+                options = {
+                    ids = {type = "array", required = true, positional = 1},
+                },
+            },
+            remote_find = {
+                command = {"ctl", "exec"},
+                rest_prefix = {"/usr/bin/find", "-maxdepth", "2"},
+                options = {
+                    host = {type = "string", required = true},
+                    args = {type = "array", rest = true},
+                },
+            },
+        }}"#,
+    );
+    let a = Arc::new(
+        Adapter::load(d.path(), prog.clone(), Arc::new(MemVault::default()))
+            .await
+            .unwrap(),
+    );
+    let r = tool(&a, "ops_cp")
+        .call(
+            cx(Arc::new(Rec::default())),
+            json!({
+                "src": "host1:/a",
+                "dst": "/tmp/a",
+                "tag": ["x", "y"],
+                "extra": ["--delete", "-v"],
+            }),
+        )
+        .await;
+    assert!(r.ok, "{}", r.content);
+    let r = tool(&a, "ops_mark")
+        .call(cx(Arc::new(Rec::default())), json!({"ids": ["s1", "s2"]}))
+        .await;
+    assert!(r.ok, "{}", r.content);
+    let r = tool(&a, "ops_remote_find")
+        .call(
+            cx(Arc::new(Rec::default())),
+            json!({"host": "host1", "args": ["/var/log", "-name", "*.log"]}),
+        )
+        .await;
+    assert!(r.ok, "{}", r.content);
+    let argvs = prog.argvs.lock().unwrap();
+    assert_eq!(
+        argvs[0],
+        [
+            "ctl", "fs", "cp", "--tag=x", "--tag=y", "host1:/a", "/tmp/a", "--", "--delete", "-v"
+        ]
+    );
+    assert_eq!(argvs[1], ["ctl", "read", "s1", "s2"]);
+    assert_eq!(
+        argvs[2],
+        [
+            "ctl",
+            "exec",
+            "--host=host1",
+            "--",
+            "/usr/bin/find",
+            "-maxdepth",
+            "2",
+            "/var/log",
+            "-name",
+            "*.log",
+        ]
+    );
+}
+
+#[tokio::test]
+async fn stdin_option_pipes_text_into_a_real_program() {
+    let real = Arc::new(RealNet::new().unwrap().programs(vec!["/bin/cat".into()]));
+    let d = tempfile::tempdir().unwrap();
+    write(
+        d.path(),
+        r#"return {name = "io", hosts = {}, operations = {
+            pipe = {
+                command = {"cat"},
+                options = {
+                    body = {type = "string", required = true, stdin = true},
+                },
+            },
+        }}"#,
+    );
+    let a = Arc::new(
+        Adapter::load(d.path(), real, Arc::new(MemVault::default()))
+            .await
+            .unwrap(),
+    );
+    // Larger than an OS pipe buffer, so writing stdin and draining stdout must overlap.
+    let big = "hello from stdin\n".repeat(16_000);
+    let r = tool(&a, "io_pipe")
+        .call(cx(Arc::new(Rec::default())), json!({"body": big}))
+        .await;
+    assert!(r.ok, "{}", r.content);
+    let v: Json = serde_json::from_str(&r.content).unwrap();
+    assert_eq!(v["code"], 0);
+    assert_eq!(v["body"], big);
+}
+
+struct WriteProg {
+    writes: Writes,
+    argvs: Mutex<Vec<Vec<String>>>,
+}
+
+#[async_trait]
+impl Net for WriteProg {
+    async fn send(&self, _: &HttpRequest) -> Result<HttpResponse, String> {
+        Err("no network".into())
+    }
+    async fn run(&self, argv: &[String]) -> Result<Exit, String> {
+        self.argvs.lock().unwrap().push(argv.to_vec());
+        Ok(Exit {
+            code: 0,
+            stdout: r#"{"ok":true}"#.into(),
+            stderr: String::new(),
+        })
+    }
+    fn writes(&self) -> Writes {
+        self.writes
+    }
+}
+
+struct AskHost {
+    allow: bool,
+    asked: Mutex<Vec<(String, String)>>,
+    rec: Rec,
+}
+
+#[async_trait]
+impl Host for AskHost {
+    async fn invoke(&self, cx: &ToolCx, name: &str, args: Json) -> ToolResult {
+        self.rec.invoke(cx, name, args).await
+    }
+    fn emit(&self, s: &SessionId, p: Option<Seq>, k: EventKind) -> Seq {
+        self.rec.emit(s, p, k)
+    }
+    async fn spawn_agent(
+        &self,
+        s: &SessionId,
+        n: &str,
+        t: &str,
+        b: Option<Json>,
+    ) -> anyhow::Result<SessionId> {
+        self.rec.spawn_agent(s, n, t, b).await
+    }
+    async fn send(&self, s: &SessionId, t: &str, m: &str) -> anyhow::Result<()> {
+        self.rec.send(s, t, m).await
+    }
+    async fn confirm(&self, _: &SessionId, connection: &str, what: &str) -> anyhow::Result<bool> {
+        self.asked
+            .lock()
+            .unwrap()
+            .push((connection.into(), what.into()));
+        Ok(self.allow)
+    }
+    fn sessions(&self) -> Vec<SessionInfo> {
+        vec![]
+    }
+    fn tools(&self) -> Vec<ToolSpec> {
+        vec![]
+    }
+    async fn put_tool(&self, _: ToolSpec, _: ToolSource) -> anyhow::Result<u32> {
+        Ok(1)
+    }
+    fn trace_dir(&self) -> PathBuf {
+        "/tmp".into()
+    }
+    fn put_blob(&self, bytes: &[u8]) -> BlobRef {
+        self.rec.put_blob(bytes)
+    }
+}
+
+#[tokio::test]
+async fn command_marked_write_honors_the_nodes_writes_policy() {
+    let manifest = r#"return {name = "ctl", hosts = {}, operations = {
+        list = {command = {"ctl", "list"}, options = {}},
+        del = {command = {"ctl", "delete"}, write = true, options = {id = {type = "string", required = true}}},
+    }}"#;
+    let d = tempfile::tempdir().unwrap();
+    write(d.path(), manifest);
+
+    // Deny blocks writes and still runs reads.
+    let net = Arc::new(WriteProg {
+        writes: Writes::Deny,
+        argvs: Mutex::default(),
+    });
+    let a = Arc::new(
+        Adapter::load(d.path(), net.clone(), Arc::new(MemVault::default()))
+            .await
+            .unwrap(),
+    );
+    let r = tool(&a, "ctl_list")
+        .call(cx(Arc::new(Rec::default())), json!({}))
+        .await;
+    assert!(r.ok, "{}", r.content);
+    let r = tool(&a, "ctl_del")
+        .call(cx(Arc::new(Rec::default())), json!({"id": "abc"}))
+        .await;
+    assert!(!r.ok);
+    assert!(r.content.contains("refuses writes"), "{}", r.content);
+    assert_eq!(net.argvs.lock().unwrap().len(), 1);
+
+    // Ask confirms with the watching client.
+    let net = Arc::new(WriteProg {
+        writes: Writes::Ask,
+        argvs: Mutex::default(),
+    });
+    let a = Arc::new(
+        Adapter::load(d.path(), net.clone(), Arc::new(MemVault::default()))
+            .await
+            .unwrap(),
+    );
+    let deny_host = Arc::new(AskHost {
+        allow: false,
+        asked: Mutex::default(),
+        rec: Rec::default(),
+    });
+    let r = tool(&a, "ctl_del")
+        .call(
+            ToolCx {
+                session: "s".into(),
+                cwd: "/tmp".into(),
+                call_seq: 1,
+                host: deny_host.clone(),
+                cancel: CancellationToken::new(),
+            },
+            json!({"id": "abc"}),
+        )
+        .await;
+    assert!(!r.ok);
+    assert!(r.content.contains("wasn't allowed"), "{}", r.content);
+    assert_eq!(
+        *deny_host.asked.lock().unwrap(),
+        vec![("ctl".into(), "ctl delete --id=abc".into())]
+    );
+    assert!(net.argvs.lock().unwrap().is_empty());
+
+    let allow_host = Arc::new(AskHost {
+        allow: true,
+        asked: Mutex::default(),
+        rec: Rec::default(),
+    });
+    let r = tool(&a, "ctl_del")
+        .call(
+            ToolCx {
+                session: "s".into(),
+                cwd: "/tmp".into(),
+                call_seq: 2,
+                host: allow_host,
+                cancel: CancellationToken::new(),
+            },
+            json!({"id": "abc"}),
+        )
+        .await;
+    assert!(r.ok, "{}", r.content);
+    assert_eq!(net.argvs.lock().unwrap().len(), 1);
+}
+
+#[tokio::test]
+async fn operation_timeout_s_overrides_the_wall_budget() {
+    let real = Arc::new(RealNet::new().unwrap().programs(vec!["/bin/sleep".into()]));
+    let d = tempfile::tempdir().unwrap();
+    write(
+        d.path(),
+        r#"return {name = "t", hosts = {}, operations = {
+            nap = {
+                command = {"sleep"},
+                timeout_s = 1,
+                options = {secs = {type = "string", required = true, positional = 1}},
+            },
+        }}"#,
+    );
+    let a = Arc::new(
+        Adapter::load(d.path(), real, Arc::new(MemVault::default()))
+            .await
+            .unwrap(),
+    );
+    let r = tool(&a, "t_nap")
+        .call(cx(Arc::new(Rec::default())), json!({"secs": "5"}))
+        .await;
+    assert!(!r.ok);
+    assert!(r.content.contains("out of budget: wall"), "{}", r.content);
 }
