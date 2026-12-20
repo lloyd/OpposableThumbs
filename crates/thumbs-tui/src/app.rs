@@ -9,7 +9,8 @@ use std::time::{Duration, Instant};
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 use serde_json::Value;
 use thumbs_proto::{
-    AccountAsk, Accounts, ClientMsg, EventKind, Hidden, Seq, ServerMsg, SessionInfo, SessionState,
+    AccountAsk, Accounts, ClientMsg, EventKind, Hidden, Rating, Seq, ServerMsg, SessionInfo,
+    SessionState,
 };
 
 /// The client name sent in `hello`, and the prefix of the node's `from` tag
@@ -1088,7 +1089,7 @@ impl App {
                 vec![Action::Send(ClientMsg::Sessions)]
             }
             "/model" => {
-                let mut m = menu(MenuKind::Models, "Pick a model");
+                let mut m = menu(MenuKind::Models, MODELS_TITLE);
                 if let Some(a) = &self.accounts {
                     m.items = model_items(a);
                     m.selected = m.items.iter().position(|i| i.current).unwrap_or(0);
@@ -1108,6 +1109,10 @@ impl App {
                     item("Anthropic API key", "anthropic"),
                     item("OpenAI API key", "openai"),
                     item("Gemini API key, from Google AI Studio", "gemini"),
+                    item(
+                        "Artificial Analysis API key, to rate models in /model",
+                        "artificialanalysis",
+                    ),
                     item("ChatGPT plan, in your browser", "chatgpt"),
                 ];
                 self.menu = Some(m);
@@ -1258,18 +1263,64 @@ fn session_items(sessions: &[SessionInfo], current: &str) -> Vec<Item> {
         .collect()
 }
 
+/// The model picker's title, which credits the ratings, as Artificial
+/// Analysis's terms ask.
+const MODELS_TITLE: &str =
+    "Pick a model · smartest first, then cheapest · ratings by artificialanalysis.ai";
+
+/// Every model of every account, smartest first by Artificial Analysis's
+/// Intelligence Index, then cheapest; the unrated follow as listed.
 fn model_items(a: &Accounts) -> Vec<Item> {
-    a.connected
+    let mut all: Vec<(Option<&Rating>, Item)> = a
+        .connected
         .iter()
         .flat_map(|c| {
-            c.models.iter().map(move |m| Item {
-                label: m.name.clone(),
-                detail: format!("{} · {}", c.provider, m.id),
-                value: format!("{}/{}", c.provider, m.id),
-                current: c.provider == a.active && c.model == m.id,
+            c.models.iter().map(move |m| {
+                let mut detail = format!("{} · {}", c.provider, m.id);
+                if let Some(r) = &m.rating {
+                    detail.push_str(&format!(" · AA {}", r.intelligence));
+                    if let Some(cost) = price(r) {
+                        detail.push_str(&format!(" · {cost}"));
+                    }
+                }
+                let item = Item {
+                    label: m.name.clone(),
+                    detail,
+                    value: format!("{}/{}", c.provider, m.id),
+                    current: c.provider == a.active && c.model == m.id,
+                };
+                (m.rating.as_ref(), item)
             })
         })
-        .collect()
+        .collect();
+    let cost = |r: &Rating| {
+        r.cost_per_task
+            .or_else(|| Some((3.0 * r.input? + r.output?) / 4.0))
+            .unwrap_or(f64::MAX)
+    };
+    all.sort_by(|(x, _), (y, _)| match (x, y) {
+        (Some(x), Some(y)) => y
+            .intelligence
+            .total_cmp(&x.intelligence)
+            .then(cost(x).total_cmp(&cost(y))),
+        (Some(_), None) => std::cmp::Ordering::Less,
+        (None, Some(_)) => std::cmp::Ordering::Greater,
+        (None, None) => std::cmp::Ordering::Equal,
+    });
+    all.into_iter().map(|(_, i)| i).collect()
+}
+
+/// What a rated model costs, in a few characters.
+fn price(r: &Rating) -> Option<String> {
+    let money = |v: f64| match v {
+        v if v >= 10.0 => format!("${v:.0}"),
+        v => format!("${v:.2}"),
+    };
+    match (r.cost_per_task, r.input, r.output) {
+        (Some(t), _, _) => Some(format!("{}/task", money(t))),
+        (None, Some(i), Some(o)) => Some(format!("{} in, {} out per 1M", money(i), money(o))),
+        _ => None,
+    }
 }
 
 /// The interesting part of a tool's arguments, such as the command for bash

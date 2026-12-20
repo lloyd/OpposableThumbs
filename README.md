@@ -180,6 +180,8 @@ With no `[model]` in the config, the Mac app opens on Connect a model: a ChatGPT
 
 A key the user's shell exports (`ANTHROPIC_API_KEY`, `OPENAI_API_KEY`, `GEMINI_API_KEY` or `GOOGLE_API_KEY`) is offered, and not used until they say so.  Claude's Pro and Max plans only sign in to Anthropic's own apps, so Claude takes a key.
 
+`/model` lists the models smartest first, then cheapest, by [Artificial Analysis](https://artificialanalysis.ai/)'s Intelligence Index and its cost per index task (or price per million tokens), and the unrated after them; its title credits them, as their terms ask.  A snapshot of their leaderboard is in the tree (`crates/thumbs/src/ratings.rs`).  A free Artificial Analysis API key, given in `/login` or to the `artificialanalysis` connector's `sign_in`, has the node read their API through that connector at most once a day and keep it in `~/.thumbs/ratings.json`; their `ratings` tool answers an agent the same way.
+
 ### Credentials
 
 Every secret (a model's API key, a site's token or password, a session learned in Chrome) is in one vault, which only the harness reads (rule 28).  Nothing else keeps one: not `accounts.json`, the config, a trace or a connector.  What the vault is depends on the build:

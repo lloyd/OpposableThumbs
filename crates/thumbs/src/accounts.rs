@@ -24,6 +24,7 @@ use thumbs_script::connect::Net;
 use thumbs_script::net::RealNet;
 
 use crate::providers::{self, Offered, Provider};
+use crate::ratings::{self, Ratings};
 use tokio::sync::mpsc::UnboundedSender;
 
 pub const ANTHROPIC: &str = "anthropic";
@@ -62,6 +63,8 @@ struct Urls {
     gemini: String,
     auth: String,
     local: String,
+    /// Artificial Analysis, when a test stands in for it.
+    ratings: Option<String>,
 }
 
 impl Default for Urls {
@@ -72,6 +75,7 @@ impl Default for Urls {
             gemini: "https://generativelanguage.googleapis.com".into(),
             auth: "https://auth.openai.com".into(),
             local: ModelConfig::default().base_url,
+            ratings: None,
         }
     }
 }
@@ -122,6 +126,8 @@ pub struct Accounts {
     keys_hook: Mutex<Option<KeysHook>>,
     urls: Urls,
     state: Mutex<State>,
+    /// How Artificial Analysis rates each model, for `/model` to sort by.
+    ratings: Mutex<Ratings>,
     /// The plan's access token, which is renewed under whoever uses it.
     plan: Token,
     expires: Mutex<u64>,
@@ -150,6 +156,7 @@ impl Accounts {
         urls: Urls,
     ) -> anyhow::Result<Arc<Accounts>> {
         let file = dir.join("accounts.json");
+        let ratings = Mutex::new(Ratings::load(dir.join("ratings.json")));
         let saved = match std::fs::read_to_string(&file) {
             Ok(t) => serde_json::from_str(&t)
                 .with_context(|| format!("can't parse {}", file.display()))?,
@@ -166,6 +173,7 @@ impl Accounts {
                 .build()?,
             net: Arc::new(RealNet::new().map_err(|e| anyhow!(e))?),
             keys_hook: Mutex::new(None),
+            ratings,
             urls,
             state: Mutex::new(State {
                 saved,
@@ -328,6 +336,9 @@ impl Accounts {
             AccountAsk::Status => {
                 tokio::spawn(async move { me.look().await });
             }
+            AccountAsk::Key { provider, key } if provider == ratings::CONNECTOR => {
+                self.start(provider, async move { me.connect_ratings(key).await })
+            }
             AccountAsk::Key { provider, key } => self.start(provider.clone(), async move {
                 me.connect_key(&provider, key).await
             }),
@@ -479,6 +490,7 @@ impl Accounts {
                         .map(|o| ModelChoice {
                             id: o.id.clone(),
                             name: o.name.clone(),
+                            ..ModelChoice::default()
                         })
                         .collect(),
                 }
@@ -491,6 +503,11 @@ impl Accounts {
                 .filter(|a| !s.offered.contains_key(&a.provider))
                 .cloned(),
         );
+        let rated = self.ratings.lock().unwrap_or_else(|e| e.into_inner());
+        for m in connected.iter_mut().flat_map(|a| a.models.iter_mut()) {
+            m.rating = rated.get(&m.id);
+        }
+        drop(rated);
         thumbs_proto::Accounts {
             managed: self.managed,
             local: s.local,
@@ -514,7 +531,9 @@ impl Accounts {
 
     /// Looks for a local model and for keys in the shell, then says what
     /// there is.
-    async fn look(&self) {
+    async fn look(self: &Arc<Self>) {
+        let me = self.clone();
+        tokio::spawn(async move { me.rate().await });
         if !self.managed {
             return self.tell();
         }
@@ -539,6 +558,91 @@ impl Accounts {
             self.state().found = Some(found);
             self.tell();
         }
+    }
+
+    /// Reads Artificial Analysis's ratings again, when it's time and the
+    /// connector has a key.  A read that fails is said in the log and tried
+    /// again later; the snapshot answers meanwhile.
+    async fn rate(&self) {
+        let due = {
+            let mut r = self.ratings.lock().unwrap_or_else(|e| e.into_inner());
+            r.due(now())
+        };
+        if !due {
+            return;
+        }
+        let vault = self.vault.clone();
+        let has = tokio::task::spawn_blocking(move || vault.get(ratings::CONNECTOR, "token"));
+        if !matches!(has.await, Ok(Some(_))) {
+            return;
+        }
+        match self.read_ratings(self.vault.clone()).await {
+            Ok(pages) => self.keep_ratings(&pages),
+            Err(e) => eprintln!("thumbs: model ratings: {e:#}"),
+        }
+    }
+
+    fn keep_ratings(&self, pages: &[Value]) {
+        let kept = {
+            let mut r = self.ratings.lock().unwrap_or_else(|e| e.into_inner());
+            r.take(pages, now())
+        };
+        if let Err(e) = kept {
+            eprintln!("thumbs: couldn't keep the model ratings: {e}");
+        }
+        self.tell();
+    }
+
+    /// Every page of Artificial Analysis's free list, signed with what
+    /// `vault` holds for the connector.
+    async fn read_ratings(&self, vault: Arc<dyn Vault>) -> anyhow::Result<Vec<Value>> {
+        let mut pages = Vec::new();
+        for page in 1..=10 {
+            let (status, body) = thumbs_script::packed::run(
+                ratings::CONNECTOR,
+                "models",
+                serde_json::json!({"page": page}),
+                vault.clone(),
+                self.urls.ratings.as_deref(),
+                self.net.clone(),
+            )
+            .await
+            .map_err(|e| anyhow!("couldn't reach Artificial Analysis: {e}"))?;
+            match status {
+                200 => {}
+                401 | 403 => bail!(
+                    "Artificial Analysis didn't accept that key. Check it was copied whole and is still active."
+                ),
+                _ => bail!("Artificial Analysis answered {status}: {}", message(&body)),
+            }
+            let more = body["pagination"]["has_more"].as_bool() == Some(true);
+            pages.push(body);
+            if !more {
+                break;
+            }
+        }
+        Ok(pages)
+    }
+
+    /// Checks an Artificial Analysis key by reading the ratings with it,
+    /// and keeps both.
+    async fn connect_ratings(&self, key: Hidden) -> anyhow::Result<u64> {
+        let started = Instant::now();
+        let key = key.0.trim().to_string();
+        if key.is_empty() || !key.chars().all(|c| c.is_ascii_graphic()) {
+            bail!("that key has a space or line break in it: copy it again");
+        }
+        let trial = thumbs_script::auth::MemVault::default();
+        trial
+            .set(ratings::CONNECTOR, "token", &key)
+            .map_err(|e| anyhow!(e))?;
+        let pages = self.read_ratings(Arc::new(trial)).await?;
+        let vault = self.vault.clone();
+        tokio::task::spawn_blocking(move || vault.set(ratings::CONNECTOR, "token", &key))
+            .await?
+            .map_err(|e| anyhow!("couldn't save it: {e}"))?;
+        self.keep_ratings(&pages);
+        Ok(started.elapsed().as_millis() as u64)
     }
 
     /// Runs an attempt to connect, in place of any other under way.
@@ -1071,7 +1175,14 @@ fn choices<'a>(
             let id = m[id.as_str()].as_str()?.to_string();
             let name = m["display_name"].as_str().unwrap_or(&id);
             let name = name.strip_prefix("Claude ").unwrap_or(name).to_string();
-            Some((m, ModelChoice { id, name }))
+            Some((
+                m,
+                ModelChoice {
+                    id,
+                    name,
+                    ..ModelChoice::default()
+                },
+            ))
         })
 }
 
@@ -1141,6 +1252,7 @@ fn gemini_models(v: &Value) -> Vec<ModelChoice> {
             gemini_chat(id).then(|| ModelChoice {
                 id: id.into(),
                 name: gemini_name(id),
+                ..ModelChoice::default()
             })
         })
         .collect();

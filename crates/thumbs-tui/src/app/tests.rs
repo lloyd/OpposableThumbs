@@ -388,6 +388,7 @@ fn model_picks_any_providers_model() {
     let choice = |id: &str| ModelChoice {
         id: id.into(),
         name: id.into(),
+        ..ModelChoice::default()
     };
     app.apply(ServerMsg::Accounts(Box::new(Accounts {
         active: "claude".into(),
@@ -419,6 +420,41 @@ fn model_picks_any_providers_model() {
             model: "gemini-4-argon".into()
         }))]
     );
+}
+
+#[test]
+fn models_list_smartest_first_then_cheapest() {
+    let rated = |id: &str, intelligence: f64, cost: Option<f64>| ModelChoice {
+        id: id.into(),
+        name: id.into(),
+        rating: Some(thumbs_proto::Rating {
+            intelligence,
+            cost_per_task: cost,
+            ..Default::default()
+        }),
+    };
+    let a = Accounts {
+        connected: vec![Account {
+            provider: "p".into(),
+            models: vec![
+                ModelChoice {
+                    id: "unrated".into(),
+                    name: "unrated".into(),
+                    ..ModelChoice::default()
+                },
+                rated("dear", 55.0, Some(12.2)),
+                rated("dull", 24.0, Some(0.27)),
+                rated("cheap", 55.0, Some(3.8)),
+            ],
+            ..Account::default()
+        }],
+        ..Accounts::default()
+    };
+    let items = model_items(&a);
+    let order: Vec<&str> = items.iter().map(|i| i.label.as_str()).collect();
+    assert_eq!(order, ["cheap", "dear", "dull", "unrated"]);
+    assert_eq!(items[0].detail, "p · cheap · AA 55 · $3.80/task");
+    assert_eq!(items[1].detail, "p · dear · AA 55 · $12/task");
 }
 
 #[test]

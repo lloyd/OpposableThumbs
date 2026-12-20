@@ -11,6 +11,7 @@ mod config;
 mod icons;
 mod inspect;
 mod providers;
+mod ratings;
 mod replay;
 mod run;
 mod search;

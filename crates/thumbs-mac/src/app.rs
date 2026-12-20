@@ -2349,6 +2349,7 @@ mod tests {
         let models = ["Opus 5.5", "Sonnet 5.5", "Haiku 5.5"].map(|n| ModelChoice {
             id: format!("claude-{}", n.to_lowercase()),
             name: n.into(),
+            ..ModelChoice::default()
         });
         a.connected.push(Account {
             provider: "anthropic".into(),

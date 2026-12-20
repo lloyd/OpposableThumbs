@@ -8,6 +8,7 @@ use tokio::sync::mpsc::{UnboundedReceiver, unbounded_channel};
 
 const CLAUDE_KEY: &str = "sk-ant-api03-good-AbQx";
 const GEMINI_KEY: &str = "AIzaSyGoodGeminiKey-Xy9z";
+const RATINGS_KEY: &str = "aa_good_key_0001";
 
 /// Anthropic, OpenAI and its sign-in, all at one address.
 async fn services(rsa: Option<Arc<Rsa>>) -> (Urls, Arc<Mutex<Vec<String>>>) {
@@ -46,7 +47,24 @@ async fn services(rsa: Option<Arc<Rsa>>) -> (Urls, Arc<Mutex<Vec<String>>>) {
                 seen.lock().unwrap().push(text.clone());
                 let line = text.lines().next().unwrap().to_string();
                 let path = line.split(' ').nth(1).unwrap();
-                let (status, body) = if path == "/v1beta/openai/models" {
+                let (status, body) = if path.starts_with("/api/v2/language/models/free") {
+                    if !text.contains(&format!("x-api-key: {RATINGS_KEY}")) {
+                        (
+                            "401 Unauthorized",
+                            json!({"error": "invalid api key"}).to_string(),
+                        )
+                    } else if path.ends_with("page=2") {
+                        ("200 OK", json!({"pagination": {"has_more": false}, "data": [
+                            {"name": "Claude Haiku 5.5 (Max)", "evaluations": {"artificial_analysis_intelligence_index": 40},
+                             "pricing": {"price_1m_input_tokens": 1.0, "price_1m_output_tokens": 5.0}},
+                        ]}).to_string())
+                    } else {
+                        ("200 OK", json!({"intelligence_index_version": 5.1, "pagination": {"has_more": true}, "data": [
+                            {"name": "Claude Opus 5.5 (Max)", "evaluations": {"artificial_analysis_intelligence_index": 57},
+                             "artificial_analysis_intelligence_index_cost": {"cost_per_task": {"total_cost": 11.5}}},
+                        ]}).to_string())
+                    }
+                } else if path == "/v1beta/openai/models" {
                     if text.contains(&format!("Bearer {GEMINI_KEY}")) {
                         (
                             "200 OK",
@@ -161,6 +179,7 @@ async fn services(rsa: Option<Arc<Rsa>>) -> (Urls, Arc<Mutex<Vec<String>>>) {
         anthropic: base.clone(),
         openai: format!("{base}/v1"),
         gemini: base.clone(),
+        ratings: Some(base.clone()),
         auth: base,
         local: "http://127.0.0.1:9/v1".into(),
     };
@@ -419,6 +438,52 @@ async fn a_gemini_key_lists_its_chat_models_and_answers() {
     let named = a.model(Arc::new(Nobody), Some(GEMINI.into()));
     assert_eq!(named.name(), "gemini-3.5-flash-lite");
     assert_eq!(vault.get(SHELF, GEMINI).as_deref(), Some(GEMINI_KEY));
+}
+
+#[tokio::test]
+async fn a_ratings_key_rates_the_models_and_is_kept() {
+    let (urls, _) = services(None).await;
+    let dir = tempfile::tempdir().unwrap();
+    let vault = Arc::new(MemVault::default());
+    let a = Accounts::at(dir.path().into(), vault.clone(), true, urls).unwrap();
+    let (tx, mut rx) = unbounded_channel();
+    a.ask(
+        AccountAsk::Key {
+            provider: ANTHROPIC.into(),
+            key: Hidden(CLAUDE_KEY.into()),
+        },
+        tx.clone(),
+    );
+    let got = until(&mut rx, over).await;
+    let rated = |a: &thumbs_proto::Accounts, id: &str| {
+        let m = a.connected[0].models.iter().find(|m| m.id == id);
+        m.and_then(|m| m.rating.clone())
+    };
+    // Before a key, the snapshot in the tree rates them.
+    assert_eq!(rated(&got, "claude-opus-5-5").unwrap().intelligence, 55.0);
+
+    let key = |k: &str| AccountAsk::Key {
+        provider: ratings::CONNECTOR.into(),
+        key: Hidden(k.into()),
+    };
+    a.ask(key("aa_wrong"), tx.clone());
+    let got = until(&mut rx, over).await;
+    let why = got.attempt.unwrap().error.unwrap();
+    assert!(why.contains("didn't accept that key"), "{why}");
+    assert!(vault.get(ratings::CONNECTOR, "token").is_none());
+
+    a.ask(key(RATINGS_KEY), tx);
+    let got = until(&mut rx, over).await;
+    assert_eq!(got.attempt.as_ref().unwrap().error, None);
+    let opus = rated(&got, "claude-opus-5-5").unwrap();
+    assert_eq!((opus.intelligence, opus.cost_per_task), (57.0, Some(11.5)));
+    let haiku = rated(&got, "claude-haiku-5-5").unwrap();
+    assert_eq!((haiku.intelligence, haiku.output), (40.0, Some(5.0)));
+    assert_eq!(
+        vault.get(ratings::CONNECTOR, "token").as_deref(),
+        Some(RATINGS_KEY)
+    );
+    assert!(dir.path().join("ratings.json").is_file());
 }
 
 #[test]

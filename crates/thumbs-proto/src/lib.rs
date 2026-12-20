@@ -171,6 +171,28 @@ pub struct Account {
 pub struct ModelChoice {
     pub id: String,
     pub name: String,
+    /// How Artificial Analysis rates it, when they do.  The node fills it
+    /// in as it tells clients; it isn't kept.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rating: Option<Rating>,
+}
+
+/// A model's rating by Artificial Analysis (artificialanalysis.ai), whose
+/// terms ask that it be credited wherever it's shown.
+#[derive(Serialize, Deserialize, Clone, Debug, Default, PartialEq)]
+pub struct Rating {
+    /// Their Intelligence Index.
+    pub intelligence: f64,
+    /// US dollars for one task of the index, which counts what a model
+    /// writes as well as its price.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cost_per_task: Option<f64>,
+    /// US dollars per million input tokens.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub input: Option<f64>,
+    /// US dollars per million output tokens.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub output: Option<f64>,
 }
 
 #[derive(Serialize, Deserialize, Clone, Debug, Default, PartialEq)]

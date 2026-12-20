@@ -501,12 +501,13 @@ async fn node_stdio_speaks_the_protocol_and_exits_when_stdin_closes() {
     // five for an API: adapter_map, api_map, adapter_ops, tool_save, sign_in,
     // code mode's code_run and code_save, the researcher's five:
     // adapter_research, credential_ask, note, fetch, site_scan,
-    // browser_teach, and the packed connectors' eleven: six tools and three
-    // building blocks for GitHub, and what Anthropic and OpenAI have cost.
+    // browser_teach, and the packed connectors' twelve: six tools and three
+    // building blocks for GitHub, what Anthropic and OpenAI have cost, and
+    // Artificial Analysis's model ratings.
     // Eight of those, the tools that map a site, are the researcher's
     // alone: a person's session doesn't list them.
     let names = tool_names(&fake.requests()[0]);
-    assert_eq!(names.len(), 38);
+    assert_eq!(names.len(), 39);
     for hidden in ["api_map", "adapter_map", "adapter_ops", "adapter_test"] {
         assert!(!names.iter().any(|n| n == hidden), "{hidden} is listed");
     }

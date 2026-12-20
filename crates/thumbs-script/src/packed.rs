@@ -1,5 +1,5 @@
 //! The connectors that ship in the binary (rule 34): GitHub, Anthropic,
-//! OpenAI and Gemini, which a node always has, and `web`, which the harness itself
+//! OpenAI, Gemini and Artificial Analysis, which a node always has, and `web`, which the harness itself
 //! reads public pages through.  A packed connector's hosts, sign-in and
 //! tools are fixed: what a user or an agent saves under the same name can
 //! add operations and tools, and can't change where its token goes.
@@ -54,6 +54,11 @@ pub const ALL: &[Packed] = &[
         tools: &[("spend", lua!("openai/tools/spend.lua"))],
     },
     Packed {
+        name: "artificialanalysis",
+        manifest: lua!("artificialanalysis/adapter.lua"),
+        tools: &[("ratings", lua!("artificialanalysis/tools/ratings.lua"))],
+    },
+    Packed {
         name: "gemini",
         manifest: lua!("gemini/adapter.lua"),
         tools: &[],
@@ -100,13 +105,28 @@ pub async fn models(
 ) -> Result<(u16, Json), String> {
     let vault = MemVault::default();
     vault.set(provider, "token", key)?;
-    let mut a = Adapter::packed(provider, net, Arc::new(vault), &BTreeMap::new()).await?;
+    let args = json!({"limit": 100});
+    run(provider, "models", args, Arc::new(vault), base, net).await
+}
+
+/// Runs operation `op` of packed connector `name`, signed with what `vault`
+/// holds for it: the status and the body.  `base` stands in for the
+/// service in a test.
+pub async fn run(
+    name: &str,
+    op: &str,
+    args: Json,
+    vault: Arc<dyn Vault>,
+    base: Option<&str>,
+    net: Arc<dyn Net>,
+) -> Result<(u16, Json), String> {
+    let mut a = Adapter::packed(name, net, vault, &BTreeMap::new()).await?;
     if let Some(base) = base {
         let host = base.split("://").nth(1).unwrap_or(base).to_string();
         a.connect.manifest.hosts = vec![host];
         a.spec.base_url = base.to_string();
     }
-    call(&a, "models", json!({"limit": 100})).await
+    call(&a, op, args).await
 }
 
 /// Whether the site takes `token`, asked the way the manifest's `check` says.
