@@ -47,7 +47,7 @@ enum Cmd {
     Node(serve::NodeArgs),
     /// One headless turn: assistant text streams to stderr, the answer to stdout
     Run(run::RunArgs),
-    /// Connects an Anthropic or OpenAI key, or a ChatGPT plan
+    /// Connects an Anthropic, OpenAI or Gemini key, or a ChatGPT plan
     Login,
     /// Removes a connected account
     Logout,

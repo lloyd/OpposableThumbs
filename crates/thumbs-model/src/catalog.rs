@@ -155,7 +155,7 @@ fn vertex(v: &Value) -> Vec<Listed> {
 
 /// `gemini-<version>-<variant>`, where no part of the variant says it's for
 /// something other than chat, and no snapshot date or number ends it.
-fn gemini_chat(id: &str) -> bool {
+pub fn gemini_chat(id: &str) -> bool {
     const NOT_CHAT: &[&str] = &[
         "tts",
         "image",
@@ -184,7 +184,7 @@ fn gemini_chat(id: &str) -> bool {
         && !variant.last().is_some_and(snapshot)
 }
 
-fn gemini_name(id: &str) -> String {
+pub fn gemini_name(id: &str) -> String {
     id.split('-')
         .map(|p| {
             let mut c = p.chars();

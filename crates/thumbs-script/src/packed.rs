@@ -1,5 +1,5 @@
-//! The connectors that ship in the binary (rule 34): GitHub, Anthropic and
-//! OpenAI, which a node always has, and `web`, which the harness itself
+//! The connectors that ship in the binary (rule 34): GitHub, Anthropic,
+//! OpenAI and Gemini, which a node always has, and `web`, which the harness itself
 //! reads public pages through.  A packed connector's hosts, sign-in and
 //! tools are fixed: what a user or an agent saves under the same name can
 //! add operations and tools, and can't change where its token goes.
@@ -52,6 +52,11 @@ pub const ALL: &[Packed] = &[
         name: "openai",
         manifest: lua!("openai/adapter.lua"),
         tools: &[("spend", lua!("openai/tools/spend.lua"))],
+    },
+    Packed {
+        name: "gemini",
+        manifest: lua!("gemini/adapter.lua"),
+        tools: &[],
     },
 ];
 

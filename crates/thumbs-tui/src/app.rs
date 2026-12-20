@@ -24,7 +24,7 @@ pub const COMMANDS: &[(&str, &str)] = &[
     ("/help", "Show help"),
     (
         "/login",
-        "Connect an Anthropic or OpenAI key, or a ChatGPT plan",
+        "Connect an Anthropic, OpenAI or Gemini key, or a ChatGPT plan",
     ),
     ("/logout", "Remove a connected account"),
     ("/mcp", "Show the MCP servers and their tools"),
@@ -1107,6 +1107,7 @@ impl App {
                 m.items = vec![
                     item("Anthropic API key", "anthropic"),
                     item("OpenAI API key", "openai"),
+                    item("Gemini API key, from Google AI Studio", "gemini"),
                     item("ChatGPT plan, in your browser", "chatgpt"),
                 ];
                 self.menu = Some(m);

@@ -1,5 +1,5 @@
-//! The model accounts a user connects: an Anthropic or OpenAI API key, or a
-//! ChatGPT plan.  Keys and tokens live in the vault (rule 28); which account
+//! The model accounts a user connects: an Anthropic, OpenAI or Gemini API
+//! key, or a ChatGPT plan.  Keys and tokens live in the vault (rule 28); which account
 //! answers, and with which model, is in `~/.thumbs/accounts.json`.  A config
 //! that names a model wins, and then none of this is used.
 
@@ -29,6 +29,7 @@ use tokio::sync::mpsc::UnboundedSender;
 pub const ANTHROPIC: &str = "anthropic";
 pub const OPENAI: &str = "openai";
 pub const CHATGPT: &str = "chatgpt";
+pub const GEMINI: &str = "gemini";
 
 /// Marks a model config nobody chose, which a connected account answers for.
 const MARK: &str = "account";
@@ -58,6 +59,7 @@ pub fn marked(cfg: &ModelConfig) -> bool {
 struct Urls {
     anthropic: String,
     openai: String,
+    gemini: String,
     auth: String,
     local: String,
 }
@@ -67,6 +69,7 @@ impl Default for Urls {
         Urls {
             anthropic: "https://api.anthropic.com".into(),
             openai: "https://api.openai.com/v1".into(),
+            gemini: "https://generativelanguage.googleapis.com".into(),
             auth: "https://auth.openai.com".into(),
             local: ModelConfig::default().base_url,
         }
@@ -681,6 +684,7 @@ impl Accounts {
     async fn models(&self, provider: &str, key: &Hidden) -> anyhow::Result<Vec<ModelChoice>> {
         let (connector, at) = match provider {
             ANTHROPIC => (ANTHROPIC, self.urls.anthropic.as_str()),
+            GEMINI => (GEMINI, self.urls.gemini.as_str()),
             _ => (OPENAI, self.urls.openai.trim_end_matches("/v1")),
         };
         // Only a test's services are anywhere but where the connector says.
@@ -690,7 +694,11 @@ impl Accounts {
             .map_err(|e| anyhow!("couldn't reach {}: {e}", brand(provider)))?;
         match status {
             200 => {}
-            401 => bail!(
+            400 if message(&v).contains("API key not valid") => bail!(
+                "{} didn't accept that key. Check it was copied whole and is still active.",
+                brand(provider)
+            ),
+            401 | 403 => bail!(
                 "{} didn't accept that key. Check it was copied whole and is still active.",
                 brand(provider)
             ),
@@ -699,6 +707,7 @@ impl Accounts {
         let models = match provider {
             ANTHROPIC => claude_models(&v),
             CHATGPT => plan_models(&v),
+            GEMINI => gemini_models(&v),
             _ => gpt_models(&v),
         };
         if models.is_empty() {
@@ -745,6 +754,19 @@ impl Accounts {
         token: Token,
         max_tokens: Option<u32>,
     ) -> anyhow::Result<Arc<dyn Model>> {
+        if provider == GEMINI {
+            let key = token.read().unwrap_or_else(|e| e.into_inner()).clone();
+            // Gemini speaks chat completions as OpenAI does, with its thought
+            // signatures carried on the tool calls.
+            return thumbs_model::from_settings(&ModelSettings {
+                kind: "openai".into(),
+                base_url: format!("{}/v1beta/openai", self.urls.gemini),
+                model: model.into(),
+                api_key: Some(key),
+                max_tokens,
+                ..ModelSettings::default()
+            });
+        }
         if provider != ANTHROPIC {
             let plan = provider == CHATGPT;
             return Ok(Arc::new(Responses::new(
@@ -863,6 +885,7 @@ fn brand(provider: &str) -> &'static str {
     match provider {
         ANTHROPIC => "Anthropic",
         CHATGPT => "ChatGPT",
+        GEMINI => "Gemini",
         _ => "OpenAI",
     }
 }
@@ -885,7 +908,11 @@ fn plain(provider: &str, e: anyhow::Error) -> anyhow::Error {
         anyhow!(
             "the key works, but its account has no credit. Add some under Billing at platform.openai.com"
         )
-    } else if has("401 Unauthorized") {
+    } else if provider == GEMINI && has("RESOURCE_EXHAUSTED") {
+        anyhow!(
+            "the Gemini key works, but it's out of quota for this model. See https://aistudio.google.com/usage, or pick another model under Models"
+        )
+    } else if has("401 Unauthorized") || (provider == GEMINI && has("API key not valid")) {
         anyhow!(
             "{} didn't accept the sign-in: connect it again under Models",
             brand(provider)
@@ -907,7 +934,14 @@ fn looks_right(provider: &str, key: &str) -> anyhow::Result<()> {
         OPENAI if !key.starts_with("sk-") => {
             bail!("that isn't an OpenAI key: they start with sk-")
         }
-        ANTHROPIC | OPENAI => {}
+        GEMINI if claude || key.starts_with("sk-") => {
+            bail!("that's an Anthropic or OpenAI key, not a Gemini one")
+        }
+        // AI Studio's keys start AQ. now, and with AIza before.
+        GEMINI if !key.starts_with("AQ.") && !key.starts_with("AIza") => {
+            bail!("that isn't a Gemini API key: they start with AQ. or AIza")
+        }
+        ANTHROPIC | OPENAI | GEMINI => {}
         _ => bail!("{provider:?} doesn't take a key"),
     }
     if !key.chars().all(|c| c.is_ascii_graphic()) {
@@ -921,8 +955,9 @@ fn ends(key: &str) -> String {
     key.chars().skip(n.saturating_sub(4)).collect()
 }
 
-/// What an error body says.
+/// What an error body says.  Gemini's comes in a list of one.
 fn message(v: &Value) -> String {
+    let v = v.get(0).unwrap_or(v);
     [
         &v["error"]["message"],
         &v["error_description"],
@@ -1002,21 +1037,56 @@ fn gpt_models(v: &Value) -> Vec<ModelChoice> {
     all.into_iter().map(|(_, _, c)| c).take(12).collect()
 }
 
+/// The Gemini models of a key that chat, newest first, and Pro ahead of
+/// Flash ahead of Flash-Lite within a version.
+fn gemini_models(v: &Value) -> Vec<ModelChoice> {
+    use thumbs_model::catalog::{gemini_chat, gemini_name, version};
+    let tier = |id: &str| match () {
+        _ if id.contains("lite") => 2,
+        _ if id.contains("pro") => 0,
+        _ => 1,
+    };
+    let mut all: Vec<ModelChoice> = v["data"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|m| {
+            let id = m["id"].as_str()?;
+            let id = id.strip_prefix("models/").unwrap_or(id);
+            gemini_chat(id).then(|| ModelChoice {
+                id: id.into(),
+                name: gemini_name(id),
+            })
+        })
+        .collect();
+    all.sort_by_key(|m| {
+        let mut v = version(&m.id);
+        v.truncate(2);
+        (std::cmp::Reverse(v), tier(&m.id), m.id.clone())
+    });
+    all.dedup_by(|a, b| a.id == b.id);
+    all.truncate(12);
+    all
+}
+
 /// API keys the user's shell exports.  The app doesn't start in one, so its
 /// profile is read; zsh's exports are often in .zshrc, which only an
 /// interactive shell reads, and one with no terminal may stop.
 async fn shell_keys() -> Vec<(FoundKey, Hidden)> {
-    const VARS: [(&str, &str); 2] = [(ANTHROPIC, "ANTHROPIC_API_KEY"), (OPENAI, "OPENAI_API_KEY")];
+    const VARS: [(&str, &str); 4] = [
+        (ANTHROPIC, "ANTHROPIC_API_KEY"),
+        (OPENAI, "OPENAI_API_KEY"),
+        (GEMINI, "GEMINI_API_KEY"),
+        (GEMINI, "GOOGLE_API_KEY"),
+    ];
     let shell = std::env::var("SHELL").unwrap_or_else(|_| "/bin/zsh".into());
     let rc = if shell.ends_with("zsh") {
         "[ -f ~/.zshrc ] && . ~/.zshrc >/dev/null 2>&1; "
     } else {
         ""
     };
-    let script = format!(
-        "{rc}printf '\\n%s\\n%s\\n' \"${}\" \"${}\"",
-        VARS[0].1, VARS[1].1
-    );
+    let vars: String = VARS.iter().map(|(_, v)| format!(" \"${v}\"")).collect();
+    let script = format!("{rc}printf '\\n{}'{vars}", "%s\\n".repeat(VARS.len()));
     let out = tokio::process::Command::new(shell)
         .args(["-l", "-c", &script])
         .stdin(std::process::Stdio::null())
@@ -1027,11 +1097,15 @@ async fn shell_keys() -> Vec<(FoundKey, Hidden)> {
         Ok(Ok(o)) => String::from_utf8_lossy(&o.stdout).into_owned(),
         _ => String::new(),
     };
-    let mut lines: Vec<&str> = text.lines().rev().take(2).collect();
+    let mut lines: Vec<&str> = text.lines().rev().take(VARS.len()).collect();
     lines.reverse();
-    VARS.iter()
-        .enumerate()
-        .filter_map(|(i, (provider, var))| {
+    let mut found: Vec<(FoundKey, Hidden)> = Vec::new();
+    for (i, (provider, var)) in VARS.iter().enumerate() {
+        // GEMINI_API_KEY wins over GOOGLE_API_KEY, as Google's SDKs have it.
+        if found.iter().any(|(f, _)| f.provider == *provider) {
+            continue;
+        }
+        let key = (|| {
             let key = std::env::var(var).ok().filter(|k| !k.is_empty());
             let key = key.or_else(|| lines.get(i).map(|l| l.trim().to_string()))?;
             looks_right(provider, &key).ok()?;
@@ -1041,8 +1115,10 @@ async fn shell_keys() -> Vec<(FoundKey, Hidden)> {
                 ends: ends(&key),
             };
             Some((found, Hidden(key)))
-        })
-        .collect()
+        })();
+        found.extend(key);
+    }
+    found
 }
 
 fn now() -> u64 {

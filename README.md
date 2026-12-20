@@ -176,9 +176,9 @@ Typing while the agent works steers it, and urgent cuts off the model call in fl
 
 ### Connecting a model
 
-With no `[model]` in the config, the Mac app opens on Connect a model: a ChatGPT plan (you approve it in your browser), an Anthropic API key or an OpenAI one.  The node lists its models through the `anthropic` or `openai` connector, checks it with a real request, keeps it in the vault (rule 28) and answers with it from the next message on, in sessions already open too.  Which account and model answer is in `~/.thumbs/accounts.json`; the sidebar's foot opens Models, to change it.  With nothing connected, a node uses the local reference model.  A config or flag that names a model wins over all of this.
+With no `[model]` in the config, the Mac app opens on Connect a model: a ChatGPT plan (you approve it in your browser), an Anthropic API key or an OpenAI one; Models and the TUI's `/login` take a Gemini API key from Google AI Studio too, which answers through Gemini's OpenAI-compatible endpoint.  The node lists its models through the `anthropic`, `openai` or `gemini` connector, checks it with a real request, keeps it in the vault (rule 28) and answers with it from the next message on, in sessions already open too.  Which account and model answer is in `~/.thumbs/accounts.json`; the sidebar's foot opens Models, to change it.  With nothing connected, a node uses the local reference model.  A config or flag that names a model wins over all of this.
 
-A key the user's shell exports is offered, and not used until they say so.  Claude's Pro and Max plans only sign in to Anthropic's own apps, so Claude takes a key.
+A key the user's shell exports (`ANTHROPIC_API_KEY`, `OPENAI_API_KEY`, `GEMINI_API_KEY` or `GOOGLE_API_KEY`) is offered, and not used until they say so.  Claude's Pro and Max plans only sign in to Anthropic's own apps, so Claude takes a key.
 
 ### Credentials
 

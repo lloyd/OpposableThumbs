@@ -7,6 +7,7 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::sync::mpsc::{UnboundedReceiver, unbounded_channel};
 
 const CLAUDE_KEY: &str = "sk-ant-api03-good-AbQx";
+const GEMINI_KEY: &str = "AIzaSyGoodGeminiKey-Xy9z";
 
 /// Anthropic, OpenAI and its sign-in, all at one address.
 async fn services(rsa: Option<Arc<Rsa>>) -> (Urls, Arc<Mutex<Vec<String>>>) {
@@ -45,8 +46,31 @@ async fn services(rsa: Option<Arc<Rsa>>) -> (Urls, Arc<Mutex<Vec<String>>>) {
                 seen.lock().unwrap().push(text.clone());
                 let line = text.lines().next().unwrap().to_string();
                 let path = line.split(' ').nth(1).unwrap();
-                let (status, body) = if path.starts_with("/v1/models") && text.contains("x-api-key")
-                {
+                let (status, body) = if path == "/v1beta/openai/models" {
+                    if text.contains(&format!("Bearer {GEMINI_KEY}")) {
+                        (
+                            "200 OK",
+                            json!({"object": "list", "data": [
+                                {"id": "models/gemini-3-flash"},
+                                {"id": "models/gemini-3.5-flash-lite"},
+                                {"id": "models/gemini-3.5-pro"},
+                                {"id": "models/gemini-3.5-flash"},
+                                {"id": "models/gemini-embedding-2"},
+                                {"id": "models/gemini-2.5-flash-preview-09-2025"},
+                                {"id": "models/imagen-4.0-generate-001"},
+                            ]})
+                            .to_string(),
+                        )
+                    } else {
+                        ("400 Bad Request", json!([{"error": {"code": 400, "message": "API key not valid. Please pass a valid API key.", "status": "INVALID_ARGUMENT"}}]).to_string())
+                    }
+                } else if path == "/v1beta/openai/chat/completions" {
+                    ("200 OK", [
+                        json!({"choices": [{"index": 0, "delta": {"role": "assistant", "content": "from gemini"}}]}).to_string(),
+                        json!({"choices": [{"index": 0, "delta": {}, "finish_reason": "stop"}]}).to_string(),
+                        "[DONE]".to_string(),
+                    ].iter().map(|e| format!("data: {e}\n\n")).collect())
+                } else if path.starts_with("/v1/models") && text.contains("x-api-key") {
                     if text.contains(CLAUDE_KEY) {
                         (
                             "200 OK",
@@ -128,6 +152,7 @@ async fn services(rsa: Option<Arc<Rsa>>) -> (Urls, Arc<Mutex<Vec<String>>>) {
     let urls = Urls {
         anthropic: base.clone(),
         openai: format!("{base}/v1"),
+        gemini: base.clone(),
         auth: base,
         local: "http://127.0.0.1:9/v1".into(),
     };
@@ -340,8 +365,56 @@ async fn signing_in_with_chatgpt_spends_the_plan_and_renews() {
     );
 }
 
+#[tokio::test]
+async fn a_gemini_key_lists_its_chat_models_and_answers() {
+    let (urls, _) = services(None).await;
+    let dir = tempfile::tempdir().unwrap();
+    let vault = Arc::new(MemVault::default());
+    let a = Accounts::at(dir.path().into(), vault.clone(), true, urls).unwrap();
+    let m = a.model(Arc::new(Nobody), None);
+    let (tx, mut rx) = unbounded_channel();
+    let key = |k: &str| AccountAsk::Key {
+        provider: GEMINI.into(),
+        key: Hidden(k.into()),
+    };
+    a.ask(key("AIzaSyWrongKey"), tx.clone());
+    let got = until(&mut rx, over).await;
+    let why = got.attempt.unwrap().error.unwrap();
+    assert!(why.contains("Gemini didn't accept that key"), "{why}");
+    assert!(vault.get(SHELF, GEMINI).is_none());
+
+    a.ask(key(GEMINI_KEY), tx);
+    let got = until(&mut rx, over).await;
+    assert_eq!(got.attempt.unwrap().error, None);
+    assert_eq!(got.active, GEMINI);
+    let ids: Vec<&str> = got.connected[0]
+        .models
+        .iter()
+        .map(|m| m.id.as_str())
+        .collect();
+    assert_eq!(
+        ids,
+        [
+            "gemini-3.5-pro",
+            "gemini-3.5-flash",
+            "gemini-3.5-flash-lite",
+            "gemini-3-flash"
+        ]
+    );
+    assert_eq!(got.connected[0].models[0].name, "Gemini 3.5 Pro");
+    assert_eq!(got.connected[0].label, "key ends Xy9z");
+    assert_eq!(say(&m).await.unwrap(), "from gemini");
+    assert_eq!(vault.get(SHELF, GEMINI).as_deref(), Some(GEMINI_KEY));
+}
+
 #[test]
 fn a_key_in_the_wrong_place_is_never_sent() {
+    assert!(looks_right(GEMINI, GEMINI_KEY).is_ok());
+    assert!(looks_right(GEMINI, "AQ.Ab8RN6-new-style-key").is_ok());
+    assert!(looks_right(GEMINI, "ya29.an-oauth-token").is_err());
+    assert!(looks_right(GEMINI, CLAUDE_KEY).is_err());
+    assert!(looks_right(GEMINI, "sk-proj-abc").is_err());
+    assert!(looks_right(OPENAI, GEMINI_KEY).is_err());
     assert!(looks_right(ANTHROPIC, CLAUDE_KEY).is_ok());
     assert!(looks_right(OPENAI, "sk-proj-abc").is_ok());
     assert!(looks_right(OPENAI, CLAUDE_KEY).is_err());

@@ -101,7 +101,7 @@ pub enum ClientMsg {
 }
 
 /// What a client asks of the node's model accounts.  A provider is
-/// `anthropic`, `openai` (both API keys) or `chatgpt` (a plan).
+/// `anthropic`, `openai`, `gemini` (API keys) or `chatgpt` (a plan).
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
 #[serde(tag = "ask", rename_all = "snake_case")]
 pub enum AccountAsk {

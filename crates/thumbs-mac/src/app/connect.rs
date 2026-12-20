@@ -15,6 +15,7 @@ use super::{ACCENT, App, BONE, BORDER, COPPER, ERR, MUTED, TEXT, USER_FILL, View
 const ANTHROPIC: &str = "anthropic";
 const OPENAI: &str = "openai";
 const CHATGPT: &str = "chatgpt";
+const GEMINI: &str = "gemini";
 const READY: Color32 = Color32::from_rgb(0x35, 0x5c, 0x3d);
 const COLUMN: f32 = 760.0;
 const LH: f32 = 21.0;
@@ -45,7 +46,8 @@ struct Words {
     title: &'static str,
     how: &'static str,
     looks: &'static str,
-    prefix: &'static str,
+    /// How its keys start, the newest kind first.
+    prefix: &'static [&'static str],
     keys: &'static str,
     limits: &'static str,
     limits_label: &'static str,
@@ -57,17 +59,27 @@ fn words(provider: &str) -> Words {
             title: "Add your Claude API key",
             how: "In Console: API keys \u{203a} Create key \u{203a} Copy",
             looks: "Looks like an Anthropic key",
-            prefix: "sk-ant-",
+            prefix: &["sk-ant-"],
             keys: "https://platform.claude.com/settings/keys",
             limits: "https://platform.claude.com/settings/limits",
             limits_label: "Set a spend limit in Console \u{2197}",
+        }
+    } else if provider == GEMINI {
+        Words {
+            title: "Add your Gemini API key",
+            how: "In Google AI Studio: Get API key \u{203a} Create API key \u{203a} Copy",
+            looks: "Looks like a Gemini key",
+            prefix: &["AQ.", "AIza"],
+            keys: "https://aistudio.google.com/apikey",
+            limits: "https://aistudio.google.com/usage",
+            limits_label: "See usage and limits in AI Studio \u{2197}",
         }
     } else {
         Words {
             title: "Add your OpenAI API key",
             how: "On the OpenAI Platform: API keys \u{203a} Create \u{203a} Copy",
             looks: "Looks like an OpenAI key",
-            prefix: "sk-",
+            prefix: &["sk-"],
             keys: "https://platform.openai.com/api-keys",
             limits: "https://platform.openai.com/settings/organization/limits",
             limits_label: "Set a spend limit on OpenAI \u{2197}",
@@ -82,6 +94,7 @@ fn name_of(provider: &str) -> String {
         ANTHROPIC => "Claude".into(),
         CHATGPT => "ChatGPT".into(),
         OPENAI => "OpenAI".into(),
+        GEMINI => "Gemini".into(),
         other => other.into(),
     }
 }
@@ -373,7 +386,7 @@ impl App {
             para(ui, sans(13.0, 500.0), "API key", TEXT, LH);
             ui.add_space(6.0);
             let id = Id::new("connect-key");
-            let looks = s.key.trim().starts_with(w.prefix);
+            let looks = w.prefix.iter().any(|p| s.key.trim().starts_with(p));
             let field = ui
                 .scope(|ui| {
                     let line = Stroke::new(1.0, if looks { READY } else { FIELD_LINE });
@@ -386,7 +399,7 @@ impl App {
                         egui::TextEdit::singleline(&mut s.key)
                             .id(id)
                             .password(true)
-                            .hint_text(format!("{}\u{2026}", w.prefix))
+                            .hint_text(format!("{}\u{2026}", w.prefix[0]))
                             .desired_width(f32::INFINITY)
                             .margin(Margin::symmetric(12, 10)),
                     )
@@ -397,7 +410,8 @@ impl App {
                 field.request_focus();
             }
             // A whole key that lands at once was pasted: check it now.
-            let pasted = s.key.len() > before.len() + 30 && s.key.trim().starts_with(w.prefix);
+            let looks = w.prefix.iter().any(|p| s.key.trim().starts_with(p));
+            let pasted = s.key.len() > before.len() + 30 && looks;
             if !busy && !s.key.trim().is_empty() && (entered || pasted) {
                 out.check = true;
             }
@@ -543,7 +557,7 @@ impl App {
             return;
         }
         const ROW: f32 = 81.0;
-        const KINDS: [&str; 3] = [ANTHROPIC, CHATGPT, OPENAI];
+        const KINDS: [&str; 4] = [ANTHROPIC, CHATGPT, OPENAI, GEMINI];
         // The config's providers come first, as they answer before any account.
         let configured: Vec<&str> = a
             .connected
@@ -588,10 +602,11 @@ impl App {
             ANTHROPIC => "Claude API key",
             CHATGPT => "ChatGPT plan",
             OPENAI => "OpenAI API key",
+            GEMINI => "Gemini API key",
             other => other,
         };
         // A provider from the config is the config's to change.
-        let fixed = [ANTHROPIC, CHATGPT, OPENAI].contains(&provider);
+        let fixed = [ANTHROPIC, CHATGPT, OPENAI, GEMINI].contains(&provider);
         let top = r.top() + 19.0;
         let mut edge = r.right() - 20.0;
         let button = |ui: &mut egui::Ui, edge: &mut f32, label: &str, look: Look| {
@@ -605,6 +620,7 @@ impl App {
             let detail = match provider {
                 ANTHROPIC => "Pay as you go through the Claude Console",
                 CHATGPT => "Your plan's included usage, on Plus or Pro",
+                GEMINI => "Free tier or pay as you go through Google AI Studio",
                 _ => "Pay as you go through the OpenAI Platform",
             };
             let label = if provider == CHATGPT {
