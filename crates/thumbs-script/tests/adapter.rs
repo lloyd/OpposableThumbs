@@ -429,3 +429,36 @@ async fn a_tool_thumbs_made_deletes_and_its_adapter_still_loads() {
         .unwrap();
     assert!(own.forget().is_err(), "{} deleted itself", own.spec().name);
 }
+
+#[tokio::test]
+async fn a_query_name_no_model_takes_gets_a_name_it_does() {
+    let d = tempfile::tempdir().unwrap();
+    let src = "return {name = 'g', hosts = {'api.example.com'}, base_url = 'https://api.example.com', \
+               operations = {list = {path = '/x', query = {'$.xgafv', 'group_by[]', 'page'}}}}";
+    std::fs::write(d.path().join("adapter.lua"), src).unwrap();
+    let net = Arc::new(FakeNet::new(vec![fixture(
+        "https://api.example.com/x?$.xgafv=2&group_by[]=day",
+        json!({"ok": true}),
+    )]));
+    let a = Adapter::load(d.path(), net, Arc::new(MemVault::default()))
+        .await
+        .unwrap();
+    let op = &a.spec.operations["list"];
+    let names: Vec<String> = a.operation_schema(op)["properties"]
+        .as_object()
+        .unwrap()
+        .keys()
+        .cloned()
+        .collect();
+    assert_eq!(names, ["_.xgafv", "group_by__", "page"]);
+    let all = tools(Adapters::new([a]));
+    let r = find(&all, "g_list")
+        .call(
+            cx(Arc::new(Rec::default())),
+            json!({"_.xgafv": "2", "group_by__": "day"}),
+        )
+        .await;
+    assert!(r.ok, "{}", r.content);
+    let v: Json = serde_json::from_str(&r.content).unwrap();
+    assert_eq!(v["body"], json!({"ok": true}));
+}

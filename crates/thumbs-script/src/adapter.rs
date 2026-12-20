@@ -467,10 +467,11 @@ impl Adapter {
         if !op.graphql.is_empty() {
             return graphql_fn(&format!("{base}{}", op.path), op);
         }
+        // Each query name as it's sent, and as a tool's input names it.
         let query = op
             .query
             .iter()
-            .map(|q| lua_str(q))
+            .map(|q| format!("{{{}, {}}}", lua_str(q), lua_str(&arg_name(q))))
             .collect::<Vec<_>>()
             .join(", ");
         let headers = op
@@ -480,7 +481,7 @@ impl Adapter {
             .collect::<Vec<_>>()
             .join(", ");
         format!(
-            r#"function(args) args = args or {{}} local function enc(s) return (string.gsub(tostring(s), "[^%w%-%._~]", function(c) return string.format("%%%02X", string.byte(c)) end)) end local path = string.gsub({path}, "{{([%w_]+)}}", function(k) return enc(args[k]) end) local q = "" for _, k in ipairs({{{query}}}) do if args[k] ~= nil then q = q .. (q == "" and "?" or "&") .. k .. "=" .. enc(args[k]) end end local req = {{method = {method}, url = {base} .. path .. q, headers = {{{headers}}}}} if args.body ~= nil then req.body = json.encode(args.body) req.headers["Content-Type"] = "application/json" end local r = http.send(req) local ok, data = pcall(json.decode, r.body) return {{status = r.status, body = ok and data or r.body}} end"#,
+            r#"function(args) args = args or {{}} local function enc(s) return (string.gsub(tostring(s), "[^%w%-%._~]", function(c) return string.format("%%%02X", string.byte(c)) end)) end local path = string.gsub({path}, "{{([%w_]+)}}", function(k) return enc(args[k]) end) local q = "" for _, p in ipairs({{{query}}}) do local k, v = p[1], args[p[2]] if v == nil then v = args[p[1]] end if v ~= nil then q = q .. (q == "" and "?" or "&") .. k .. "=" .. enc(v) end end local req = {{method = {method}, url = {base} .. path .. q, headers = {{{headers}}}}} if args.body ~= nil then req.body = json.encode(args.body) req.headers["Content-Type"] = "application/json" end local r = http.send(req) local ok, data = pcall(json.decode, r.body) return {{status = r.status, body = ok and data or r.body}} end"#,
             path = lua_str(&op.path),
             method = lua_str(&op.method),
             base = lua_str(base),
@@ -567,7 +568,7 @@ impl Adapter {
             rest = &rest[i + j + 1..];
         }
         for q in &op.query {
-            props.insert(q.clone(), json!({"type": "string"}));
+            props.insert(arg_name(q), json!({"type": "string"}));
         }
         if op.method != "GET" {
             props.insert(
@@ -630,6 +631,20 @@ fn graphql_type(ty: &str) -> Json {
 }
 
 /// A Lua string literal for `s`.
+/// A query name as a tool's input can name it: models take only letters,
+/// digits, `_`, `.` and `-`, up to 64 of them, and an API may use others
+/// (Google's `$.xgafv`, a Rails-style `group_by[]`).  A script may use the
+/// name as sent too.
+pub fn arg_name(q: &str) -> String {
+    let ok = |c: char| c.is_ascii_alphanumeric() || matches!(c, '_' | '.' | '-');
+    let name: String = q
+        .chars()
+        .map(|c| if ok(c) { c } else { '_' })
+        .take(64)
+        .collect();
+    if name.is_empty() { "_".into() } else { name }
+}
+
 pub fn lua_str(s: &str) -> String {
     let mut out = String::from("\"");
     for b in s.bytes() {
