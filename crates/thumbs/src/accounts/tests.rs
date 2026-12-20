@@ -391,7 +391,7 @@ async fn a_gemini_key_lists_its_chat_models_and_answers() {
     assert!(why.contains("Gemini didn't accept that key"), "{why}");
     assert!(vault.get(SHELF, GEMINI).is_none());
 
-    a.ask(key(GEMINI_KEY), tx);
+    a.ask(key(GEMINI_KEY), tx.clone());
     let got = until(&mut rx, over).await;
     assert_eq!(got.attempt.unwrap().error, None);
     assert_eq!(got.active, GEMINI);
@@ -407,6 +407,17 @@ async fn a_gemini_key_lists_its_chat_models_and_answers() {
     assert_eq!(got.connected[0].models[0].name, "Gemini 3.5 Flash");
     assert_eq!(got.connected[0].label, "key ends Xy9z");
     assert_eq!(say(&m).await.unwrap(), "from gemini");
+    // Its name means the model it answers with, not the first it lists.
+    a.ask(
+        AccountAsk::Use {
+            provider: GEMINI.into(),
+            model: "gemini-3.5-flash-lite".into(),
+        },
+        tx,
+    );
+    until(&mut rx, |a| a.connected[0].model == "gemini-3.5-flash-lite").await;
+    let named = a.model(Arc::new(Nobody), Some(GEMINI.into()));
+    assert_eq!(named.name(), "gemini-3.5-flash-lite");
     assert_eq!(vault.get(SHELF, GEMINI).as_deref(), Some(GEMINI_KEY));
 }
 

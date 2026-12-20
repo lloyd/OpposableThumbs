@@ -226,9 +226,11 @@ impl Accounts {
             if s.offered.contains_key(&a.provider) {
                 continue;
             }
-            let models = a
-                .models
-                .iter()
+            // The account's own pick goes first, so its name means that model.
+            let mut picked: Vec<&ModelChoice> = a.models.iter().collect();
+            picked.sort_by_key(|m| m.id != a.model);
+            let models = picked
+                .into_iter()
                 .map(|m| Offered {
                     id: m.id.clone(),
                     name: m.name.clone(),
