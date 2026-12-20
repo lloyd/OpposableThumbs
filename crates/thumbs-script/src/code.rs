@@ -179,6 +179,7 @@ pub fn saved(mut spec: ToolSpec, source: String, file: Option<PathBuf>) -> Arc<d
         spec.input_schema = json!({"type": "object"});
     }
     modern_schema(&mut spec.input_schema);
+    declare_args(&source, &mut spec.input_schema);
     Arc::new(CodeTool { spec, source, file })
 }
 
@@ -472,6 +473,7 @@ impl Tool for CodeSave {
         );
         s.source = "script".into();
         modern_schema(&mut s.input_schema);
+        declare_args(source, &mut s.input_schema);
         if let Some(site) = input["site"].as_str().filter(|d| !d.trim().is_empty()) {
             s.domains = vec![site.trim().to_lowercase()];
         }
@@ -594,6 +596,54 @@ fn guessed_ids(source: &str) -> Option<String> {
         }
     }
     None
+}
+
+/// The names a script reads from `args` (`args.x`, `args["x"]`), in the
+/// order it first reads them.
+fn args_read(source: &str) -> Vec<String> {
+    let mut names: Vec<String> = Vec::new();
+    for (pre, stop) in [
+        ("args.", None),
+        ("args[\"", Some('"')),
+        ("args['", Some('\'')),
+    ] {
+        let mut rest = source;
+        while let Some(at) = rest.find(pre) {
+            let before = rest[..at].chars().next_back();
+            rest = &rest[at + pre.len()..];
+            if before.is_some_and(|c| c.is_alphanumeric() || c == '_' || c == '.') {
+                continue;
+            }
+            let name: String = rest
+                .chars()
+                .take_while(|c| c.is_ascii_alphanumeric() || *c == '_')
+                .collect();
+            let closed = stop.is_none_or(|q| rest[name.len()..].starts_with(q));
+            if !name.is_empty() && closed && !names.contains(&name) {
+                names.push(name);
+            }
+        }
+    }
+    names
+}
+
+/// Adds to a saved tool's schema every arg the script reads that the
+/// schema leaves out, so a later session sees what to pass: a tool saved
+/// with no properties gets called with names the model guesses.
+fn declare_args(source: &str, schema: &mut Json) {
+    let Some(m) = schema.as_object_mut() else {
+        return;
+    };
+    let props = m
+        .entry("properties")
+        .or_insert_with(|| json!({}))
+        .as_object_mut();
+    let Some(props) = props else { return };
+    for name in args_read(source) {
+        props
+            .entry(name)
+            .or_insert_with(|| json!({"description": "read by the script"}));
+    }
 }
 
 fn baked_default(source: &str) -> Option<String> {
@@ -737,6 +787,20 @@ mod schema_tests {
             json!({"type": "array", "prefixItems": [{"type": "string"}, {"type": "integer"}], "items": false})
         );
         assert_eq!(s["properties"]["x"], json!({"type": "string"}));
+    }
+
+    #[test]
+    fn args_the_script_reads_are_declared() {
+        let src = "local p = args.name\nlocal d = args['delay'] or 0\nlocal x = myargs.no\nreturn args.name";
+        let mut s = json!({"type": "object", "properties": {"delay": {"type": "integer"}}});
+        super::declare_args(src, &mut s);
+        assert_eq!(
+            s["properties"],
+            json!({"delay": {"type": "integer"}, "name": {"description": "read by the script"}})
+        );
+        let mut bare = json!({"type": "object"});
+        super::declare_args("return 1", &mut bare);
+        assert_eq!(bare, json!({"type": "object", "properties": {}}));
     }
 }
 
