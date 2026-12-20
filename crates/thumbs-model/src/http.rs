@@ -97,13 +97,14 @@ pub(crate) async fn post(
         if status.is_success() {
             return Ok(resp);
         }
-        if retryable(status) && busy < BUSY_RETRIES {
+        let later = retry_after(&resp);
+        let body = resp.text().await.unwrap_or_default();
+        if retryable(status) && busy < BUSY_RETRIES && !never(&body) {
             let wait = BUSY_BACKOFF * 2u32.pow(busy);
             busy += 1;
-            tokio::time::sleep(retry_after(&resp).unwrap_or(wait).min(MAX_WAIT)).await;
+            tokio::time::sleep(later.unwrap_or(wait).min(MAX_WAIT)).await;
             continue;
         }
-        let body = resp.text().await.unwrap_or_default();
         return Err(Status {
             code: status.as_u16(),
             message: explain(status, url, server, &body),
@@ -111,6 +112,12 @@ pub(crate) async fn post(
         }
         .into());
     }
+}
+
+/// Whether a 429 says the quota is none at all, as Gemini's free tier does
+/// for the models it leaves out, so no wait will help.
+fn never(body: &str) -> bool {
+    body.contains("limit: 0,")
 }
 
 /// A non-2xx answer, kept typed so a client can recover from one it

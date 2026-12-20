@@ -64,6 +64,14 @@ async fn services(rsa: Option<Arc<Rsa>>) -> (Urls, Arc<Mutex<Vec<String>>>) {
                     } else {
                         ("400 Bad Request", json!([{"error": {"code": 400, "message": "API key not valid. Please pass a valid API key.", "status": "INVALID_ARGUMENT"}}]).to_string())
                     }
+                } else if path == "/v1beta/openai/chat/completions"
+                    && text.contains("gemini-3.5-pro")
+                {
+                    ("429 Too Many Requests", json!([{"error": {"code": 429, "message": "You exceeded your current quota.\n* Quota exceeded for metric: generate_content_free_tier_requests, limit: 0, model: gemini-3.5-pro", "status": "RESOURCE_EXHAUSTED"}}]).to_string())
+                } else if path == "/v1beta/openai/chat/completions"
+                    && text.contains("\"gemini-3-flash\"")
+                {
+                    ("404 Not Found", json!([{"error": {"code": 404, "message": "This model models/gemini-3-flash is no longer available to new users.", "status": "NOT_FOUND"}}]).to_string())
                 } else if path == "/v1beta/openai/chat/completions" {
                     ("200 OK", [
                         json!({"choices": [{"index": 0, "delta": {"role": "assistant", "content": "from gemini"}}]}).to_string(),
@@ -392,16 +400,11 @@ async fn a_gemini_key_lists_its_chat_models_and_answers() {
         .iter()
         .map(|m| m.id.as_str())
         .collect();
-    assert_eq!(
-        ids,
-        [
-            "gemini-3.5-pro",
-            "gemini-3.5-flash",
-            "gemini-3.5-flash-lite",
-            "gemini-3-flash"
-        ]
-    );
-    assert_eq!(got.connected[0].models[0].name, "Gemini 3.5 Pro");
+    // Pro has no quota on this key and 3 Flash is closed to new keys, so
+    // neither is offered, and the first that answered answers.
+    assert_eq!(ids, ["gemini-3.5-flash", "gemini-3.5-flash-lite"]);
+    assert_eq!(got.connected[0].model, "gemini-3.5-flash");
+    assert_eq!(got.connected[0].models[0].name, "Gemini 3.5 Flash");
     assert_eq!(got.connected[0].label, "key ends Xy9z");
     assert_eq!(say(&m).await.unwrap(), "from gemini");
     assert_eq!(vault.get(SHELF, GEMINI).as_deref(), Some(GEMINI_KEY));

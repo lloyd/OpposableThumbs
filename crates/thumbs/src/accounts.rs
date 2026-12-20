@@ -589,8 +589,11 @@ impl Accounts {
     async fn connect_key(&self, provider: &str, key: Hidden) -> anyhow::Result<u64> {
         let key = Hidden(key.0.trim().to_string());
         looks_right(provider, &key.0)?;
-        let models = self.models(provider, &key).await?;
-        let (model, ms) = self.try_models(provider, &key, &models).await?;
+        let mut models = self.models(provider, &key).await?;
+        let (model, ms) = match provider {
+            GEMINI => self.sort_out(provider, &key, &mut models).await?,
+            _ => self.try_models(provider, &key, &models).await?,
+        };
         self.keep(provider, &key.0).await?;
         self.connected(Account {
             provider: provider.into(),
@@ -747,6 +750,61 @@ impl Accounts {
         Err(last)
     }
 
+    /// Asks every model at once, and keeps the ones the key can use.  A
+    /// Gemini key lists models it can't: some are closed to new keys and
+    /// some have no free quota, and each says so slowly, as a 429 is tried
+    /// again for a minute.  One that's only slow stays.
+    async fn sort_out(
+        &self,
+        provider: &str,
+        key: &Hidden,
+        models: &mut Vec<ModelChoice>,
+    ) -> anyhow::Result<(String, u64)> {
+        let tries = models.iter().map(|m| async move {
+            let r = tokio::time::timeout(TRY_FOR, self.say_ok(provider, key, &m.id)).await;
+            match r {
+                Ok(Ok(ms)) => Fit::Answered(ms),
+                Ok(Err(e)) if closed(&e) => Fit::Closed(e),
+                Ok(Err(_)) | Err(_) => Fit::Unsure,
+            }
+        });
+        let fits = futures_util::future::join_all(tries).await;
+        let first = models.iter().zip(&fits).find_map(|(m, f)| match f {
+            Fit::Answered(ms) => Some((m.id.clone(), *ms)),
+            _ => None,
+        });
+        let Some(first) = first else {
+            let why = fits.into_iter().find_map(|f| match f {
+                Fit::Closed(e) => Some(e),
+                _ => None,
+            });
+            return Err(plain(
+                provider,
+                why.unwrap_or_else(|| anyhow!("no model answered in time")),
+            ));
+        };
+        let mut fits = fits.iter();
+        models.retain(|_| !matches!(fits.next(), Some(Fit::Closed(_))));
+        Ok(first)
+    }
+
+    /// Asks a model something small, and how long it took.
+    async fn say_ok(&self, provider: &str, key: &Hidden, model: &str) -> anyhow::Result<u64> {
+        let started = Instant::now();
+        let token = Arc::new(RwLock::new(key.clone()));
+        let req = ChatRequest {
+            messages: vec![
+                ChatMessage::new(Role::System, "Answer in one word."),
+                ChatMessage::new(Role::User, "Say ok."),
+            ],
+            tools: vec![],
+        };
+        self.build(provider, model, token, Some(64))?
+            .complete(&req, &mut |_| {})
+            .await?;
+        Ok(started.elapsed().as_millis() as u64)
+    }
+
     fn build(
         &self,
         provider: &str,
@@ -879,6 +937,31 @@ impl Model for Connected {
             .await
             .map_err(|e| plain(&provider, e))
     }
+}
+
+/// How long a model has to answer when a key is checked.
+const TRY_FOR: Duration = Duration::from_secs(12);
+
+/// What a model said when a key was checked.
+enum Fit {
+    Answered(u64),
+    /// Never for this key: closed to it, or no quota at all.
+    Closed(anyhow::Error),
+    /// Slow, or failed in a way that may pass.
+    Unsure,
+}
+
+/// Whether an error means the model is closed to the key.
+fn closed(e: &anyhow::Error) -> bool {
+    let text = format!("{e:#}");
+    [
+        "no longer available",
+        "exceeded your current quota",
+        "NOT_FOUND",
+        "PERMISSION_DENIED",
+    ]
+    .iter()
+    .any(|s| text.contains(s))
 }
 
 fn brand(provider: &str) -> &'static str {
