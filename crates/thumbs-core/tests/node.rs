@@ -820,11 +820,8 @@ async fn search_only_finds_and_calls_without_changing_the_tool_list() {
         );
     }
     let results = tool_messages(&reqs[3]);
-    assert!(
-        results[0].contains("isn't in your tool list"),
-        "{}",
-        results[0]
-    );
+    // Named exactly, a tool runs before any search has found it.
+    assert_eq!(results[0], "echo {}");
     assert!(
         results[1].contains("## strava_rides") && results[1].contains("input schema"),
         "{}",
@@ -855,13 +852,7 @@ async fn search_only_finds_and_calls_without_changing_the_tool_list() {
 
     node.run_turn(&s, "again").await.unwrap();
     let again = tool_messages(model.requests().last().unwrap());
-    assert!(
-        again
-            .last()
-            .unwrap()
-            .contains("hasn't been found this turn"),
-        "{again:?}"
-    );
+    assert_eq!(again.last().unwrap(), "echo {}");
 }
 
 #[tokio::test]
