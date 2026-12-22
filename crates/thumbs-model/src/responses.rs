@@ -141,11 +141,7 @@ impl Responses {
                     out.push(json!({"role": "assistant", "content": m.content}));
                 }
                 for c in &m.tool_calls {
-                    let args = if c.arguments.trim().is_empty() {
-                        "{}"
-                    } else {
-                        &c.arguments
-                    };
+                    let args = crate::openai::replay_arguments(&c.arguments);
                     let mut call = json!({
                         "type": "function_call",
                         "call_id": c.id,

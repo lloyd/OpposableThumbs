@@ -136,9 +136,7 @@ fn role_message(m: &ChatMessage) -> Value {
                 .tool_calls
                 .iter()
                 .map(|c| {
-                    // Servers reject an empty arguments string on replay, and
-                    // `{}` is what a call with no arguments meant.
-                    let args = if c.arguments.trim().is_empty() { "{}" } else { &c.arguments };
+                    let args = replay_arguments(&c.arguments);
                     json!({"id": c.id, "type": "function", "function": {"name": c.name, "arguments": args}})
                 })
                 .collect();
@@ -152,6 +150,17 @@ fn role_message(m: &ChatMessage) -> Value {
     }
 }
 
+/// A call's arguments as they go back to the server.  Servers reject anything
+/// but a JSON object, which would fail every later turn of the session.  `{}`
+/// is what an empty string meant, and stands in for a malformed one, whose
+/// tool result already says what was wrong.
+pub(crate) fn replay_arguments(args: &str) -> &str {
+    match serde_json::from_str::<serde_json::Map<String, Value>>(args) {
+        Ok(_) => args,
+        Err(_) => "{}",
+    }
+}
+
 /// Folds streamed chunks into one response.
 #[derive(Default)]
 pub(crate) struct Stream {
@@ -159,8 +168,11 @@ pub(crate) struct Stream {
     /// Reasoning stays out of the streamed text; the loop decides whether it
     /// goes back.
     pub reasoning: String,
+    /// The calls, in the order they started.
     calls: BTreeMap<u64, ToolCall>,
-    /// Each call's `extra_content`, by index.
+    /// Which call each index on the wire last meant.
+    slots: BTreeMap<u64, u64>,
+    /// Each call's `extra_content`, by its key in `calls`.
     extras: BTreeMap<u64, Value>,
     pub usage: Usage,
     pub finish: String,
@@ -228,7 +240,31 @@ impl Stream {
             .flatten()
             .enumerate()
         {
-            let index = tc.get("index").and_then(Value::as_u64).unwrap_or(i as u64);
+            let wire = tc.get("index").and_then(Value::as_u64).unwrap_or(i as u64);
+            let text = |v: Option<&Value>| {
+                v.and_then(Value::as_str)
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_string)
+            };
+            let id = text(tc.get("id"));
+            let named = text(tc.pointer("/function/name")).is_some();
+            // Gemini can stream parallel calls that all land on one index,
+            // so a new id with a name starts a new call.  A new id alone
+            // doesn't: some servers make one up for every fragment.
+            let index = match self.slots.get(&wire) {
+                Some(slot)
+                    if !(named
+                        && id.is_some()
+                        && self
+                            .calls
+                            .get(slot)
+                            .is_some_and(|c| !c.id.is_empty() && Some(&c.id) != id.as_ref())) =>
+                {
+                    *slot
+                }
+                _ => self.calls.len() as u64,
+            };
+            self.slots.insert(wire, index);
             let call = self.calls.entry(index).or_insert_with(|| ToolCall {
                 id: String::new(),
                 name: String::new(),
@@ -237,12 +273,8 @@ impl Stream {
             if let Some(extra) = tc.get("extra_content").filter(|e| !e.is_null()) {
                 self.extras.insert(index, extra.clone());
             }
-            if let Some(id) = tc
-                .get("id")
-                .and_then(Value::as_str)
-                .filter(|s| !s.is_empty())
-            {
-                call.id = id.to_string();
+            if let Some(id) = id {
+                call.id = id;
             }
             let f = tc.get("function");
             // The name arrives whole in the first fragment.  Some servers
@@ -470,6 +502,51 @@ mod tests {
         assert_eq!(calls[1].name, "bash");
         assert_eq!(s.finish, "tool_calls");
         assert!(s.text.is_empty());
+    }
+
+    #[test]
+    fn parallel_calls_on_one_index_stay_apart() {
+        for index in [r#""index":0,"#, ""] {
+            let chunk = |rest: &str| {
+                format!(r#"{{"choices":[{{"delta":{{"tool_calls":[{{{index}{rest}}}]}}}}]}}"#)
+            };
+            let chunks = [
+                chunk(
+                    r#""id":"a","extra_content":{"sig":1},"function":{"name":"ls","arguments":"{}"}"#,
+                ),
+                chunk(r#""id":"b","function":{"name":"bash","arguments":"{\"command\":"}"#),
+                chunk(r#""function":{"arguments":"\"pwd\"}"}"#),
+            ];
+            let (s, _) = run(&chunks.each_ref().map(String::as_str));
+            let calls = s.tool_calls();
+            let got: Vec<_> = calls
+                .iter()
+                .map(|c| (c.id.as_str(), c.name.as_str(), c.arguments.as_str()))
+                .collect();
+            assert_eq!(
+                got,
+                [("a", "ls", "{}"), ("b", "bash", r#"{"command":"pwd"}"#)]
+            );
+            assert_eq!(s.extras(), [("a".to_string(), json!({"sig": 1}))]);
+        }
+    }
+
+    #[test]
+    fn a_new_id_without_a_name_continues_the_call() {
+        let (s, _) = run(&[
+            r#"{"choices":[{"delta":{"tool_calls":[{"index":0,"id":"a","function":{"name":"ls","arguments":"{"}}]}}]}"#,
+            r#"{"choices":[{"delta":{"tool_calls":[{"index":0,"id":"b","function":{"arguments":"}"}}]}}]}"#,
+        ]);
+        assert_eq!(s.tool_calls().len(), 1);
+        assert_eq!(s.tool_calls()[0].arguments, "{}");
+    }
+
+    #[test]
+    fn malformed_arguments_go_back_as_an_empty_object() {
+        for bad in ["", "{}{\"a\":1}", "{\"a\":", "[1]"] {
+            assert_eq!(replay_arguments(bad), "{}", "{bad}");
+        }
+        assert_eq!(replay_arguments(r#"{"a":1}"#), r#"{"a":1}"#);
     }
 
     #[test]
