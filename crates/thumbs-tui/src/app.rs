@@ -187,20 +187,27 @@ pub struct Secret {
 pub struct Input {
     pub text: String,
     pub cursor: usize,
+    /// What the last kill took, for Ctrl-Y to put back.
+    killed: String,
+    /// Whether the last edit was a kill, which the next one adds to.
+    killing: bool,
 }
 
 impl Input {
     pub fn insert(&mut self, s: &str) {
+        self.killing = false;
         self.text.insert_str(self.cursor, s);
         self.cursor += s.len();
     }
 
     pub fn set(&mut self, s: String) {
+        self.killing = false;
         self.cursor = s.len();
         self.text = s;
     }
 
     fn take(&mut self) -> String {
+        self.killing = false;
         self.cursor = 0;
         std::mem::take(&mut self.text)
     }
@@ -226,8 +233,86 @@ impl Input {
             .map_or(self.text.len(), |i| self.cursor + i)
     }
 
+    /// The start of the word before the cursor, as Emacs counts words.
+    fn word_left(&self) -> usize {
+        let word = self.text[..self.cursor].trim_end_matches(|c: char| !c.is_alphanumeric());
+        word.trim_end_matches(char::is_alphanumeric).len()
+    }
+
+    /// The end of the word after the cursor.
+    fn word_right(&self) -> usize {
+        let word = self.text[self.cursor..].trim_start_matches(|c: char| !c.is_alphanumeric());
+        self.text.len() - word.trim_start_matches(char::is_alphanumeric).len()
+    }
+
+    /// Moves to the line above or below, at the same column or its end.
+    fn move_line(&mut self, up: bool) {
+        let (start, end) = (self.line_start(), self.line_end());
+        let to = match up {
+            true if start > 0 => self.text[..start - 1].rfind('\n').map_or(0, |i| i + 1),
+            false if end < self.text.len() => end + 1,
+            _ => return,
+        };
+        let column = self.text[start..self.cursor].chars().count();
+        let line = self.text[to..].split('\n').next().unwrap_or("");
+        self.cursor = to
+            + line
+                .char_indices()
+                .nth(column)
+                .map_or(line.len(), |(i, _)| i);
+    }
+
+    /// Cuts from the cursor to `to`, on either side of it.
+    fn kill(&mut self, to: usize, more: bool) {
+        let start = to.min(self.cursor);
+        let cut: String = self.text.drain(start..to.max(self.cursor)).collect();
+        self.killing = more || !cut.is_empty();
+        if !more && !cut.is_empty() {
+            self.killed.clear();
+        }
+        let at = if to < self.cursor {
+            0
+        } else {
+            self.killed.len()
+        };
+        self.killed.insert_str(at, &cut);
+        self.cursor = start;
+    }
+
+    /// Swaps the characters around the cursor, or the last two at a line's end.
+    fn transpose(&mut self) {
+        let at = if self.cursor == self.line_end() {
+            self.prev(self.cursor)
+        } else {
+            self.cursor
+        };
+        if at <= self.line_start() {
+            return;
+        }
+        let (from, to) = (self.prev(at), self.next(at));
+        let swapped = format!("{}{}", &self.text[at..to], &self.text[from..at]);
+        self.text.replace_range(from..to, &swapped);
+        self.cursor = to;
+    }
+
     fn edit(&mut self, code: KeyCode, ctrl: bool, alt: bool) -> bool {
+        let more = std::mem::take(&mut self.killing);
         match code {
+            KeyCode::Left if ctrl || alt => self.cursor = self.word_left(),
+            KeyCode::Right if ctrl || alt => self.cursor = self.word_right(),
+            KeyCode::Char('b') if alt => self.cursor = self.word_left(),
+            KeyCode::Char('f') if alt => self.cursor = self.word_right(),
+            KeyCode::Char('d') if alt => self.kill(self.word_right(), more),
+            KeyCode::Char('<') if alt => self.cursor = 0,
+            KeyCode::Char('>') if alt => self.cursor = self.text.len(),
+            KeyCode::Up => self.move_line(true),
+            KeyCode::Down => self.move_line(false),
+            KeyCode::Char('t') if ctrl => self.transpose(),
+            KeyCode::Char('y') if ctrl => {
+                let killed = self.killed.clone();
+                self.insert(&killed);
+            }
+            KeyCode::Char('d') if ctrl => return self.edit(KeyCode::Delete, false, false),
             KeyCode::Left => self.cursor = self.prev(self.cursor),
             KeyCode::Right => self.cursor = self.next(self.cursor),
             KeyCode::Home => self.cursor = self.line_start(),
@@ -236,17 +321,21 @@ impl Input {
             KeyCode::Char('e') if ctrl => self.cursor = self.line_end(),
             KeyCode::Char('b') if ctrl => self.cursor = self.prev(self.cursor),
             KeyCode::Char('f') if ctrl => self.cursor = self.next(self.cursor),
-            KeyCode::Char('u') if ctrl => {
-                let start = self.line_start();
-                self.text.replace_range(start..self.cursor, "");
-                self.cursor = start;
-            }
+            KeyCode::Char('u') if ctrl => self.kill(self.line_start(), more),
             KeyCode::Char('k') if ctrl => {
-                let end = self.line_end();
-                self.text.replace_range(self.cursor..end, "");
+                // At a line's end there's only its newline left to take.
+                let end = match self.line_end() {
+                    end if end == self.cursor => self.next(end),
+                    end => end,
+                };
+                self.kill(end, more);
             }
-            KeyCode::Char('w') if ctrl => self.delete_word(),
-            KeyCode::Backspace if alt => self.delete_word(),
+            KeyCode::Char('w') if ctrl => {
+                let before = self.text[..self.cursor].trim_end();
+                let start = before.trim_end_matches(|c: char| !c.is_whitespace()).len();
+                self.kill(start, more);
+            }
+            KeyCode::Backspace if alt => self.kill(self.word_left(), more),
             KeyCode::Backspace if self.cursor > 0 => {
                 let at = self.prev(self.cursor);
                 self.text.replace_range(at..self.cursor, "");
@@ -260,14 +349,6 @@ impl Input {
             _ => return false,
         }
         true
-    }
-
-    fn delete_word(&mut self) {
-        let before = &self.text[..self.cursor];
-        let trimmed = before.trim_end();
-        let start = trimmed.rfind(char::is_whitespace).map_or(0, |i| i + 1);
-        self.text.replace_range(start..self.cursor, "");
-        self.cursor = start;
     }
 }
 
@@ -862,7 +943,7 @@ impl App {
         }
     }
 
-    pub fn key(&mut self, key: KeyEvent) -> Vec<Action> {
+    pub fn key(&mut self, mut key: KeyEvent) -> Vec<Action> {
         let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
         let alt = key.modifiers.contains(KeyModifiers::ALT);
         let shift = key.modifiers.contains(KeyModifiers::SHIFT);
@@ -870,6 +951,17 @@ impl App {
             return self.ctrl_c();
         }
         self.quit_armed = None;
+        // Ctrl-N refuses a write that's waiting, unless a picker is over it.
+        let asked = !self.confirms.is_empty() && self.menu.is_none();
+        let plain = match key.code {
+            KeyCode::Char('p') if ctrl => Some(KeyCode::Up),
+            KeyCode::Char('n') if ctrl && !asked => Some(KeyCode::Down),
+            KeyCode::Char('h') if ctrl => Some(KeyCode::Backspace),
+            _ => None,
+        };
+        if let Some(code) = plain {
+            key = KeyEvent::new(code, KeyModifiers::NONE);
+        }
         if self.secret.is_some() {
             return self.secret_key(key);
         }
@@ -942,7 +1034,10 @@ impl App {
                 vec![]
             }
             code => {
-                if self.input.edit(code, ctrl, alt) {
+                // A move keeps the place in history, so Up can climb through
+                // a recalled message's lines and on to the one before it.
+                let before = self.input.text.clone();
+                if self.input.edit(code, ctrl, alt) && self.input.text != before {
                     self.slash = 0;
                     self.history_at = None;
                 }
@@ -1038,6 +1133,8 @@ impl App {
                     "Enter sends, and queues while the agent works.  Esc interrupts.".into(),
                     "Shift+Enter, Ctrl+J or \\ then Enter for a new line.".into(),
                     "Up and Down walk history.  Ctrl+O shows tool output in full.".into(),
+                    "Emacs keys edit: Ctrl+A E B F P N move, Alt+B F by word.".into(),
+                    "Ctrl+K U W and Alt+D cut, Ctrl+Y puts it back.".into(),
                     "Ctrl+C clears the prompt, and twice exits.  Ctrl+D exits too.".into(),
                     String::new(),
                 ];
@@ -1222,7 +1319,8 @@ impl App {
             KeyCode::Backspace => {
                 s.value.pop();
             }
-            KeyCode::Char(c) => s.value.push(c),
+            KeyCode::Char('u') if key.modifiers.contains(KeyModifiers::CONTROL) => s.value.clear(),
+            KeyCode::Char(c) if !key.modifiers.contains(KeyModifiers::CONTROL) => s.value.push(c),
             _ => {}
         }
         vec![]

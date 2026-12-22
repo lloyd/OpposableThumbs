@@ -314,6 +314,87 @@ fn keys_edit_like_a_shell_prompt() {
 }
 
 #[test]
+fn emacs_keys_move_kill_and_yank() {
+    let alt = |c| KeyEvent {
+        modifiers: KeyModifiers::ALT,
+        ..key(KeyCode::Char(c))
+    };
+    let mut app = App::new("s");
+    typed(&mut app, "one two-three é");
+    app.key(alt('b'));
+    app.key(alt('b'));
+    app.key(alt('d'));
+    assert_eq!(app.input.text, "one two- é");
+    app.key(ctrl('a'));
+    app.key(ctrl('y'));
+    assert_eq!(app.input.text, "threeone two- é");
+    app.key(ctrl('d'));
+    app.key(ctrl('h'));
+    assert_eq!(app.input.text, "threne two- é");
+
+    app.key(ctrl('e'));
+    app.key(ctrl('w'));
+    app.key(ctrl('w'));
+    assert_eq!(app.input.text, "threne ");
+    app.key(ctrl('y'));
+    assert_eq!(app.input.text, "threne two- é", "kills in a row are one");
+    app.key(ctrl('t'));
+    assert_eq!(app.input.text, "threne two-é ");
+
+    let mut app = App::new("s");
+    typed(&mut app, "abc");
+    app.key(ctrl('j'));
+    typed(&mut app, "défg");
+    app.key(ctrl('p'));
+    typed(&mut app, "!");
+    assert_eq!(
+        app.input.text, "abc!\ndéfg",
+        "a short line stops at its end"
+    );
+    app.key(ctrl('k'));
+    assert_eq!(
+        app.input.text, "abc!défg",
+        "at a line's end the newline goes"
+    );
+    app.key(ctrl('y'));
+    app.key(ctrl('b'));
+    app.key(ctrl('b'));
+    app.key(ctrl('n'));
+    typed(&mut app, "?");
+    assert_eq!(app.input.text, "abc!\ndéf?g");
+}
+
+#[test]
+fn up_climbs_through_a_recalled_message_to_the_one_before() {
+    let mut app = live("main");
+    app.history = vec!["one".into(), "a\nb".into()];
+    app.key(ctrl('p'));
+    assert_eq!(app.input.text, "a\nb");
+    app.key(ctrl('p'));
+    assert_eq!(app.input.text, "a\nb");
+    app.key(ctrl('p'));
+    assert_eq!(app.input.text, "one");
+}
+
+#[test]
+fn control_keys_stay_out_of_a_secret() {
+    let mut app = App::new("s");
+    app.secret = Some(Secret {
+        ask: None,
+        provider: "gemini".into(),
+        title: String::new(),
+        why: String::new(),
+        value: String::new(),
+    });
+    typed(&mut app, "keyy");
+    app.key(ctrl('h'));
+    app.key(ctrl('a'));
+    assert_eq!(app.secret.as_ref().unwrap().value, "key");
+    app.key(ctrl('u'));
+    assert_eq!(app.secret.as_ref().unwrap().value, "");
+}
+
+#[test]
 fn ctrl_c_clears_then_exits_on_a_second_press() {
     let mut app = App::new("s");
     typed(&mut app, "draft");
