@@ -65,7 +65,10 @@ fn title_rest(title: &str) -> Result<&str, &'static str> {
     if area.trim().is_empty() {
         return Err("the [area] is empty");
     }
-    let rest = rest.strip_prefix(' ').ok_or("put one space after [area]")?;
+    let rest = rest
+        .strip_prefix(' ')
+        .ok_or("put a space after [area]")?
+        .trim_start();
     if rest.trim().is_empty() {
         return Err("the title says nothing after [area]");
     }
@@ -96,6 +99,7 @@ mod tests {
         for t in [
             "[core] add the workspace, the wire protocol and the tool and model contracts",
             "[SOW 20261204-first-node] add the gate",
+            "[SOW 20261204-first-node]  add the gate",
             "[gate] embed the hook\n\nWhy: rule 26.\n\nCo-authored-by: Ada <ada@example.com>",
             "[tools] address review notes",
             "[x] fix it",
