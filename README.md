@@ -110,6 +110,7 @@ Made to make tools.  Ask for the outcome, keep the tool.  The mark is an ink gor
 ### Connections
 
 34. **Other sites are reached only through Lua connectors.**  A connection to a third-party site is made by a connector (an adapter) in Lua, and its manifest says which hosts, how to sign in and, where a key is powerful, which requests.  That goes for the harness's own reading too: public pages are fetched through the `web` connector.  A sign-in the manifest describes is the connector's, though the harness runs it (rule 28).  Three things aren't connections to a site in this sense: the model that answers (rule 18) and signing in to it, MCP servers the user configures, and what the user's own shell runs.  A connector signs in only when the user asks for something from their account there; looking for another site's API is never a reason, so research uses GitHub signed out even when the vault holds a token.  Why: one place to see, limit and trace everything that leaves the machine.
+35. **Every change lands through a pull request, and the agent that opens it sees it through.**  GitHub refuses direct pushes to `main`.  The agent fixes failing checks, answers each review finding with a fix or a reason, then merges with a merge commit, never bypassing a check.  It needs Lloyd's yes first for a new SOW or a change to Purpose or the rules, given in its session or by Lloyd on the pull request, and says there where it got it.  Anything else merges once checks pass.  Why: people decide what changes, and agents do the rest.
 
 ## How it works
 
