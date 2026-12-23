@@ -37,9 +37,19 @@ The reason the harness exists.  Each runs on the same binary, tasks and model as
 
 Every experiment reports pass rate, tokens, wall time and tool calls per task.  From E2 on it also reports search quality: how often a search loaded the tool that ended up being used.
 
-## Rules
+## Sassy core 0.3: don't edit in place, override below
 
-Each rule must always hold.  Changing one is an amendment, and Lloyd rules on amendments.
+*[Sassy](https://github.com/lloyd/sassy) 0.3, by Lloyd Hilaiel: a minimal spec system of one README plus one statement of work (SOW) per change in flight. To override a rule, delete it here and write your own under Local rules.*
+
+- **This README is the source of truth** for what this project is and why. *Why:* one source can't drift from itself.
+- **One SOW per piece of work in `wip/`, opening with a TL;DR (Goal, Context, In, Out); when it's done or abandoned, fold what matters into this README and delete it.** *Why:* truth lives here, history in git.
+- **A SOW's TL;DR runs 100 words at most, and the whole SOW 600 words at most.** *Why:* the approver can read what they approve.
+- **If the code and this README disagree, that's a bug.** Fix one of them. *Why:* drift is what Sassy exists to stop.
+- **The owner named under Local rules accepts every SOW, and every change to Purpose or the rules, before its work lands.** *Why:* humans decide, agents execute.
+
+## Local rules
+
+Each rule must always hold.  Changing one is an amendment.  The owner is Lloyd Hilaiel, who accepts SOWs and rules on amendments.
 
 ### Shape
 
@@ -72,7 +82,7 @@ Each rule must always hold.  Changing one is an amendment, and Lloyd rules on am
 18. **Local first.**  The reference model runs locally behind an OpenAI-compatible endpoint.  Nothing touches the network except that endpoint, MCP servers and tools you configure.  Why: runs are free, private and repeatable on a laptop.
 19. **Big data stays out of the tree.**  Tool corpora (the 30k), bench tasks and results live outside it, pinned by sha256, and the command that makes or fetches them lives in it.  No binaries.  Why: the tree stays reviewable.
 
-### Working rules (Sassy defaults)
+### Working rules
 
 20. **No docs outside this README, the code and `wip/`.**  `wip/` holds one statement of work (SOW) per change in flight, deleted when it lands or is abandoned.  `CLAUDE.md` says only `Read README.md.`  Why: an agent never has to guess which doc is current.
 21. **Comments say why, never what.**  Banned: commented-out code, TODOs, changelogs and references to SOWs.
