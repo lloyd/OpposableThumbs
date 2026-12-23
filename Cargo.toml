@@ -21,7 +21,7 @@ members = [
 [workspace.package]
 version = "0.1.0"
 edition = "2024"
-license = "LicenseRef-MIT-NC"
+license = "MIT"
 
 [workspace.dependencies]
 thumbs-proto = { path = "crates/thumbs-proto" }
